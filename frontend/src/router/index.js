@@ -6,6 +6,8 @@ import LoginView from '../views/LoginView.vue'
 import RegisterView from '../views/RegisterView.vue'
 import ForgotPasswordView from '../views/ForgotPasswordView.vue'
 import UserManagementView from '../views/admin/UserManagementView.vue'
+import ClusterMonitoringView from '../views/admin/ClusterMonitoringView.vue'
+import WorkspaceMonitoringView from '../views/workspace/WorkspaceMonitoringView.vue'
 
 const router = createRouter({ history: createWebHistory(), routes: [
   { path: '/', component: HomeView, meta: { auth: true } },
@@ -13,6 +15,8 @@ const router = createRouter({ history: createWebHistory(), routes: [
   { path: '/register', component: RegisterView },
   { path: '/forgot-password', component: ForgotPasswordView },
   { path: '/admin/users', component: UserManagementView, meta: { auth: true, admin: true } },
+  { path: '/admin/monitoring', component: ClusterMonitoringView, meta: { auth: true, admin: true } },
+  { path: '/workspace/monitoring', component: WorkspaceMonitoringView, meta: { auth: true } },
 ] })
 
 router.beforeEach(async to => {
