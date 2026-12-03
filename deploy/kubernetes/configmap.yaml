@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backend-config
+  namespace: niu-service
+data:
+  APP_ENV: production
+  DB_HOST: mysql.niu-service.svc.cluster.local
+  DB_PORT: "3306"
+  DB_NAME: mini_paas
+  DB_USER: mini_paas_app

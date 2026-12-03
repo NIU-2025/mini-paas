@@ -1,0 +1,49 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mysql
+  namespace: niu-service
+spec:
+  serviceName: mysql-headless
+  replicas: 1
+  selector:
+    matchLabels: {app: mysql}
+  template:
+    metadata:
+      labels: {app: mysql}
+    spec:
+      containers:
+        - name: mysql
+          image: mysql:8.0.34
+          ports:
+            - {containerPort: 3306, name: mysql}
+          env:
+            - {name: MYSQL_DATABASE, value: mini_paas}
+            - {name: MYSQL_USER, value: mini_paas_app}
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom: {secretKeyRef: {name: mysql-init-secret, key: MYSQL_ROOT_PASSWORD}}
+            - name: MYSQL_PASSWORD
+              valueFrom: {secretKeyRef: {name: mysql-init-secret, key: MYSQL_PASSWORD}}
+          volumeMounts:
+            - {name: mysql-data, mountPath: /var/lib/mysql}
+          startupProbe:
+            exec: {command: [sh, -c, 'mysqladmin ping -h 127.0.0.1 -u root -p"$MYSQL_ROOT_PASSWORD" --silent']}
+            periodSeconds: 10
+            failureThreshold: 60
+          readinessProbe:
+            exec: {command: [sh, -c, 'mysqladmin ping -h 127.0.0.1 -u root -p"$MYSQL_ROOT_PASSWORD" --silent']}
+            periodSeconds: 10
+          livenessProbe:
+            exec: {command: [sh, -c, 'mysqladmin ping -h 127.0.0.1 -u root -p"$MYSQL_ROOT_PASSWORD" --silent']}
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {cpu: '1', memory: 1Gi}
+  volumeClaimTemplates:
+    - metadata: {name: mysql-data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path
+        resources:
+          requests: {storage: 10Gi}
