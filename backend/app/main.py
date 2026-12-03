@@ -1,12 +1,16 @@
 import logging
 from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from app.db.dependencies import get_db
 from app.db.session import SessionLocal
 from app.core.config import settings
+from app.api.users import router as users_router
+from app.api.auth import router as auth_router
 
 logger = logging.getLogger('uvicorn.error')
 
@@ -35,6 +39,17 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title='Mini-PaaS', lifespan=lifespan)
+app.include_router(users_router)
+app.include_router(auth_router)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request, exc: RequestValidationError):
+    # Never echo submitted passwords or verification codes in validation errors.
+    return JSONResponse(status_code=422, content={'detail': [
+        {'loc': list(error['loc']), 'msg': error['msg'], 'type': error['type']}
+        for error in exc.errors()
+    ]})
 
 
 @app.get('/health/live')

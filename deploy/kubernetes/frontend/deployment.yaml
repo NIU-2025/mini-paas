@@ -12,7 +12,7 @@ spec:
       imagePullSecrets: [{name: registry-credentials}]
       containers:
         - name: frontend
-          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-frontend:v0.1.0
+          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-frontend:v0.1.1
           ports: [{containerPort: 80}]
           startupProbe:
             httpGet: {path: /, port: 80}
