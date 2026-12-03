@@ -11,6 +11,7 @@ from app.db.session import SessionLocal
 from app.core.config import settings
 from app.api.users import router as users_router
 from app.api.auth import router as auth_router
+from app.api.monitoring import router as monitoring_router
 
 logger = logging.getLogger('uvicorn.error')
 
@@ -41,6 +42,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title='Mini-PaaS', lifespan=lifespan)
 app.include_router(users_router)
 app.include_router(auth_router)
+app.include_router(monitoring_router)
 
 
 @app.exception_handler(RequestValidationError)
