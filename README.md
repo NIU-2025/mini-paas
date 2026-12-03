@@ -4,7 +4,7 @@
 
 ## Windows 本地开发
 
-本地可使用 Python 3.11；容器目标版本为 Python 3.12。安装 Node.js 22 和 MySQL 8.0.34。以 MySQL 管理员执行以下 SQL，并替换密码：
+本地可使用 Python 3.11；容器目标版本为 Python 3.11。安装 Node.js 22 和 MySQL 8.0.34。以 MySQL 管理员执行以下 SQL，并替换密码：
 
 ```sql
 CREATE DATABASE IF NOT EXISTS mini_paas CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;

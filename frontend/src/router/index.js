@@ -1,0 +1,31 @@
+import { createRouter, createWebHistory } from 'vue-router'
+import { ElMessage } from 'element-plus'
+import { useUserStore } from '../stores/user'
+import HomeView from '../views/HomeView.vue'
+import LoginView from '../views/LoginView.vue'
+import RegisterView from '../views/RegisterView.vue'
+import ForgotPasswordView from '../views/ForgotPasswordView.vue'
+import UserManagementView from '../views/admin/UserManagementView.vue'
+
+const router = createRouter({ history: createWebHistory(), routes: [
+  { path: '/', component: HomeView, meta: { auth: true } },
+  { path: '/login', component: LoginView },
+  { path: '/register', component: RegisterView },
+  { path: '/forgot-password', component: ForgotPasswordView },
+  { path: '/admin/users', component: UserManagementView, meta: { auth: true, admin: true } },
+] })
+
+router.beforeEach(async to => {
+  const user = useUserStore()
+  if (user.accessToken && !user.user) {
+    try { await user.fetchCurrentUser() } catch (error) {
+      if (error.response?.status === 401) user.logout()
+      else { ElMessage.error('无法连接服务器，请稍后重试'); if (to.meta.auth) return '/login' }
+    }
+  }
+  if (to.meta.auth && !user.isAuthenticated) return '/login'
+  if (to.meta.admin && !user.hasRole('admin')) { ElMessage.error('没有权限访问'); return '/' }
+  if (user.isAuthenticated && ['/login', '/register'].includes(to.path)) return '/'
+})
+window.addEventListener('mini-paas-auth-expired', () => { useUserStore().logout(); router.replace('/login') })
+export default router

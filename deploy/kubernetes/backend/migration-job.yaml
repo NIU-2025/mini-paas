@@ -1,0 +1,22 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mini-paas-migration-phase2
+  namespace: niu-service
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      imagePullSecrets: [{name: registry-credentials}]
+      containers:
+        - name: migration
+          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.1.1
+          command: ['alembic', 'upgrade', 'head']
+          envFrom:
+            - configMapRef: {name: backend-config}
+            - secretRef: {name: backend-db-secret}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: '1', memory: 512Mi}

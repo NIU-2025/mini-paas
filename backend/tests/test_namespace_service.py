@@ -1,0 +1,37 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from kubernetes.client.exceptions import ApiException
+from app.services.namespace_service import provision_user_namespace
+
+
+class NamespaceTests(unittest.TestCase):
+    def setUp(self):
+        self.db = Mock()
+        self.user = SimpleNamespace(id=7, username='alice', namespace_name='alice', namespace_status='pending')
+        self.core, self.network = Mock(), Mock()
+
+    @patch('app.services.namespace_service.make_clients')
+    def test_conflicting_namespace_fails_without_overwriting(self, clients):
+        clients.return_value = (self.core, self.network)
+        self.core.read_namespace.return_value.metadata.labels = {'mini-paas.io/user-id': '8'}
+        self.assertFalse(provision_user_namespace(self.db, self.user))
+        self.assertEqual(self.user.namespace_status, 'failed')
+        self.core.patch_namespace.assert_not_called()
+
+    @patch('app.services.namespace_service.make_clients')
+    def test_namespace_creation_failure_preserves_user(self, clients):
+        clients.return_value = (self.core, self.network)
+        self.core.read_namespace.side_effect = ApiException(status=403)
+        self.assertFalse(provision_user_namespace(self.db, self.user))
+        self.assertEqual(self.user.namespace_status, 'failed')
+        self.db.delete.assert_not_called()
+
+    @patch('app.services.namespace_service.make_clients')
+    def test_existing_owned_namespace_is_idempotent(self, clients):
+        clients.return_value = (self.core, self.network)
+        self.core.read_namespace.return_value.metadata.labels = {'mini-paas.io/user-id': '7'}
+        self.assertTrue(provision_user_namespace(self.db, self.user))
+        self.assertTrue(provision_user_namespace(self.db, self.user))
+        self.assertEqual(self.user.namespace_status, 'ready')
+        self.core.create_namespace.assert_not_called()

@@ -2,6 +2,7 @@ from alembic import context
 from sqlalchemy import create_engine, pool
 from app.core.config import settings
 from app.db.base import Base
+import app.models  # Register models before Alembic reads Base.metadata.
 
 config = context.config
 target_metadata = Base.metadata
