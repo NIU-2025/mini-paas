@@ -1,0 +1,5 @@
+import api from './client'
+export const getAvailableImages = () => api.get('/images')
+export const getAdminImages = () => api.get('/admin/images')
+export const createImage = data => api.post('/admin/images', data)
+export const updateImage = (id, data) => api.patch(`/admin/images/${id}`, data)

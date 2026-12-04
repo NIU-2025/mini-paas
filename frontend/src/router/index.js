@@ -8,6 +8,8 @@ import ForgotPasswordView from '../views/ForgotPasswordView.vue'
 import UserManagementView from '../views/admin/UserManagementView.vue'
 import ClusterMonitoringView from '../views/admin/ClusterMonitoringView.vue'
 import WorkspaceMonitoringView from '../views/workspace/WorkspaceMonitoringView.vue'
+import InstanceListView from '../views/instances/InstanceListView.vue'
+import ImageManagementView from '../views/admin/ImageManagementView.vue'
 
 const router = createRouter({ history: createWebHistory(), routes: [
   { path: '/', component: HomeView, meta: { auth: true } },
@@ -17,6 +19,8 @@ const router = createRouter({ history: createWebHistory(), routes: [
   { path: '/admin/users', component: UserManagementView, meta: { auth: true, admin: true } },
   { path: '/admin/monitoring', component: ClusterMonitoringView, meta: { auth: true, admin: true } },
   { path: '/workspace/monitoring', component: WorkspaceMonitoringView, meta: { auth: true } },
+  { path: '/instances', component: InstanceListView, meta: { auth: true } },
+  { path: '/admin/images', component: ImageManagementView, meta: { auth: true, admin: true } },
 ] })
 
 router.beforeEach(async to => {

@@ -1,5 +1,7 @@
 from app.models.user import User, user_roles
 from app.models.role import Role
 from app.models.email_verification_code import EmailVerificationCode
+from app.models.container_image import ContainerImage
+from app.models.instance import Instance
 
-__all__ = ['User', 'Role', 'EmailVerificationCode', 'user_roles']
+__all__ = ['User', 'Role', 'EmailVerificationCode', 'ContainerImage', 'Instance', 'user_roles']
