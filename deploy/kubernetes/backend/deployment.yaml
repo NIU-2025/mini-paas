@@ -13,7 +13,7 @@ spec:
       imagePullSecrets: [{name: registry-credentials}]
       containers:
         - name: backend
-          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.1.3
+          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.1.4
           ports: [{containerPort: 8000}]
           envFrom:
             - configMapRef: {name: backend-config}

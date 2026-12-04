@@ -10,8 +10,12 @@ from app.core.instance_options import CPU_OPTIONS_MILLICORES, MEMORY_OPTIONS_MIB
 from app.core.validation import RESERVED_USERNAMES, validate_username
 from app.db.dependencies import get_db
 from app.models import ContainerImage, Instance, User
-from app.schemas.instance import InstanceCreate
+from app.schemas.instance import InstanceCreate, InstanceRecreate
 from app.services.instance_service import CreationError, create_resources, ensure_protection, instance_runtime, make_instance_clients
+from app.services.instance_lifecycle import (instance_pods, verify_ownership, scale_instance, restart_instance,
+    OwnershipError, WorkloadNotFound, read_optional)
+from app.services.instance_reconciler import utcnow, pod_ready
+from datetime import timezone
 
 router = APIRouter(prefix='/instances')
 _FORBIDDEN_QUERY = {'namespace', 'namespace_name', 'owner_user_id', 'user_id'}
@@ -35,7 +39,8 @@ def instance_options(user: User = Depends(authenticated_user)):
             'limits': {key: value[1] for key, value in bounds.items()},
             'namespace_quota': {'cpu': settings.user_namespace_quota_cpu, 'memory': settings.user_namespace_quota_memory,
                                 'storage': settings.user_namespace_quota_storage, 'pods': settings.user_namespace_quota_pods,
-                                'persistentvolumeclaims': settings.user_namespace_quota_pvcs}}
+                                'persistentvolumeclaims': settings.user_namespace_quota_pvcs},
+            'log_max_tail_lines': settings.instance_log_max_tail_lines}
 
 
 def instance_info(instance, runtime=None):
@@ -43,8 +48,11 @@ def instance_info(instance, runtime=None):
             'image_name': instance.image.display_name, 'image_ref': instance.image_ref,
             'cpu_millicores': instance.cpu_millicores, 'memory_mib': instance.memory_mib,
             'storage_gib': instance.storage_gib, 'creation_status': instance.creation_status,
+            'desired_state': instance.desired_state, 'operation_status': instance.operation_status, 'cleanup_action': instance.cleanup_action,
+            'operation_error_code': instance.operation_error_code,
             'failure_code': instance.failure_code, 'created_at': instance.created_at,
-            **(runtime or {'pod_name': None, 'pod_phase': 'Unknown', 'pod_ready': False, 'node_name': None,
+            **(runtime or {'pod_name': None, 'pod_phase': 'Unknown', 'pod_ready': False, 'pod_created_at': None,
+                            'deployment_replicas': None, 'pvc_status': None, 'node_name': None,
                             'restart_count': 0, 'container_waiting_reason': None, 'container_terminated_reason': None})}
 
 
@@ -81,7 +89,8 @@ def create_instance(body: InstanceCreate, user: User = Depends(authenticated_use
     temporary = uuid4().hex
     instance = Instance(user_id=user.id, image_id=image.id, name=body.name, image_ref=image.image_ref,
         cpu_millicores=body.cpu_millicores, memory_mib=body.memory_mib, storage_gib=body.storage_gib,
-        deployment_name=f'tmp-{temporary}', pvc_name=f'tmp-{temporary}-pvc', creation_status='provisioning')
+        deployment_name=f'tmp-{temporary}', pvc_name=f'tmp-{temporary}-pvc', creation_status='provisioning',
+        desired_state='running', operation_status='idle', provisioning_started_at=utcnow())
     db.add(instance)
     try:
         db.flush()
@@ -91,20 +100,29 @@ def create_instance(body: InstanceCreate, user: User = Depends(authenticated_use
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail='实例名称已存在') from None
+    # Serialize in-flight creation against deletion and reconciliation for this ID.
+    instance_id = instance.id
+    instance = db.scalars(select(Instance).where(Instance.id == instance_id, Instance.user_id == user.id)
+                          .with_for_update()).first()
+    if instance is None or instance.creation_status != 'provisioning' or instance.operation_status != 'idle':
+        db.rollback()
+        raise HTTPException(status_code=409, detail='实例状态已变化，请刷新')
     try:
         create_resources(user, instance, image_snapshot, core, apps)
     except CreationError as error:
-        instance.creation_status = 'failed'
         instance.failure_code = error.code
+        if error.code != 'kubernetes_unavailable':
+            instance.creation_status = 'failed'
+            instance.operation_status = 'cleanup_pending'
+            instance.cleanup_action = 'creation_failure'
         db.commit()
         message = '资源额度不足' if error.code == 'quota_exceeded' else ('资源名称冲突' if error.status == 409 else 'Kubernetes API 暂不可用')
         raise HTTPException(status_code=error.status, detail=message) from None
     except Exception:
-        instance.creation_status = 'failed'
         instance.failure_code = 'provisioning_error'
         db.commit()
         raise HTTPException(status_code=503, detail='实例创建暂不可用') from None
-    instance.creation_status = 'created'
+    # Deployment acceptance does not imply Pod readiness; reconciler completes creation.
     db.commit()
     return instance_info(instance)
 
@@ -117,8 +135,17 @@ def _runtimes(user, instances):
         selector = f'mini-paas.io/managed-by=mini-paas,mini-paas.io/user-id={user.id}'
         deployments = apps.list_namespaced_deployment(user.namespace_name, label_selector=selector, _request_timeout=8).items
         pods = core.list_namespaced_pod(user.namespace_name, label_selector=selector, _request_timeout=8).items
-        names = {item.metadata.name for item in deployments}
-        return {item.id: instance_runtime(item, pods if item.deployment_name in names else []) for item in instances}
+        pvcs = core.list_namespaced_persistent_volume_claim(user.namespace_name, label_selector=selector, _request_timeout=8).items
+        result = {}
+        for item in instances:
+            deployment = next((d for d in deployments if d.metadata.name == item.deployment_name and
+                (d.metadata.labels or {}).get('mini-paas.io/instance-id') == str(item.id)), None)
+            pvc = next((p for p in pvcs if p.metadata.name == item.pvc_name and
+                (p.metadata.labels or {}).get('mini-paas.io/instance-id') == str(item.id)), None)
+            result[item.id] = {**instance_runtime(item, pods if deployment else []),
+                'deployment_replicas': deployment.spec.replicas if deployment else None,
+                'pvc_status': pvc.status.phase if pvc and pvc.status else None}
+        return result
     except Exception:
         raise HTTPException(status_code=503, detail='Kubernetes API 暂不可用') from None
 
@@ -138,3 +165,170 @@ def get_instance(instance_id: int, user: User = Depends(authenticated_user), db:
     if instance is None:
         raise HTTPException(status_code=404, detail='实例不存在')
     return instance_info(instance, _runtimes(user, [instance]).get(instance.id))
+
+
+def _owned_locked(db, instance_id, user):
+    instance = db.scalars(select(Instance).where(Instance.id == instance_id, Instance.user_id == user.id)
+                          .with_for_update()).first()
+    if instance is None:
+        raise HTTPException(status_code=404, detail='实例不存在')
+    return instance
+
+
+def _set_lifecycle(instance_id, action, user, db):
+    instance = _owned_locked(db, instance_id, user)
+    if instance.creation_status != 'created':
+        raise HTTPException(status_code=409, detail='实例尚未完成创建')
+    target = 'running' if action == 'start' else 'stopped'
+    pending = 'starting' if action == 'start' else 'stopping'
+    if action in ('start', 'stop') and instance.operation_status == pending and instance.desired_state == target:
+        return {'message': '请求已受理'}
+    if instance.operation_status != 'idle':
+        raise HTTPException(status_code=409, detail='实例正在执行其他操作')
+    if action == 'restart' and instance.desired_state != 'running':
+        raise HTTPException(status_code=409, detail='已停止的实例不能重启')
+    try:
+        core, apps = make_instance_clients()
+        deployment = read_optional(apps.read_namespaced_deployment, instance.deployment_name, user.namespace_name)
+        if deployment is None:
+            raise WorkloadNotFound()
+        verify_ownership(deployment, user, instance)
+        if action in ('start', 'stop') and instance.desired_state == target and deployment.spec.replicas == (1 if action == 'start' else 0):
+            return {'message': '请求已受理'}
+        if action == 'restart' and not any(pod_ready(p) for p in instance_pods(core, user, instance)):
+            raise HTTPException(status_code=409, detail='实例尚未就绪，不能重启')
+    except HTTPException:
+        raise
+    except (WorkloadNotFound, OwnershipError):
+        raise HTTPException(status_code=409, detail='实例工作负载不存在或归属异常') from None
+    except Exception:
+        raise HTTPException(status_code=503, detail='Kubernetes API 暂不可用') from None
+    instance.desired_state = instance.desired_state if action == 'restart' else target
+    instance.operation_status = 'restarting' if action == 'restart' else pending
+    # MySQL DATETIME stores whole seconds; use the same value in the rollout annotation.
+    instance.operation_started_at = utcnow().replace(microsecond=0)
+    instance.operation_error_code = None
+    timestamp = instance.operation_started_at.replace(tzinfo=timezone.utc).isoformat()
+    db.commit()
+    try:
+        if action == 'restart':
+            restart_instance(user, instance, apps, timestamp)
+        else:
+            scale_instance(user, instance, apps, 1 if action == 'start' else 0)
+    except Exception:
+        # Keep the committed intent: a timeout can mean the API accepted the patch.
+        raise HTTPException(status_code=503, detail='操作结果待确认，系统将继续协调') from None
+    return {'message': '请求已受理'}
+
+
+@router.post('/{instance_id}/start', status_code=202, dependencies=[Depends(reject_namespace_query)])
+def start_instance(instance_id: int, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+    return _set_lifecycle(instance_id, 'start', user, db)
+
+
+@router.post('/{instance_id}/stop', status_code=202, dependencies=[Depends(reject_namespace_query)])
+def stop_instance(instance_id: int, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+    return _set_lifecycle(instance_id, 'stop', user, db)
+
+
+@router.post('/{instance_id}/restart', status_code=202, dependencies=[Depends(reject_namespace_query)])
+def restart_instance_api(instance_id: int, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+    return _set_lifecycle(instance_id, 'restart', user, db)
+
+
+@router.delete('/{instance_id}', status_code=202, dependencies=[Depends(reject_namespace_query)])
+def delete_instance(instance_id: int, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+    instance = _owned_locked(db, instance_id, user)
+    if instance.cleanup_action == 'user_delete' and instance.operation_status in ('deleting', 'cleanup_pending'):
+        return {'message': '删除请求已受理'}
+    instance.operation_status = 'deleting'
+    instance.desired_state = 'stopped'
+    instance.cleanup_action = 'user_delete'
+    instance.operation_started_at = utcnow()
+    instance.operation_error_code = None
+    db.commit()
+    return {'message': '删除请求已受理'}
+
+
+@router.get('/{instance_id}/logs', dependencies=[Depends(reject_namespace_query)])
+def instance_logs(instance_id: int, tail_lines: int = 200, user: User = Depends(authenticated_user),
+                  db: Session = Depends(get_db)):
+    if not 1 <= tail_lines <= settings.instance_log_max_tail_lines:
+        raise HTTPException(status_code=422, detail='日志行数超出范围')
+    instance = db.scalars(select(Instance).where(Instance.id == instance_id, Instance.user_id == user.id)).first()
+    if instance is None:
+        raise HTTPException(status_code=404, detail='实例不存在')
+    try:
+        core, _ = make_instance_clients()
+        pods = instance_pods(core, user, instance)
+        if not pods:
+            raise HTTPException(status_code=409, detail='当前没有可读取日志的 Pod')
+        pod = max(pods, key=lambda item: str(item.metadata.creation_timestamp or ''))
+        verify_ownership(pod, user, instance)
+        logs = core.read_namespaced_pod_log(pod.metadata.name, user.namespace_name, container='workload',
+                                            tail_lines=tail_lines, timestamps=True, _request_timeout=8)
+        return {'instance_id': instance.id, 'pod_name': pod.metadata.name, 'container_name': 'workload',
+                'tail_lines': tail_lines, 'logs': logs}
+    except HTTPException:
+        raise
+    except OwnershipError:
+        raise HTTPException(status_code=409, detail='Pod 归属异常') from None
+    except Exception:
+        raise HTTPException(status_code=503, detail='日志暂不可用') from None
+
+
+@router.post('/{instance_id}/recreate', status_code=202, dependencies=[Depends(reject_namespace_query)])
+def recreate_instance(instance_id: int, body: InstanceRecreate, user: User = Depends(authenticated_user),
+                      db: Session = Depends(get_db)):
+    instance = _owned_locked(db, instance_id, user)
+    if instance.creation_status != 'failed' or instance.operation_status != 'idle' or instance.cleanup_action is not None:
+        raise HTTPException(status_code=409, detail='上次创建资源仍在清理或状态不允许重建')
+    if user.namespace_status != 'ready' or user.namespace_name != user.username or user.namespace_name in RESERVED_USERNAMES:
+        raise HTTPException(status_code=409, detail='工作空间未就绪')
+    bounds = resource_bounds(settings)
+    if any(not bounds[key][0] <= getattr(body, key) <= bounds[key][1] for key in bounds):
+        raise HTTPException(status_code=422, detail='实例规格不在允许范围内')
+    image = db.get(ContainerImage, body.image_id, with_for_update=True)
+    if image is None or not image.is_active:
+        raise HTTPException(status_code=404, detail='镜像不存在或不可用')
+    try:
+        core, apps = make_instance_clients()
+        ensure_protection(core, user.namespace_name)
+        if (read_optional(apps.read_namespaced_deployment, instance.deployment_name, user.namespace_name)
+                or instance_pods(core, user, instance)
+                or read_optional(core.read_namespaced_persistent_volume_claim, instance.pvc_name, user.namespace_name)):
+            raise HTTPException(status_code=409, detail='上次创建资源仍在清理')
+    except HTTPException:
+        raise
+    except CreationError as error:
+        raise HTTPException(status_code=error.status, detail='工作空间资源保护未就绪') from None
+    except Exception:
+        raise HTTPException(status_code=503, detail='Kubernetes API 暂不可用') from None
+    snapshot = SimpleNamespace(image_pull_policy=image.image_pull_policy, startup_command=image.startup_command, startup_args=image.startup_args)
+    instance.image_id = image.id
+    instance.image_ref = image.image_ref
+    instance.cpu_millicores = body.cpu_millicores
+    instance.memory_mib = body.memory_mib
+    instance.storage_gib = body.storage_gib
+    instance.creation_status = 'provisioning'
+    instance.desired_state = 'running'
+    instance.operation_status = 'idle'
+    instance.provisioning_started_at = utcnow()
+    instance.failure_code = None
+    instance.operation_error_code = None
+    db.commit()
+    instance = _owned_locked(db, instance_id, user)
+    if instance.creation_status != 'provisioning' or instance.operation_status != 'idle':
+        raise HTTPException(status_code=409, detail='实例状态已变化，请刷新')
+    try:
+        create_resources(user, instance, snapshot, core, apps)
+    except Exception as error:
+        instance.failure_code = error.code if isinstance(error, CreationError) else 'provisioning_error'
+        if isinstance(error, CreationError) and error.code != 'kubernetes_unavailable':
+            instance.creation_status = 'failed'
+            instance.operation_status = 'cleanup_pending'
+            instance.cleanup_action = 'creation_failure'
+        db.commit()
+        raise HTTPException(status_code=error.status if isinstance(error, CreationError) else 503, detail='重新创建失败，资源清理中') from None
+    db.commit()
+    return {'message': '重新创建请求已提交'}
