@@ -11,6 +11,32 @@ from app.services.resource_quota_service import build_namespace_resource_quota, 
 logger = logging.getLogger('uvicorn.error')
 QUOTA_NAME = 'mini-paas-quota'
 LIMITS_NAME = 'mini-paas-limits'
+EXEC_BINDING_NAME = 'mini-paas-backend-pod-exec'
+
+
+def provision_exec_rolebinding(namespace):
+    rbac = client.RbacAuthorizationV1Api()
+    body = client.V1RoleBinding(
+        metadata=client.V1ObjectMeta(name=EXEC_BINDING_NAME, namespace=namespace),
+        role_ref=client.V1RoleRef(api_group='rbac.authorization.k8s.io', kind='ClusterRole', name='mini-paas-user-pod-exec'),
+        subjects=[client.RbacV1Subject(kind='ServiceAccount', name='mini-paas-backend', namespace='niu-service')])
+    try:
+        existing = rbac.read_namespaced_role_binding(EXEC_BINDING_NAME, namespace, _request_timeout=8)
+    except ApiException as error:
+        if error.status != 404:
+            raise
+        try:
+            rbac.create_namespaced_role_binding(namespace, body, _request_timeout=8)
+            return
+        except ApiException as creation_error:
+            if creation_error.status != 409:
+                raise
+        existing = rbac.read_namespaced_role_binding(EXEC_BINDING_NAME, namespace, _request_timeout=8)
+    ref, subjects = existing.role_ref, existing.subjects or []
+    if ((ref.api_group, ref.kind, ref.name) != ('rbac.authorization.k8s.io', 'ClusterRole', 'mini-paas-user-pod-exec')
+            or len(subjects) != 1 or (subjects[0].kind, subjects[0].name, subjects[0].namespace)
+            != ('ServiceAccount', 'mini-paas-backend', 'niu-service')):
+        raise ValueError('exec role binding conflict')
 
 
 def make_clients():
@@ -91,6 +117,7 @@ def provision_user_namespace(db, user) -> bool:
                 if (existing.metadata.labels or {}).get('mini-paas.io/user-id') != str(user_id):
                     raise ValueError('namespace ownership conflict')
                 core.patch_namespace(namespace, {'metadata': {'labels': labels}})
+                provision_exec_rolebinding(namespace)
                 policy = {'apiVersion': 'networking.k8s.io/v1', 'kind': 'NetworkPolicy',
                           'metadata': {'name': 'default-deny-ingress', 'namespace': namespace},
                           'spec': {'podSelector': {}, 'policyTypes': ['Ingress'], 'ingress': [{'from': [{'podSelector': {}}]}]}}
