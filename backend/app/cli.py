@@ -10,8 +10,24 @@ def main(argv=None):
     commands = parser.add_subparsers(dest='command', required=True)
     provision = commands.add_parser('provision-namespace')
     provision.add_argument('--username', required=True)
+    commands.add_parser('provision-all-user-namespaces')
     args = parser.parse_args(argv)
     with SessionLocal() as db:
+        if args.command == 'provision-all-user-namespaces':
+            ids = list(db.scalars(select(User.id).order_by(User.id)).all())
+            success = failed = 0
+            for user_id in ids:
+                try:
+                    user = db.get(User, user_id)
+                    if user and provision_user_namespace(db, user):
+                        success += 1
+                    else:
+                        failed += 1
+                except Exception:
+                    db.rollback()
+                    failed += 1
+            print(f'Namespace 初始化：成功 {success}，失败 {failed}')
+            return 1 if failed else 0
         user = db.scalars(select(User).where(User.username == args.username)).first()
         if user is None:
             print('用户不存在')

@@ -1,0 +1,26 @@
+from datetime import datetime
+from sqlalchemy import DateTime, ForeignKey, String, UniqueConstraint, func
+from sqlalchemy.dialects.mysql import BIGINT, INTEGER
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+from app.db.base import Base
+
+
+class Instance(Base):
+    __tablename__ = 'instances'
+    __table_args__ = (UniqueConstraint('user_id', 'name', name='uq_instances_user_name'),
+                      {'mysql_engine': 'InnoDB', 'mysql_charset': 'utf8mb4'})
+    id: Mapped[int] = mapped_column(BIGINT(unsigned=True), primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BIGINT(unsigned=True), ForeignKey('users.id', ondelete='RESTRICT'), nullable=False, index=True)
+    image_id: Mapped[int] = mapped_column(BIGINT(unsigned=True), ForeignKey('container_images.id', ondelete='RESTRICT'), nullable=False)
+    name: Mapped[str] = mapped_column(String(40), nullable=False)
+    image_ref: Mapped[str] = mapped_column(String(512), nullable=False)
+    cpu_millicores: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    memory_mib: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    storage_gib: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    deployment_name: Mapped[str] = mapped_column(String(63), nullable=False, unique=True)
+    pvc_name: Mapped[str] = mapped_column(String(63), nullable=False, unique=True)
+    creation_status: Mapped[str] = mapped_column(String(16), nullable=False, server_default='provisioning')
+    failure_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.utc_timestamp())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.utc_timestamp(), onupdate=func.utc_timestamp())
+    image = relationship('ContainerImage')
