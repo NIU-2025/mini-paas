@@ -71,7 +71,7 @@ def provision_user_namespace(db, user) -> bool:
         core.patch_namespace(user.namespace_name, {'metadata': {'labels': labels}})
         policy = {'apiVersion': 'networking.k8s.io/v1', 'kind': 'NetworkPolicy',
                   'metadata': {'name': 'default-deny-ingress', 'namespace': user.namespace_name},
-                  'spec': {'podSelector': {}, 'policyTypes': ['Ingress'], 'ingress': []}}
+                  'spec': {'podSelector': {}, 'policyTypes': ['Ingress'], 'ingress': [{'from': [{'podSelector': {}}]}]}}
         try:
             network.read_namespaced_network_policy('default-deny-ingress', user.namespace_name)
         except ApiException as error:

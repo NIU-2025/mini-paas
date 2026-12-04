@@ -35,3 +35,12 @@ class NamespaceTests(unittest.TestCase):
         self.assertTrue(provision_user_namespace(self.db, self.user))
         self.assertEqual(self.user.namespace_status, 'ready')
         self.core.create_namespace.assert_not_called()
+
+    @patch('app.services.namespace_service.make_clients')
+    def test_policy_allows_only_same_namespace_ingress(self, clients):
+        clients.return_value = (self.core, self.network)
+        self.core.read_namespace.return_value.metadata.labels = {'mini-paas.io/user-id': '7'}
+        self.assertTrue(provision_user_namespace(self.db, self.user))
+        policy = self.network.patch_namespaced_network_policy.call_args.args[2]
+        self.assertEqual(policy['spec']['policyTypes'], ['Ingress'])
+        self.assertEqual(policy['spec']['ingress'], [{'from': [{'podSelector': {}}]}])

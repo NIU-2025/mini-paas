@@ -68,6 +68,7 @@ class InstanceServiceTests(unittest.TestCase):
             ensure_protection(self.core, 'alice')
         self.assertEqual(error.exception.status, 409)
 
+    @patch('app.services.instance_service.settings.user_namespace_quota_storage', '20Gi')
     def test_configured_resource_protection_is_accepted(self):
         hard = {'requests.cpu': '2', 'limits.cpu': '2', 'requests.memory': '2Gi', 'limits.memory': '2Gi',
                 'requests.storage': '20Gi', 'pods': '3', 'persistentvolumeclaims': '3'}

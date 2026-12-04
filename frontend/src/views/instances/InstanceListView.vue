@@ -1,22 +1,30 @@
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { onMounted, onUnmounted, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { getAvailableImages } from '../../api/images'
-import { getInstances, getInstanceOptions, createInstance } from '../../api/instances'
+import { getInstances, getInstanceOptions, createInstance, startInstance, stopInstance, restartInstance, deleteInstance, recreateInstance, getInstanceLogs } from '../../api/instances'
 import { instancePayload, validInstanceName, validResourceSize } from '../../utils/instances'
+import { instanceState, isTransitioning } from '../../utils/lifecycle'
 
 const rows = ref([]), loading = ref(false), error = ref(false), dialog = ref(false), optionsLoading = ref(false), submitting = ref(false)
 const images = ref([]), options = ref({ cpu_millicores: [], memory_mib: [], storage_gib: [], minimums: {}, limits: {} })
 const form = reactive({ name: '', image_id: null, cpu_millicores: null, memory_mib: null, storage_gib: null })
 const detail = ref(null)
+const recreateId = ref(null), operationId = ref(null), logDialog = ref(false), logRow = ref(null), logLines = ref(200), logs = ref(''), logLoading = ref(false)
+let timer, disposed = false
+function schedule() {
+  clearTimeout(timer)
+  if (!disposed && rows.value.some(isTransitioning)) timer = setTimeout(refresh, 5000)
+}
 async function refresh() {
   if (loading.value) return
   loading.value = true
-  try { rows.value = (await getInstances()).data; error.value = false } catch { error.value = true } finally { loading.value = false }
+  try { const result = (await getInstances()).data; if (!disposed) { rows.value = result; error.value = false } } catch { if (!disposed) error.value = true } finally { loading.value = false; schedule() }
 }
-async function open() {
+async function open(row = null) {
+  recreateId.value = row?.id ?? null
   dialog.value = true; optionsLoading.value = true
-  Object.assign(form, { name: '', image_id: null, cpu_millicores: null, memory_mib: null, storage_gib: null })
+  Object.assign(form, { name: row?.name ?? '', image_id: row?.image_id ?? null, cpu_millicores: row?.cpu_millicores ?? null, memory_mib: row?.memory_mib ?? null, storage_gib: row?.storage_gib ?? null })
   try { const [a, b] = await Promise.all([getAvailableImages(), getInstanceOptions()]); images.value = a.data; options.value = b.data }
   catch { images.value = []; ElMessage.error('无法获取镜像或规格，请重试') } finally { optionsLoading.value = false }
 }
@@ -27,30 +35,73 @@ async function submit() {
     if (!validResourceSize(form[field], options.value.minimums?.[field], options.value.limits?.[field])) return ElMessage.warning('请填写允许范围内的整数资源规格')
   }
   submitting.value = true
-  try { await createInstance(instancePayload(form)); dialog.value = false; ElMessage.success('实例创建请求已提交，Pod 正在启动'); await refresh() }
+  try {
+    const payload = instancePayload(form)
+    if (recreateId.value !== null) { const { name, ...spec } = payload; await recreateInstance(recreateId.value, spec) }
+    else await createInstance(payload)
+    dialog.value = false; ElMessage.success(recreateId.value === null ? '实例创建请求已提交，Pod 正在启动' : '重新创建请求已提交'); await refresh()
+  }
   catch (e) {
     const status = e.response?.status
     const messages = { 404: '镜像不存在或已停用', 409: '工作空间未就绪、名称重复或资源额度不足', 422: '实例参数不符合要求', 503: 'Kubernetes API 暂不可用' }
     ElMessage.error(messages[status] || '提交失败，请稍后重试')
   } finally { submitting.value = false }
 }
-onMounted(refresh)
+async function act(row, action) {
+  const prompts = {
+    stop: `确定停止实例「${row.name}」吗？停止后容器将退出，但工作空间文件会保留，之后可以再次启动。`,
+    restart: `确定重启实例「${row.name}」吗？重启期间短暂不可用，工作空间数据会保留。`,
+    delete: `确定永久删除实例「${row.name}」吗？将删除 Deployment、Pod、PVC 和实例记录。/workspace 中的代码、模型、数据和文件会永久删除；PV 和底层存储回收取决于 StorageClass 策略。`,
+  }
+  try {
+    if (prompts[action]) await ElMessageBox.confirm(prompts[action], '确认操作', { type: 'warning', confirmButtonText: action === 'delete' ? '永久删除' : '确认' })
+    operationId.value = row.id
+    await ({ start: startInstance, stop: stopInstance, restart: restartInstance, delete: deleteInstance })[action](row.id)
+    ElMessage.success('请求已提交'); await refresh()
+  } catch (e) {
+    if (e === 'cancel' || e === 'close') return
+    ElMessage.error(({ 404: '实例不存在', 409: '当前状态不允许该操作，请刷新', 503: 'Kubernetes 服务暂不可用' })[e.response?.status] || '操作失败，请稍后重试')
+    await refresh()
+  } finally { operationId.value = null }
+}
+async function showLogs(row) { logRow.value = row; logs.value = ''; logLines.value = Math.min(200, options.value.log_max_tail_lines ?? 500); logDialog.value = true; await loadLogs() }
+async function loadLogs() {
+  if (!logRow.value) return
+  logLoading.value = true
+  try { logs.value = (await getInstanceLogs(logRow.value.id, logLines.value)).data.logs || '' }
+  catch (e) { ElMessage.error(e.response?.status === 409 ? '当前没有可读取日志的 Pod' : '日志读取失败') } finally { logLoading.value = false }
+}
+onMounted(async () => {
+  try { options.value = (await getInstanceOptions()).data } catch { /* creation dialog retries */ }
+  await refresh()
+})
+onUnmounted(() => { disposed = true; clearTimeout(timer) })
 </script>
 <template>
   <main><p><router-link to="/">返回首页</router-link></p><h1>我的实例</h1>
-    <el-button type="primary" @click="open">创建实例</el-button><el-button :loading="loading" @click="refresh">刷新</el-button>
+    <el-button type="primary" @click="open()">创建实例</el-button><el-button :loading="loading" @click="refresh">刷新</el-button>
     <el-alert v-if="error" title="加载失败，保留上一次成功数据；请点击刷新重试" type="error" :closable="false" />
     <el-table v-loading="loading" :data="rows">
       <el-table-column prop="name" label="实例名称" min-width="120" /><el-table-column prop="image_name" label="镜像" min-width="120" />
       <el-table-column label="CPU / 内存 / 存储" min-width="180"><template #default="{row}">{{ row.cpu_millicores }}m / {{ row.memory_mib }}Mi / {{ row.storage_gib }}Gi</template></el-table-column>
       <el-table-column prop="creation_status" label="创建状态" min-width="110" /><el-table-column prop="pod_phase" label="Pod 状态" min-width="100" />
+      <el-table-column label="实例状态" min-width="150"><template #default="{row}">{{ instanceState(row) }}</template></el-table-column>
+      <el-table-column prop="desired_state" label="期望" min-width="90" /><el-table-column prop="operation_error_code" label="操作错误" min-width="120" />
       <el-table-column label="Ready" width="80"><template #default="{row}">{{ row.pod_ready ? '是' : '否' }}</template></el-table-column>
       <el-table-column prop="node_name" label="Node" min-width="120" /><el-table-column prop="restart_count" label="重启" width="70" />
       <el-table-column prop="container_waiting_reason" label="等待原因" min-width="150" /><el-table-column prop="created_at" label="创建时间" min-width="180" />
-      <el-table-column label="操作" width="80"><template #default="{row}"><el-button link @click="detail = row">详情</el-button></template></el-table-column>
+      <el-table-column label="操作" min-width="290"><template #default="{row}">
+        <el-button link @click="detail = row">详情</el-button>
+        <el-button v-if="row.creation_status === 'created' && row.desired_state === 'stopped' && row.operation_status === 'idle'" link :disabled="operationId === row.id" @click="act(row, 'start')">启动</el-button>
+        <el-button v-if="row.creation_status === 'created' && row.desired_state === 'running' && row.operation_status === 'idle'" link :disabled="operationId === row.id" @click="act(row, 'stop')">停止</el-button>
+        <el-button v-if="row.creation_status === 'created' && row.desired_state === 'running' && row.pod_ready && row.operation_status === 'idle'" link :disabled="operationId === row.id" @click="act(row, 'restart')">重启</el-button>
+        <el-button v-if="row.pod_name" link @click="showLogs(row)">日志</el-button>
+        <el-button v-if="row.creation_status === 'failed' && row.operation_status === 'idle'" link @click="open(row)">重新创建</el-button>
+        <el-button link type="danger" :disabled="operationId === row.id || row.operation_status === 'deleting' || (row.operation_status === 'cleanup_pending' && row.cleanup_action === 'user_delete')" @click="act(row, 'delete')">删除</el-button>
+      </template></el-table-column>
     </el-table>
-    <el-dialog v-model="dialog" title="创建实例" width="min(520px, 95vw)"><p>实例将自动创建在当前账号的工作空间中。</p><p>CPU：1000m = 1 核；内存：1024Mi = 1Gi。存储以 Gi 为单位。</p>
-      <el-form label-position="top" v-loading="optionsLoading"><el-form-item label="实例名称"><el-input v-model="form.name" maxlength="40" /></el-form-item>
+    <el-dialog v-model="dialog" :title="recreateId === null ? '创建实例' : '重新创建失败实例'" width="min(520px, 95vw)"><p>实例将自动创建在当前账号的工作空间中。</p><p v-if="recreateId !== null">重新创建将使用空的工作目录，失败尝试的数据不会保留。</p><p>CPU：1000m = 1 核；内存：1024Mi = 1Gi。存储以 Gi 为单位。</p>
+      <el-form label-position="top" v-loading="optionsLoading"><el-form-item label="实例名称"><el-input v-model="form.name" maxlength="40" :disabled="recreateId !== null" /></el-form-item>
         <el-form-item label="容器镜像"><el-select v-model="form.image_id" placeholder="选择镜像"><el-option v-for="image in images" :key="image.id" :value="image.id" :label="`${image.display_name} · ${image.image_ref}${image.description ? ' · ' + image.description : ''}`" /></el-select><p v-if="!optionsLoading && !images.length">暂无可用镜像，请联系管理员。</p></el-form-item>
         <el-form-item :label="`CPU（m，${options.minimums?.cpu_millicores ?? '—'}–${options.limits?.cpu_millicores ?? '—'}）`"><el-input v-model.number="form.cpu_millicores" type="number" step="1" :min="options.minimums?.cpu_millicores" :max="options.limits?.cpu_millicores" placeholder="手动输入整数" /><el-select v-model="form.cpu_millicores" placeholder="或选择预设"><el-option v-for="n in options.cpu_millicores" :key="n" :value="n" :label="`${n}m`" /></el-select></el-form-item>
         <el-form-item :label="`Memory（Mi，${options.minimums?.memory_mib ?? '—'}–${options.limits?.memory_mib ?? '—'}）`"><el-input v-model.number="form.memory_mib" type="number" step="1" :min="options.minimums?.memory_mib" :max="options.limits?.memory_mib" placeholder="手动输入整数" /><el-select v-model="form.memory_mib" placeholder="或选择预设"><el-option v-for="n in options.memory_mib" :key="n" :value="n" :label="`${n}Mi`" /></el-select></el-form-item>
@@ -58,6 +109,7 @@ onMounted(refresh)
       <template #footer><el-button @click="dialog = false">取消</el-button><el-button type="primary" :disabled="optionsLoading || !images.length" :loading="submitting" @click="submit">提交</el-button></template>
     </el-dialog>
     <el-dialog :model-value="!!detail" title="实例详情" @close="detail = null"><template v-if="detail"><p>实例：{{ detail.name }}</p><p>镜像快照：{{ detail.image_ref }}</p><p>创建状态：{{ detail.creation_status }} {{ detail.failure_code || '' }}</p><p>Pod：{{ detail.pod_name || '暂无' }} · {{ detail.pod_phase }} · Ready：{{ detail.pod_ready ? '是' : '否' }}</p><p>等待原因：{{ detail.container_waiting_reason || '无' }}；终止原因：{{ detail.container_terminated_reason || '无' }}</p></template></el-dialog>
+    <el-dialog v-model="logDialog" title="最近日志" width="min(900px, 95vw)"><p>Pod：{{ logRow?.pod_name }}</p><el-select v-model="logLines" style="width: 150px"><el-option v-for="n in [...new Set([100, 200, 500, options.log_max_tail_lines ?? 500])].filter(n => n <= (options.log_max_tail_lines ?? 500))" :key="n" :label="`${n} 行`" :value="n" /></el-select><el-button :loading="logLoading" @click="loadLogs">刷新日志</el-button><pre v-loading="logLoading">{{ logs || '当前暂无日志' }}</pre></el-dialog>
   </main>
 </template>
-<style scoped>main{max-width:1450px;margin:40px auto;padding:0 20px}.el-table,.el-alert{margin-top:16px}.el-select{width:100%}</style>
+<style scoped>main{max-width:1450px;margin:40px auto;padding:0 20px}.el-table,.el-alert{margin-top:16px}.el-select{width:100%}pre{white-space:pre-wrap;max-height:55vh;overflow:auto;background:#f5f5f5;padding:12px}</style>

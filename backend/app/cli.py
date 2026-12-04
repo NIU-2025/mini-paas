@@ -11,7 +11,16 @@ def main(argv=None):
     provision = commands.add_parser('provision-namespace')
     provision.add_argument('--username', required=True)
     commands.add_parser('provision-all-user-namespaces')
+    commands.add_parser('reconcile-instances')
     args = parser.parse_args(argv)
+    if args.command == 'reconcile-instances':
+        from app.services.instance_reconciler import reconcile_instances
+        try:
+            reconcile_instances()
+            return 0
+        except Exception:
+            print('协调任务暂不可用，请检查集群连接和配置')
+            return 1
     with SessionLocal() as db:
         if args.command == 'provision-all-user-namespaces':
             ids = list(db.scalars(select(User.id).order_by(User.id)).all())

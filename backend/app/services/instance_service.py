@@ -105,13 +105,14 @@ def instance_runtime(instance, pods):
                 and (p.metadata.labels or {}).get('mini-paas.io/user-id') == str(instance.user_id)
                 and (p.metadata.labels or {}).get('mini-paas.io/managed-by') == 'mini-paas']
     if not matching:
-        return {'pod_name': None, 'pod_phase': 'Unknown', 'pod_ready': False, 'node_name': None,
+        return {'pod_name': None, 'pod_phase': 'Unknown', 'pod_ready': False, 'pod_created_at': None, 'node_name': None,
                 'restart_count': 0, 'container_waiting_reason': None, 'container_terminated_reason': None}
     pod = sorted(matching, key=lambda p: str(getattr(p.metadata, 'creation_timestamp', None) or ''), reverse=True)[0]
     statuses = pod.status.container_statuses or []
     waiting = next((s.state.waiting.reason for s in statuses if s.state and s.state.waiting), None)
     terminated = next((s.state.terminated.reason for s in statuses if s.state and s.state.terminated), None)
     return {'pod_name': pod.metadata.name, 'pod_phase': pod.status.phase or 'Unknown',
-            'pod_ready': bool(statuses) and all(s.ready for s in statuses), 'node_name': pod.spec.node_name,
+            'pod_created_at': getattr(pod.metadata, 'creation_timestamp', None),
+            'pod_ready': any(c.type == 'Ready' and c.status == 'True' for c in (getattr(pod.status, 'conditions', None) or [])), 'node_name': pod.spec.node_name,
             'restart_count': sum(s.restart_count or 0 for s in statuses),
             'container_waiting_reason': waiting, 'container_terminated_reason': terminated}

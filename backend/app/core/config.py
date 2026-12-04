@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     instance_max_cpu_millicores: int = 1000
     instance_max_memory_mib: int = 1024
     instance_max_storage_gib: int = 10
+    instance_provisioning_timeout_seconds: int = 600
+    instance_reconcile_batch_size: int = 100
+    instance_log_max_tail_lines: int = 500
 
     def database_url(self):
         return URL.create('mysql+pymysql', username=self.db_user, password=self.db_password,
