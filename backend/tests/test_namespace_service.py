@@ -12,6 +12,7 @@ class NamespaceTests(unittest.TestCase):
         self.core, self.network = Mock(), Mock()
         guard = patch('app.services.namespace_service.quota_sync_guard').start()
         session = patch('app.services.namespace_service.Session').start()
+        self.binding = patch('app.services.namespace_service.provision_exec_rolebinding').start()
         self.addCleanup(patch.stopall)
         guard.return_value.__enter__.return_value = MagicMock()
         work = session.return_value.__enter__.return_value
@@ -27,6 +28,7 @@ class NamespaceTests(unittest.TestCase):
         self.assertFalse(provision_user_namespace(self.db, self.user))
         self.assertEqual(self.user.namespace_status, 'failed')
         self.core.patch_namespace.assert_not_called()
+        self.binding.assert_not_called()
 
     @patch('app.services.namespace_service.make_clients')
     def test_namespace_creation_failure_preserves_user(self, clients):

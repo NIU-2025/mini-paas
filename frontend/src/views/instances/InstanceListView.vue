@@ -7,11 +7,14 @@ import { instancePayload, validInstanceName, validResourceSize } from '../../uti
 import { instanceState, isTransitioning } from '../../utils/lifecycle'
 import { getMyResourceQuota } from '../../api/resourceQuotas'
 import ResourceQuota from '../../components/ResourceQuota.vue'
+import InstanceTerminal from '../../components/InstanceTerminal.vue'
+import { canOpenTerminal } from '../../utils/terminal'
 
 const rows = ref([]), loading = ref(false), error = ref(false), dialog = ref(false), optionsLoading = ref(false), submitting = ref(false)
 const images = ref([]), options = ref({ cpu_millicores: [], memory_mib: [], storage_gib: [], minimums: {}, limits: {} })
 const form = reactive({ name: '', image_id: null, cpu_millicores: null, memory_mib: null, storage_gib: null })
 const detail = ref(null)
+const terminalRow = ref(null)
 const quota = ref(null)
 const quotaReady = computed(() => quota.value && !quota.value.over_quota && quota.value.k8s_sync_status === 'synced' && quota.value.quota_version === quota.value.k8s_synced_version)
 async function refreshQuota() { try { quota.value = (await getMyResourceQuota()).data } catch { quota.value = null } }
@@ -102,6 +105,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
       <el-table-column prop="container_waiting_reason" label="等待原因" min-width="150" /><el-table-column prop="created_at" label="创建时间" min-width="180" />
       <el-table-column label="操作" min-width="290"><template #default="{row}">
         <el-button link @click="detail = row">详情</el-button>
+        <el-button v-if="canOpenTerminal(row)" link type="primary" @click="terminalRow = row">终端</el-button>
         <el-button v-if="row.creation_status === 'created' && row.desired_state === 'stopped' && row.operation_status === 'idle'" link :disabled="operationId === row.id" @click="act(row, 'start')">启动</el-button>
         <el-button v-if="row.creation_status === 'created' && row.desired_state === 'running' && row.operation_status === 'idle'" link :disabled="operationId === row.id" @click="act(row, 'stop')">停止</el-button>
         <el-button v-if="row.creation_status === 'created' && row.desired_state === 'running' && row.pod_ready && row.operation_status === 'idle'" link :disabled="operationId === row.id" @click="act(row, 'restart')">重启</el-button>
@@ -118,6 +122,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
         <el-form-item :label="`工作空间存储（Gi，${options.minimums?.storage_gib ?? '—'}–${options.limits?.storage_gib ?? '—'}）`"><el-input v-model.number="form.storage_gib" type="number" step="1" :min="options.minimums?.storage_gib" :max="options.limits?.storage_gib" placeholder="手动输入整数" /><el-select v-model="form.storage_gib" placeholder="或选择预设"><el-option v-for="n in options.storage_gib" :key="n" :value="n" :label="`${n}Gi`" /></el-select></el-form-item></el-form>
       <template #footer><el-button @click="dialog = false">取消</el-button><el-button type="primary" :disabled="optionsLoading || !images.length || !quotaReady" :loading="submitting" @click="submit">提交</el-button></template>
     </el-dialog>
+    <el-dialog :model-value="!!terminalRow" :title="`终端：${terminalRow?.name || ''}`" width="min(1000px, 95vw)" destroy-on-close @close="terminalRow = null"><InstanceTerminal v-if="terminalRow" :instance-id="terminalRow.id" /></el-dialog>
     <el-dialog :model-value="!!detail" title="实例详情" @close="detail = null"><template v-if="detail"><p>实例：{{ detail.name }}</p><p>镜像快照：{{ detail.image_ref }}</p><p>创建状态：{{ detail.creation_status }} {{ detail.failure_code || '' }}</p><p>Pod：{{ detail.pod_name || '暂无' }} · {{ detail.pod_phase }} · Ready：{{ detail.pod_ready ? '是' : '否' }}</p><p>等待原因：{{ detail.container_waiting_reason || '无' }}；终止原因：{{ detail.container_terminated_reason || '无' }}</p></template></el-dialog>
     <el-dialog v-model="logDialog" title="最近日志" width="min(900px, 95vw)"><p>Pod：{{ logRow?.pod_name }}</p><el-select v-model="logLines" style="width: 150px"><el-option v-for="n in [...new Set([100, 200, 500, options.log_max_tail_lines ?? 500])].filter(n => n <= (options.log_max_tail_lines ?? 500))" :key="n" :label="`${n} 行`" :value="n" /></el-select><el-button :loading="logLoading" @click="loadLogs">刷新日志</el-button><pre v-loading="logLoading">{{ logs || '当前暂无日志' }}</pre></el-dialog>
   </main>
