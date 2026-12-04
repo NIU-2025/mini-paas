@@ -6,6 +6,8 @@ from app.db.session import SessionLocal
 from app.models import Instance, User
 from app.services.instance_lifecycle import cleanup_instance, instance_pods, scale_instance, restart_instance, _deployment, read_optional, verify_ownership, OwnershipError, WorkloadNotFound
 from app.services.instance_service import make_instance_clients
+from app.services.resource_quota_service import (lock_user_quota, release_instance_resources, QuotaError,
+    reconcile_resource_quotas, audit_resource_quotas)
 
 logger = logging.getLogger('uvicorn.error')
 
@@ -27,14 +29,23 @@ def reconcile_one(db, user, instance, core, apps, now):
             return
         try:
             if cleanup_instance(user, instance, core, apps):
-                if instance.cleanup_action == 'user_delete':
-                    db.delete(instance)
-                elif instance.cleanup_action == 'creation_failure':
-                    instance.operation_status = 'idle'
-                    instance.cleanup_action = None
-                    instance.operation_error_code = None
+                # Keep reservation until Kubernetes has confirmed every object is gone.
+                # A savepoint prevents a caught release error from committing partial counters.
+                with db.begin_nested():
+                    quota = lock_user_quota(db, instance.user_id)
+                    release_instance_resources(db, quota, instance)
+                    db.flush()  # Allocation FK is RESTRICT; delete it before its instance.
+                    if instance.cleanup_action == 'user_delete':
+                        db.delete(instance)
+                    elif instance.cleanup_action == 'creation_failure':
+                        instance.operation_status = 'idle'
+                        instance.cleanup_action = None
+                        instance.operation_error_code = None
             else:
                 instance.operation_status = 'cleanup_pending'
+        except QuotaError as error:
+            instance.operation_status = 'cleanup_pending'
+            instance.operation_error_code = error.code
         except OwnershipError:
             instance.operation_status = 'cleanup_pending'
             instance.operation_error_code = 'ownership_conflict'
@@ -95,7 +106,12 @@ def reconcile_one(db, user, instance, core, apps, now):
 
 
 def reconcile_instances():
-    core, apps = make_instance_clients()
+    reconcile_resource_quotas()
+    try:
+        core, apps = make_instance_clients()
+    except Exception:
+        audit_resource_quotas()
+        raise
     # Select IDs first; each instance is then independently locked and committed.
     with SessionLocal() as db:
         ids = list(db.scalars(select(Instance.id).where(or_(Instance.creation_status == 'provisioning',
@@ -128,3 +144,4 @@ def reconcile_instances():
             except Exception as error:
                 db.rollback()
                 logger.warning('Instance reconciliation failed: %s', type(error).__name__)
+    audit_resource_quotas()

@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 from fastapi import HTTPException
 from app.api.auth import register, reset_password
 from app.core.security import hash_code
-from app.models import EmailVerificationCode, Role
+from app.models import EmailVerificationCode, Role, UserResourceQuota
 from app.schemas.auth import RegisterRequest, ResetRequest
 
 
@@ -27,7 +27,8 @@ class RegistrationTests(unittest.TestCase):
         self.db.scalar.return_value = Role(role_code='user', role_name='普通用户')
         body = RegisterRequest(username='alice', email='a@example.com', code='123456', password='valid-pass')
         register(body, self.db)
-        self.db.add.assert_called_once()
+        self.assertEqual(self.db.add.call_count, 2)
+        self.assertIsInstance(self.db.add.call_args_list[1].args[0], UserResourceQuota)
         self.db.commit.assert_called()
         self.db.delete.assert_not_called()
 

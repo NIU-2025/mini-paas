@@ -11,6 +11,10 @@ class Phase4ApiTests(unittest.TestCase):
     def setUp(self):
         self.user = Obj(id=1, username='alice', namespace_name='alice', namespace_status='ready', roles=[Obj(role_code='user')])
         self.db = MagicMock()
+        self.quota = Obj(user_id=1, cpu_quota_millicores=2000, memory_quota_mib=2048, storage_quota_gib=20,
+            cpu_allocated_millicores=0, memory_allocated_mib=0, storage_allocated_gib=0,
+            k8s_sync_status='synced', quota_version=1, k8s_synced_version=1, k8s_sync_error_code=None)
+        self.db.scalars.return_value.first.return_value = self.quota
         app.dependency_overrides[authenticated_user] = lambda: self.user
         app.dependency_overrides[get_db] = lambda: self.db
         self.client = TestClient(app)
@@ -54,7 +58,8 @@ class Phase4ApiTests(unittest.TestCase):
         self.assertEqual(self.client.post('/instances', json=body).status_code, 409)
         self.user.namespace_status = 'ready'
         self.db.get.return_value = Obj(is_active=False)
-        self.assertEqual(self.client.post('/instances', json=body).status_code, 404)
+        with patch('app.api.instances._quota_preflight', return_value=(self.user, self.quota, MagicMock(), MagicMock())):
+            self.assertEqual(self.client.post('/instances', json=body).status_code, 404)
 
     def test_reserved_or_mismatched_workspace_is_rejected(self):
         body = {'name': 'dev', 'image_id': 1, 'cpu_millicores': 500, 'memory_mib': 512, 'storage_gib': 5}

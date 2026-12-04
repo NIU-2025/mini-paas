@@ -5,6 +5,7 @@ from kubernetes.utils.quantity import parse_quantity
 from app.core.config import settings
 from app.core.instance_options import CPU_OPTIONS_MILLICORES, MEMORY_OPTIONS_MIB, STORAGE_OPTIONS_GIB
 from app.services.namespace_service import LIMITS_NAME, QUOTA_NAME, make_clients
+from app.services.resource_quota_service import check_synced, QuotaError
 
 logger = logging.getLogger('uvicorn.error')
 
@@ -21,7 +22,11 @@ def make_instance_clients():
     return core, client.AppsV1Api()
 
 
-def ensure_protection(core, namespace):
+def ensure_protection(core, namespace, user_quota):
+    try:
+        check_synced(user_quota)
+    except QuotaError as error:
+        raise CreationError(error.code, 409) from None
     try:
         quota = core.read_namespaced_resource_quota(QUOTA_NAME, namespace, _request_timeout=8)
         limit_range = core.read_namespaced_limit_range(LIMITS_NAME, namespace, _request_timeout=8)
@@ -30,14 +35,14 @@ def ensure_protection(core, namespace):
             raise CreationError('namespace_protection_missing', 409) from None
         raise CreationError('kubernetes_unavailable', 503) from None
     # Existence alone is insufficient: an empty or weakened quota does not protect the namespace.
-    expected = {'requests.cpu': settings.user_namespace_quota_cpu, 'limits.cpu': settings.user_namespace_quota_cpu,
-        'requests.memory': settings.user_namespace_quota_memory, 'limits.memory': settings.user_namespace_quota_memory,
-        'requests.storage': settings.user_namespace_quota_storage, 'pods': str(settings.user_namespace_quota_pods),
+    expected = {'requests.cpu': f'{user_quota.cpu_quota_millicores}m', 'limits.cpu': f'{user_quota.cpu_quota_millicores}m',
+        'requests.memory': f'{user_quota.memory_quota_mib}Mi', 'limits.memory': f'{user_quota.memory_quota_mib}Mi',
+        'requests.storage': f'{user_quota.storage_quota_gib}Gi', 'pods': str(settings.user_namespace_quota_pods),
         'persistentvolumeclaims': str(settings.user_namespace_quota_pvcs)}
     try:
         hard = quota.spec.hard or {}
-        if any(key not in hard or parse_quantity(hard[key]) > parse_quantity(value) for key, value in expected.items()):
-            raise ValueError('quota missing or exceeds configured protection')
+        if any(key not in hard or parse_quantity(hard[key]) != parse_quantity(value) for key, value in expected.items()):
+            raise ValueError('quota mismatch')
         limits = {item.type: item for item in (limit_range.spec.limits or [])}
         bounds = [('Container', 'cpu', f'{min(CPU_OPTIONS_MILLICORES)}m', f'{settings.instance_max_cpu_millicores}m'),
                   ('Container', 'memory', f'{min(MEMORY_OPTIONS_MIB)}Mi', f'{settings.instance_max_memory_mib}Mi'),
@@ -47,7 +52,7 @@ def ensure_protection(core, namespace):
             if parse_quantity(item.min[resource]) < parse_quantity(minimum) or parse_quantity(item.max[resource]) > parse_quantity(maximum):
                 raise ValueError('limit range weaker than configured protection')
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
-        raise CreationError('namespace_protection_missing', 409) from None
+        raise CreationError('resource_quota_mismatch', 409) from None
 
 
 def _classify(error):
