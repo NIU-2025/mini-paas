@@ -15,6 +15,8 @@ from app.services.instance_service import CreationError, create_resources, ensur
 from app.services.instance_lifecycle import (instance_pods, verify_ownership, scale_instance, restart_instance,
     OwnershipError, WorkloadNotFound, read_optional)
 from app.services.instance_reconciler import utcnow, pod_ready
+from app.services.resource_quota_service import (QuotaError, check_synced, get_user_quota_snapshot,
+    lock_user_quota, reserve_instance_resources)
 from datetime import timezone
 
 router = APIRouter(prefix='/instances')
@@ -37,8 +39,7 @@ def instance_options(user: User = Depends(authenticated_user)):
     bounds = resource_bounds(settings)
     return {**options(), 'minimums': {key: value[0] for key, value in bounds.items()},
             'limits': {key: value[1] for key, value in bounds.items()},
-            'namespace_quota': {'cpu': settings.user_namespace_quota_cpu, 'memory': settings.user_namespace_quota_memory,
-                                'storage': settings.user_namespace_quota_storage, 'pods': settings.user_namespace_quota_pods,
+            'namespace_quota': {'pods': settings.user_namespace_quota_pods,
                                 'persistentvolumeclaims': settings.user_namespace_quota_pvcs},
             'log_max_tail_lines': settings.instance_log_max_tail_lines}
 
@@ -56,6 +57,49 @@ def instance_info(instance, runtime=None):
                             'restart_count': 0, 'container_waiting_reason': None, 'container_terminated_reason': None})}
 
 
+def _quota_error(error):
+    return HTTPException(status_code=409, detail={'code': error.code, 'message': error.message})
+
+
+def _quota_preflight(db, user):
+    identity = SimpleNamespace(id=user.id, username=user.username, namespace_name=user.namespace_name,
+                               namespace_status=user.namespace_status)
+    try:
+        snapshot = get_user_quota_snapshot(db, identity.id)
+        check_synced(snapshot)
+    except QuotaError as error:
+        raise _quota_error(error) from None
+    # Release the read transaction before making Kubernetes calls.
+    db.rollback()
+    try:
+        core, apps = make_instance_clients()
+        ensure_protection(core, identity.namespace_name, snapshot)
+    except CreationError as error:
+        if error.code in ('resource_quota_mismatch', 'namespace_protection_missing'):
+            try:
+                quota = lock_user_quota(db, identity.id)
+            except QuotaError as quota_error:
+                db.rollback()
+                raise _quota_error(quota_error) from None
+            if quota.quota_version == snapshot.quota_version:
+                quota.k8s_sync_status = 'pending'
+                quota.k8s_sync_error_code = 'k8s_quota_mismatch'
+            db.commit()
+            raise HTTPException(status_code=409, detail={'code': 'resource_quota_sync_pending', 'message': '资源配额正在同步'}) from None
+        raise HTTPException(status_code=error.status, detail='Kubernetes API 暂不可用') from None
+    except Exception:
+        raise HTTPException(status_code=503, detail='Kubernetes API 暂不可用') from None
+    return identity, snapshot, core, apps
+
+
+def _lock_verified_quota(db, user_id, snapshot):
+    quota = lock_user_quota(db, user_id)
+    check_synced(quota)
+    if quota.quota_version != snapshot.quota_version:
+        raise QuotaError('resource_quota_sync_pending', '资源配额已变化，请稍后重试')
+    return quota
+
+
 @router.post('', status_code=201, dependencies=[Depends(reject_namespace_query)])
 def create_instance(body: InstanceCreate, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
     if user.namespace_status != 'ready':
@@ -70,19 +114,19 @@ def create_instance(body: InstanceCreate, user: User = Depends(authenticated_use
     if any(not bounds[key][0] <= value <= bounds[key][1] for key, value in [('cpu_millicores', body.cpu_millicores),
             ('memory_mib', body.memory_mib), ('storage_gib', body.storage_gib)]):
         raise HTTPException(status_code=422, detail='实例规格不在允许范围内')
-    # Serialize creation against administrative image disable/edit until snapshot commit.
+    try:
+        user, quota_snapshot, core, apps = _quota_preflight(db, user)
+        quota = _lock_verified_quota(db, user.id, quota_snapshot)
+    except QuotaError as error:
+        db.rollback()
+        raise _quota_error(error) from None
     image = db.get(ContainerImage, body.image_id, with_for_update=True)
     if image is None or not image.is_active:
+        db.rollback()
         raise HTTPException(status_code=404, detail='镜像不存在或不可用')
     if db.scalar(select(Instance.id).where(Instance.user_id == user.id, Instance.name == body.name)) is not None:
+        db.rollback()
         raise HTTPException(status_code=409, detail='实例名称已存在')
-    try:
-        core, apps = make_instance_clients()
-        ensure_protection(core, user.namespace_name)
-    except CreationError as error:
-        raise HTTPException(status_code=error.status, detail='工作空间资源保护未就绪' if error.code == 'namespace_protection_missing' else 'Kubernetes API 暂不可用') from None
-    except Exception:
-        raise HTTPException(status_code=503, detail='Kubernetes API 暂不可用') from None
     # Snapshot administrator-controlled execution settings before the transaction ends.
     image_snapshot = SimpleNamespace(image_pull_policy=image.image_pull_policy,
         startup_command=image.startup_command, startup_args=image.startup_args)
@@ -96,7 +140,11 @@ def create_instance(body: InstanceCreate, user: User = Depends(authenticated_use
         db.flush()
         instance.deployment_name = f'mp-{instance.id}'
         instance.pvc_name = f'mp-{instance.id}-workspace'
+        reserve_instance_resources(db, quota, instance, body.cpu_millicores, body.memory_mib, body.storage_gib)
         db.commit()
+    except QuotaError as error:
+        db.rollback()
+        raise _quota_error(error) from None
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail='实例名称已存在') from None
@@ -280,7 +328,9 @@ def instance_logs(instance_id: int, tail_lines: int = 200, user: User = Depends(
 @router.post('/{instance_id}/recreate', status_code=202, dependencies=[Depends(reject_namespace_query)])
 def recreate_instance(instance_id: int, body: InstanceRecreate, user: User = Depends(authenticated_user),
                       db: Session = Depends(get_db)):
-    instance = _owned_locked(db, instance_id, user)
+    instance = db.scalars(select(Instance).where(Instance.id == instance_id, Instance.user_id == user.id)).first()
+    if instance is None:
+        raise HTTPException(status_code=404, detail='实例不存在')
     if instance.creation_status != 'failed' or instance.operation_status != 'idle' or instance.cleanup_action is not None:
         raise HTTPException(status_code=409, detail='上次创建资源仍在清理或状态不允许重建')
     if user.namespace_status != 'ready' or user.namespace_name != user.username or user.namespace_name in RESERVED_USERNAMES:
@@ -288,22 +338,36 @@ def recreate_instance(instance_id: int, body: InstanceRecreate, user: User = Dep
     bounds = resource_bounds(settings)
     if any(not bounds[key][0] <= getattr(body, key) <= bounds[key][1] for key in bounds):
         raise HTTPException(status_code=422, detail='实例规格不在允许范围内')
-    image = db.get(ContainerImage, body.image_id, with_for_update=True)
-    if image is None or not image.is_active:
-        raise HTTPException(status_code=404, detail='镜像不存在或不可用')
+    deployment_name, pvc_name = instance.deployment_name, instance.pvc_name
     try:
-        core, apps = make_instance_clients()
-        ensure_protection(core, user.namespace_name)
-        if (read_optional(apps.read_namespaced_deployment, instance.deployment_name, user.namespace_name)
-                or instance_pods(core, user, instance)
-                or read_optional(core.read_namespaced_persistent_volume_claim, instance.pvc_name, user.namespace_name)):
+        user, quota_snapshot, core, apps = _quota_preflight(db, user)
+        identity = SimpleNamespace(id=instance_id, user_id=user.id)
+        if (read_optional(apps.read_namespaced_deployment, deployment_name, user.namespace_name)
+                or instance_pods(core, user, identity)
+                or read_optional(core.read_namespaced_persistent_volume_claim, pvc_name, user.namespace_name)):
             raise HTTPException(status_code=409, detail='上次创建资源仍在清理')
     except HTTPException:
         raise
-    except CreationError as error:
-        raise HTTPException(status_code=error.status, detail='工作空间资源保护未就绪') from None
     except Exception:
         raise HTTPException(status_code=503, detail='Kubernetes API 暂不可用') from None
+    # Recheck state under row lock after the unlocked Kubernetes preflight.
+    instance = _owned_locked(db, instance_id, user)
+    if instance.creation_status != 'failed' or instance.operation_status != 'idle' or instance.cleanup_action is not None:
+        db.rollback()
+        raise HTTPException(status_code=409, detail='上次创建资源仍在清理或状态不允许重建')
+    try:
+        quota = _lock_verified_quota(db, user.id, quota_snapshot)
+    except QuotaError as error:
+        db.rollback()
+        raise _quota_error(error) from None
+    from app.models import InstanceResourceAllocation
+    if db.scalars(select(InstanceResourceAllocation).where(InstanceResourceAllocation.instance_id == instance.id)).first() is not None:
+        db.rollback()
+        raise HTTPException(status_code=409, detail='上次资源预留尚未释放')
+    image = db.get(ContainerImage, body.image_id, with_for_update=True)
+    if image is None or not image.is_active:
+        db.rollback()
+        raise HTTPException(status_code=404, detail='镜像不存在或不可用')
     snapshot = SimpleNamespace(image_pull_policy=image.image_pull_policy, startup_command=image.startup_command, startup_args=image.startup_args)
     instance.image_id = image.id
     instance.image_ref = image.image_ref
@@ -316,7 +380,15 @@ def recreate_instance(instance_id: int, body: InstanceRecreate, user: User = Dep
     instance.provisioning_started_at = utcnow()
     instance.failure_code = None
     instance.operation_error_code = None
-    db.commit()
+    try:
+        reserve_instance_resources(db, quota, instance, body.cpu_millicores, body.memory_mib, body.storage_gib)
+        db.commit()
+    except QuotaError as error:
+        db.rollback()
+        raise _quota_error(error) from None
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail='资源预留冲突，请重试') from None
     instance = _owned_locked(db, instance_id, user)
     if instance.creation_status != 'provisioning' or instance.operation_status != 'idle':
         raise HTTPException(status_code=409, detail='实例状态已变化，请刷新')

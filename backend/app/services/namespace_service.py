@@ -1,8 +1,12 @@
 import logging
 from kubernetes import client, config
 from kubernetes.client.exceptions import ApiException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.instance_options import CPU_OPTIONS_MILLICORES, MEMORY_OPTIONS_MIB, STORAGE_OPTIONS_GIB
+from app.models import UserResourceQuota
+from app.services.resource_quota_service import build_namespace_resource_quota, quota_snapshot, quota_sync_guard
 
 logger = logging.getLogger('uvicorn.error')
 QUOTA_NAME = 'mini-paas-quota'
@@ -18,12 +22,8 @@ def make_clients():
     return client.CoreV1Api(), client.NetworkingV1Api()
 
 
-def provision_resource_limits(core, namespace):
-    quota = {'metadata': {'name': QUOTA_NAME}, 'spec': {'hard': {
-        'requests.cpu': settings.user_namespace_quota_cpu, 'limits.cpu': settings.user_namespace_quota_cpu,
-        'requests.memory': settings.user_namespace_quota_memory, 'limits.memory': settings.user_namespace_quota_memory,
-        'requests.storage': settings.user_namespace_quota_storage, 'pods': str(settings.user_namespace_quota_pods),
-        'persistentvolumeclaims': str(settings.user_namespace_quota_pvcs)}}}
+def provision_resource_limits(core, namespace, user_quota):
+    quota = build_namespace_resource_quota(user_quota)
     limits = {'metadata': {'name': LIMITS_NAME}, 'spec': {'limits': [
         {'type': 'Container', 'min': {'cpu': f'{min(CPU_OPTIONS_MILLICORES)}m', 'memory': f'{min(MEMORY_OPTIONS_MIB)}Mi'},
          'max': {'cpu': f'{settings.instance_max_cpu_millicores}m', 'memory': f'{settings.instance_max_memory_mib}Mi'}},
@@ -34,56 +34,89 @@ def provision_resource_limits(core, namespace):
         (LIMITS_NAME, limits, core.read_namespaced_limit_range, core.create_namespaced_limit_range, core.patch_namespaced_limit_range),
     ]:
         try:
-            read(name, namespace)
+            read(name, namespace, _request_timeout=8)
         except ApiException as error:
             if error.status != 404:
                 raise
             try:
-                create(namespace, body)
+                create(namespace, body, _request_timeout=8)
             except ApiException as creation_error:
                 if creation_error.status != 409:
                     raise
-        patch(name, namespace, body)
+        patch(name, namespace, body, _request_timeout=8)
 
 
 def provision_user_namespace(db, user) -> bool:
+    user_id, username, namespace = user.id, user.username, user.namespace_name
+    snapshot = None
+    # Callers commit user changes first; end the read transaction before network work.
+    db.rollback()
     try:
-        if user.namespace_name != user.username:
+        if namespace != username:
             raise ValueError('namespace mismatch')
-        core, network = make_clients()
-        labels = {'app.kubernetes.io/managed-by': 'mini-paas',
+        with quota_sync_guard(db.get_bind(), user_id) as connection:
+            with Session(bind=connection) as work:
+                quota = work.scalars(select(UserResourceQuota).where(UserResourceQuota.user_id == user_id)).first()
+                if quota is None:
+                    raise ValueError('quota missing')
+                snapshot = quota_snapshot(quota)
+                work.commit()
+                connection.commit()
+                if (snapshot.cpu_allocated_millicores > snapshot.cpu_quota_millicores or
+                    snapshot.memory_allocated_mib > snapshot.memory_quota_mib or
+                    snapshot.storage_allocated_gib > snapshot.storage_quota_gib):
+                    locked = work.scalars(select(UserResourceQuota).where(UserResourceQuota.user_id == user_id).with_for_update()).first()
+                    if locked.quota_version == snapshot.quota_version:
+                        locked.k8s_sync_status = 'error'
+                        locked.k8s_sync_error_code = 'existing_allocations_exceed_default'
+                    work.commit()
+                    connection.commit()
+                    raise ValueError('allocated exceeds quota')
+                core, network = make_clients()
+                labels = {'app.kubernetes.io/managed-by': 'mini-paas',
                   'mini-paas.io/managed-by': 'mini-paas',
-                  'mini-paas.io/user-id': str(user.id),
+                  'mini-paas.io/user-id': str(user_id),
                   'pod-security.kubernetes.io/enforce': 'baseline'}
-        try:
-            existing = core.read_namespace(user.namespace_name)
-        except ApiException as error:
-            if error.status != 404:
-                raise
-            try:
-                core.create_namespace(client.V1Namespace(metadata=client.V1ObjectMeta(name=user.namespace_name, labels=labels)))
-            except ApiException as creation_error:
-                if creation_error.status != 409:
-                    raise
-            existing = core.read_namespace(user.namespace_name)
-        if (existing.metadata.labels or {}).get('mini-paas.io/user-id') != str(user.id):
-            raise ValueError('namespace ownership conflict')
-        core.patch_namespace(user.namespace_name, {'metadata': {'labels': labels}})
-        policy = {'apiVersion': 'networking.k8s.io/v1', 'kind': 'NetworkPolicy',
-                  'metadata': {'name': 'default-deny-ingress', 'namespace': user.namespace_name},
-                  'spec': {'podSelector': {}, 'policyTypes': ['Ingress'], 'ingress': [{'from': [{'podSelector': {}}]}]}}
-        try:
-            network.read_namespaced_network_policy('default-deny-ingress', user.namespace_name)
-        except ApiException as error:
-            if error.status != 404:
-                raise
-            try:
-                network.create_namespaced_network_policy(user.namespace_name, policy)
-            except ApiException as creation_error:
-                if creation_error.status != 409:
-                    raise
-        network.patch_namespaced_network_policy('default-deny-ingress', user.namespace_name, policy)
-        provision_resource_limits(core, user.namespace_name)
+                try:
+                    existing = core.read_namespace(namespace)
+                except ApiException as error:
+                    if error.status != 404:
+                        raise
+                    try:
+                        core.create_namespace(client.V1Namespace(metadata=client.V1ObjectMeta(name=namespace, labels=labels)))
+                    except ApiException as creation_error:
+                        if creation_error.status != 409:
+                            raise
+                    existing = core.read_namespace(namespace)
+                if (existing.metadata.labels or {}).get('mini-paas.io/user-id') != str(user_id):
+                    raise ValueError('namespace ownership conflict')
+                core.patch_namespace(namespace, {'metadata': {'labels': labels}})
+                policy = {'apiVersion': 'networking.k8s.io/v1', 'kind': 'NetworkPolicy',
+                          'metadata': {'name': 'default-deny-ingress', 'namespace': namespace},
+                          'spec': {'podSelector': {}, 'policyTypes': ['Ingress'], 'ingress': [{'from': [{'podSelector': {}}]}]}}
+                try:
+                    network.read_namespaced_network_policy('default-deny-ingress', namespace)
+                except ApiException as error:
+                    if error.status != 404:
+                        raise
+                    try:
+                        network.create_namespaced_network_policy(namespace, policy)
+                    except ApiException as creation_error:
+                        if creation_error.status != 409:
+                            raise
+                network.patch_namespaced_network_policy('default-deny-ingress', namespace, policy)
+                provision_resource_limits(core, namespace, snapshot)
+                locked = work.scalars(select(UserResourceQuota).where(UserResourceQuota.user_id == user_id).with_for_update()).first()
+                if locked is None:
+                    raise ValueError('quota missing')
+                if locked.quota_version == snapshot.quota_version:
+                    locked.k8s_synced_version = snapshot.quota_version
+                    locked.k8s_sync_status = 'synced'
+                    locked.k8s_sync_error_code = None
+                else:
+                    locked.k8s_sync_status = 'pending'
+                work.commit()
+                connection.commit()
         user.namespace_status = 'ready'
         db.commit()
         return True
@@ -91,6 +124,12 @@ def provision_user_namespace(db, user) -> bool:
         # API exceptions can contain response bodies; never log them.
         logger.warning('Namespace provisioning failed: %s', type(error).__name__)
         db.rollback()
+        if snapshot is not None:
+            quota = db.scalars(select(UserResourceQuota).where(UserResourceQuota.user_id == user_id).with_for_update()).first()
+            if quota is not None and quota.quota_version == snapshot.quota_version:
+                quota.k8s_sync_status = 'error'
+                if quota.k8s_sync_error_code != 'existing_allocations_exceed_default':
+                    quota.k8s_sync_error_code = 'namespace_sync_failed'
         user.namespace_status = 'failed'
         db.commit()
         return False

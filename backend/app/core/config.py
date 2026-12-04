@@ -31,9 +31,9 @@ class Settings(BaseSettings):
     email_code_max_sends_per_hour: int = 5
     email_code_pepper: str = ''
     k8s_storage_class_name: str = 'local-path'
-    user_namespace_quota_cpu: str = '2'
-    user_namespace_quota_memory: str = '2Gi'
-    user_namespace_quota_storage: str = '20Gi'
+    default_user_quota_cpu_millicores: int = 2000
+    default_user_quota_memory_mib: int = 2048
+    default_user_quota_storage_gib: int = 20
     user_namespace_quota_pods: int = 3
     user_namespace_quota_pvcs: int = 3
     instance_max_cpu_millicores: int = 1000

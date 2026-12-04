@@ -6,7 +6,7 @@ from app.api.users import user_info
 from app.core.config import settings
 from app.core.security import create_access_token, hash_password, verify_password
 from app.db.dependencies import get_db
-from app.models import Role, User
+from app.models import Role, User, UserResourceQuota
 from app.schemas.auth import EmailRequest, LoginRequest, RegisterRequest, ResetRequest
 from app.services.namespace_service import provision_user_namespace
 from app.services.verification_service import latest_code_for_update, send_code, utcnow, verify_record
@@ -61,6 +61,13 @@ def register(body: RegisterRequest, db: Session = Depends(get_db)):
                 namespace_status='pending', token_version=0, roles=[role])
     db.add(user)
     try:
+        db.flush()
+        db.add(UserResourceQuota(user_id=user.id,
+            cpu_quota_millicores=settings.default_user_quota_cpu_millicores,
+            memory_quota_mib=settings.default_user_quota_memory_mib,
+            storage_quota_gib=settings.default_user_quota_storage_gib,
+            cpu_allocated_millicores=0, memory_allocated_mib=0, storage_allocated_gib=0,
+            k8s_sync_status='pending', quota_version=1, k8s_synced_version=0))
         db.commit()
     except IntegrityError:
         db.rollback()

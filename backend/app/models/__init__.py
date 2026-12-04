@@ -3,5 +3,7 @@ from app.models.role import Role
 from app.models.email_verification_code import EmailVerificationCode
 from app.models.container_image import ContainerImage
 from app.models.instance import Instance
+from app.models.user_resource_quota import UserResourceQuota
+from app.models.instance_resource_allocation import InstanceResourceAllocation
 
-__all__ = ['User', 'Role', 'EmailVerificationCode', 'ContainerImage', 'Instance', 'user_roles']
+__all__ = ['User', 'Role', 'EmailVerificationCode', 'ContainerImage', 'Instance', 'user_roles', 'UserResourceQuota', 'InstanceResourceAllocation']

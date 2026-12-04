@@ -12,6 +12,8 @@ class InstanceServiceTests(unittest.TestCase):
             image_ref='python:3.11-slim', cpu_millicores=500, memory_mib=512, storage_gib=5)
         self.image = Obj(image_pull_policy='IfNotPresent', startup_command=['/bin/sh', '-c'], startup_args=['sleep 100'])
         self.core, self.apps = MagicMock(), MagicMock()
+        self.quota = Obj(user_id=7, cpu_quota_millicores=2000, memory_quota_mib=2048, storage_quota_gib=20,
+                         k8s_sync_status='synced', quota_version=1, k8s_synced_version=1)
         self.core.create_namespaced_persistent_volume_claim.return_value.metadata.uid = 'pvc-uid'
 
     @patch('app.services.instance_service.make_instance_clients')
@@ -65,10 +67,9 @@ class InstanceServiceTests(unittest.TestCase):
         self.core.read_namespaced_resource_quota.return_value = Obj(spec=Obj(hard={}))
         self.core.read_namespaced_limit_range.return_value = Obj(spec=Obj(limits=[]))
         with self.assertRaises(CreationError) as error:
-            ensure_protection(self.core, 'alice')
+            ensure_protection(self.core, 'alice', self.quota)
         self.assertEqual(error.exception.status, 409)
 
-    @patch('app.services.instance_service.settings.user_namespace_quota_storage', '20Gi')
     def test_configured_resource_protection_is_accepted(self):
         hard = {'requests.cpu': '2', 'limits.cpu': '2', 'requests.memory': '2Gi', 'limits.memory': '2Gi',
                 'requests.storage': '20Gi', 'pods': '3', 'persistentvolumeclaims': '3'}
@@ -76,4 +77,4 @@ class InstanceServiceTests(unittest.TestCase):
         self.core.read_namespaced_limit_range.return_value = Obj(spec=Obj(limits=[
             Obj(type='Container', min={'cpu': '250m', 'memory': '256Mi'}, max={'cpu': '1', 'memory': '1Gi'}),
             Obj(type='PersistentVolumeClaim', min={'storage': '1Gi'}, max={'storage': '10Gi'})]))
-        ensure_protection(self.core, 'alice')
+        ensure_protection(self.core, 'alice', self.quota)

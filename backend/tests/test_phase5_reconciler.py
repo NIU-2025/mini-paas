@@ -13,6 +13,9 @@ class ReconcilerTests(unittest.TestCase):
         self.instance = Obj(id=5, user_id=1, creation_status='provisioning', desired_state='running',
             operation_status='idle', cleanup_action=None, provisioning_started_at=self.now - timedelta(seconds=10),
             operation_started_at=None, operation_error_code=None, failure_code=None, deployment_name='mp-5', pvc_name='mp-5-workspace')
+        self.lock_quota = patch('app.services.instance_reconciler.lock_user_quota').start()
+        self.release = patch('app.services.instance_reconciler.release_instance_resources').start()
+        self.addCleanup(patch.stopall)
 
     @patch('app.services.instance_reconciler.verify_ownership')
     @patch('app.services.instance_reconciler.read_optional', return_value=Obj())
@@ -38,6 +41,7 @@ class ReconcilerTests(unittest.TestCase):
         self.instance.cleanup_action = 'user_delete'
         reconcile_one(self.db, self.user, self.instance, self.core, self.apps, self.now)
         self.db.delete.assert_called_once_with(self.instance)
+        self.release.assert_called_once()
 
     @patch('app.services.instance_reconciler.cleanup_instance')
     def test_created_instance_runtime_crash_does_not_cleanup_pvc(self, cleanup):
@@ -64,6 +68,19 @@ class ReconcilerTests(unittest.TestCase):
         self.db.delete.assert_not_called()
         self.assertEqual(self.instance.operation_status, 'cleanup_pending')
 
+    @patch('app.services.instance_reconciler.cleanup_instance', return_value=True)
+    def test_release_error_keeps_instance_for_retry(self, cleanup):
+        from app.services.resource_quota_service import QuotaError
+        self.instance.creation_status = 'created'
+        self.instance.operation_status = 'deleting'
+        self.instance.cleanup_action = 'user_delete'
+        self.release.side_effect = QuotaError('resource_allocation_inconsistent', 'inconsistent')
+        reconcile_one(self.db, self.user, self.instance, self.core, self.apps, self.now)
+        self.db.delete.assert_not_called()
+        self.assertEqual(self.instance.operation_status, 'cleanup_pending')
+        self.assertEqual(self.instance.operation_error_code, 'resource_allocation_inconsistent')
+        self.db.begin_nested.return_value.__exit__.assert_called_once()
+
     @patch('app.services.instance_reconciler.cleanup_instance', side_effect=[False, True])
     def test_creation_cleanup_can_resume_later(self, cleanup):
         self.instance.creation_status = 'failed'
@@ -71,6 +88,7 @@ class ReconcilerTests(unittest.TestCase):
         self.instance.cleanup_action = 'creation_failure'
         reconcile_one(self.db, self.user, self.instance, self.core, self.apps, self.now)
         self.assertEqual(self.instance.operation_status, 'cleanup_pending')
+        self.release.assert_not_called()
         reconcile_one(self.db, self.user, self.instance, self.core, self.apps, self.now)
         self.assertEqual(self.instance.operation_status, 'idle')
         self.assertIsNone(self.instance.cleanup_action)

@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, MagicMock, patch
 from kubernetes.client.exceptions import ApiException
 from app.services.namespace_service import provision_user_namespace
 
@@ -10,6 +10,15 @@ class NamespaceTests(unittest.TestCase):
         self.db = Mock()
         self.user = SimpleNamespace(id=7, username='alice', namespace_name='alice', namespace_status='pending')
         self.core, self.network = Mock(), Mock()
+        guard = patch('app.services.namespace_service.quota_sync_guard').start()
+        session = patch('app.services.namespace_service.Session').start()
+        self.addCleanup(patch.stopall)
+        guard.return_value.__enter__.return_value = MagicMock()
+        work = session.return_value.__enter__.return_value
+        work.scalars.return_value.first.return_value = SimpleNamespace(user_id=7, cpu_quota_millicores=2000,
+            memory_quota_mib=2048, storage_quota_gib=20, cpu_allocated_millicores=0,
+            memory_allocated_mib=0, storage_allocated_gib=0, k8s_sync_status='pending', quota_version=1,
+            k8s_synced_version=0, k8s_sync_error_code=None)
 
     @patch('app.services.namespace_service.make_clients')
     def test_conflicting_namespace_fails_without_overwriting(self, clients):
