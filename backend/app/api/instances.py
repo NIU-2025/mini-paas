@@ -102,6 +102,8 @@ def _lock_verified_quota(db, user_id, snapshot):
 
 @router.post('', status_code=201, dependencies=[Depends(reject_namespace_query)])
 def create_instance(body: InstanceCreate, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+    if body.ssh_enabled:
+        raise HTTPException(status_code=503, detail='SSH 功能尚未启用')
     if user.namespace_status != 'ready':
         raise HTTPException(status_code=409, detail='工作空间尚未就绪')
     try:
@@ -328,6 +330,8 @@ def instance_logs(instance_id: int, tail_lines: int = 200, user: User = Depends(
 @router.post('/{instance_id}/recreate', status_code=202, dependencies=[Depends(reject_namespace_query)])
 def recreate_instance(instance_id: int, body: InstanceRecreate, user: User = Depends(authenticated_user),
                       db: Session = Depends(get_db)):
+    if body.ssh_enabled:
+        raise HTTPException(status_code=503, detail='SSH 功能尚未启用')
     instance = db.scalars(select(Instance).where(Instance.id == instance_id, Instance.user_id == user.id)).first()
     if instance is None:
         raise HTTPException(status_code=404, detail='实例不存在')
