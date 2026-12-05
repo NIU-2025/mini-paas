@@ -1,32 +1,213 @@
 <script setup>
-import { onMounted, ref } from 'vue'
-import { checkLive, checkReady } from '../api/health'
-import { useUserStore } from '../stores/user'
+import { computed, onMounted, ref } from 'vue'
+import { getInstances } from '../api/instances'
 import { getMyResourceQuota } from '../api/resourceQuotas'
+import InstanceStatus from '../components/InstanceStatus.vue'
 import ResourceQuota from '../components/ResourceQuota.vue'
+import { useUserStore } from '../stores/user'
+import { instancePresentation } from '../utils/lifecycle'
+
 const user = useUserStore()
-const backend = ref('检查中')
-const database = ref('检查中')
-const api = ref('检查中')
-const quota = ref(null), quotaError = ref(false)
-async function loadQuota() { try { quota.value = (await getMyResourceQuota()).data; quotaError.value = false } catch { quotaError.value = true } }
-onMounted(async () => {
-  loadQuota()
-  try { await checkLive(); backend.value = '正常' } catch { backend.value = '不可用' }
-  try { await checkReady(); database.value = '已连接'; api.value = '成功' } catch { database.value = '不可用或无法确认'; api.value = '失败' }
+const quota = ref(null), quotaError = ref(false), quotaLoading = ref(false)
+const instances = ref(null), instanceError = ref(false), instanceLoading = ref(false)
+
+async function loadQuota() {
+  if (quotaLoading.value) return
+  quotaLoading.value = true
+  try {
+    quota.value = (await getMyResourceQuota()).data
+    quotaError.value = false
+  } catch {
+    quotaError.value = true
+  } finally {
+    quotaLoading.value = false
+  }
+}
+
+async function loadInstances() {
+  if (instanceLoading.value) return
+  instanceLoading.value = true
+  try {
+    instances.value = (await getInstances()).data
+    instanceError.value = false
+  } catch {
+    instanceError.value = true
+  } finally {
+    instanceLoading.value = false
+  }
+}
+
+const statistics = computed(() => {
+  if (!instances.value || instanceError.value) return null
+  const counts = { total: instances.value.length, running: 0, stopped: 0, error: 0 }
+  for (const row of instances.value) {
+    const category = instancePresentation(row).category
+    if (category) counts[category]++
+  }
+  return counts
 })
+const recent = computed(() => [...(instances.value || [])]
+  .sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0)).slice(0, 5))
+
+onMounted(() => { loadQuota(); loadInstances() })
 </script>
+
 <template>
-<main class="overview">
-  <div class="page-heading"><div><div class="eyebrow">WORKSPACE OVERVIEW</div><h1>欢迎回来，{{ user.user?.username }}</h1><p>在这里查看您的工作空间状态与资源配额。</p></div><div class="page-actions"><router-link to="/instances"><el-button type="primary">管理我的实例 <span class="button-arrow">→</span></el-button></router-link></div></div>
-  <el-alert v-if="user.namespaceStatus !== 'ready'" :title="user.namespaceStatus === 'failed' ? '工作空间初始化失败，请联系管理员' : '工作空间正在初始化'" type="warning" :closable="false" class="overview-alert" />
-  <div class="welcome-strip"><div><span class="welcome-kicker">YOUR WORKSPACE</span><h2>一切工作，从这里开始。</h2><p>创建和管理实例，随时查看您可用的资源。</p><router-link to="/instances">查看我的实例 <span>↗</span></router-link></div><div class="welcome-shape" aria-hidden="true"><div class="shape-box one"></div><div class="shape-box two"></div><div class="shape-box three"></div><div class="shape-orbit"></div></div></div>
-  <div class="overview-grid"><section class="panel quota-panel"><div class="panel-heading"><div><span class="panel-kicker">RESOURCE ALLOCATION</span><h2>我的资源配额</h2><p>资源已预留量与剩余配额</p></div><el-button text @click="loadQuota">刷新</el-button></div><ResourceQuota v-if="quota" :quota="quota" /><el-alert v-if="quotaError" title="配额加载失败，请刷新重试" type="error" :closable="false" /><el-skeleton v-if="!quota && !quotaError" :rows="4" animated /></section>
-  <div class="overview-side"><section class="panel workspace-panel"><div class="panel-heading"><div><span class="panel-kicker">WORKSPACE</span><h2>工作空间</h2></div><span class="workspace-badge" :class="{ ready: user.namespaceStatus === 'ready' }"><i></i>{{ user.namespaceStatus === 'ready' ? '已就绪' : user.namespaceStatus }}</span></div><dl><div><dt>用户名</dt><dd>{{ user.user?.username }}</dd></div><div><dt>邮箱</dt><dd>{{ user.user?.email }}</dd></div><div><dt>角色</dt><dd>{{ user.roles.join('、') }}</dd></div><div><dt>Namespace</dt><dd>{{ user.namespaceName || '—' }}</dd></div><div><dt>工作空间状态</dt><dd>{{ user.namespaceStatus }}</dd></div></dl><router-link class="panel-link" to="/workspace/monitoring">查看资源监控 <span>→</span></router-link></section>
-  <section class="panel service-panel"><div class="panel-heading"><div><span class="panel-kicker">SYSTEM HEALTH</span><h2>服务状态</h2></div></div><div class="service-row" v-for="item in [{label:'前端服务',value:'正常'}, {label:'后端服务',value:backend}, {label:'数据库',value:database}, {label:'API 健康检查',value:api}]" :key="item.label"><span>{{ item.label }}</span><span><i :class="{ good: ['正常','已连接','成功'].includes(item.value), waiting: item.value === '检查中' }"></i>{{ item.value }}</span></div></section></div></div>
-</main>
+  <main class="overview">
+    <div class="page-heading">
+      <div><h1>工作空间总览</h1><p>查看实例状态、资源配额和工作空间信息。</p></div>
+      <div class="page-actions"><router-link to="/instances"><el-button type="primary">前往创建实例</el-button></router-link></div>
+    </div>
+    <el-alert v-if="user.namespaceStatus !== 'ready'" :title="user.namespaceStatus === 'failed' ? '工作空间初始化失败，请联系管理员' : '工作空间正在初始化'" type="warning" :closable="false" class="notice" />
+    <el-alert v-if="instanceError" title="实例数据加载失败，请重试" type="error" :closable="false" class="notice">
+      <el-button text @click="loadInstances">重试</el-button>
+    </el-alert>
+    <div class="summary-grid">
+      <section v-for="item in [{ label: '实例总数', key: 'total' }, { label: '运行中', key: 'running' }, { label: '已停止', key: 'stopped' }, { label: '异常实例', key: 'error' }]" :key="item.key" class="summary-card">
+        <span>{{ item.label }}</span>
+        <el-skeleton v-if="instanceLoading && !instances" :rows="0" animated />
+        <strong v-else>{{ statistics ? statistics[item.key] : '不可用' }}</strong>
+      </section>
+    </div>
+    <section class="panel quota-panel">
+      <div class="panel-heading">
+        <div><h2>我的资源配额</h2><p>已预留资源与剩余配额；预留量不等于实际使用量。</p></div>
+        <el-button text :loading="quotaLoading" @click="loadQuota">刷新</el-button>
+      </div>
+      <ResourceQuota v-if="quota" :quota="quota" />
+      <el-alert v-if="quotaError" title="配额加载失败，请重试" type="error" :closable="false">
+        <el-button text @click="loadQuota">重试</el-button>
+      </el-alert>
+      <el-skeleton v-if="quotaLoading && !quota" :rows="4" animated />
+    </section>
+    <div class="overview-grid">
+      <section class="panel">
+        <div class="panel-heading">
+          <div><h2>最近实例</h2><p>按创建时间展示最近的实例</p></div>
+          <router-link to="/instances">查看全部</router-link>
+        </div>
+        <el-skeleton v-if="instanceLoading && !instances" :rows="4" animated />
+        <p v-else-if="instanceError" class="muted">实例数据暂不可用，请刷新重试。</p>
+        <p v-else-if="!recent.length" class="muted">暂无实例，可前往实例页面创建。</p>
+        <div v-for="row in !instanceError ? recent : []" :key="row.id" class="recent-row">
+          <div><strong>{{ row.name }}</strong><small>{{ row.image_name || row.image_ref || '暂无镜像' }}</small></div>
+          <InstanceStatus :row="row" />
+        </div>
+      </section>
+      <section class="panel">
+        <div class="panel-heading"><div><h2>工作空间信息</h2></div></div>
+        <dl>
+          <div><dt>用户名</dt><dd>{{ user.user?.username || '暂无' }}</dd></div>
+          <div><dt>邮箱</dt><dd>{{ user.user?.email || '暂无' }}</dd></div>
+          <div><dt>角色</dt><dd>{{ user.roles.join('、') || '暂无' }}</dd></div>
+          <div><dt>Namespace</dt><dd>{{ user.namespaceName || '暂无' }}</dd></div>
+          <div><dt>初始化状态</dt><dd>{{ user.namespaceStatus || '暂无' }}</dd></div>
+        </dl>
+        <router-link class="panel-link" to="/workspace/monitoring">查看资源监控 →</router-link>
+      </section>
+    </div>
+  </main>
 </template>
+
 <style scoped>
-.eyebrow,.panel-kicker,.welcome-kicker{display:block;font-size:10px;font-weight:700;letter-spacing:.12em;color:#90a0b9}.eyebrow{margin-bottom:10px;color:#8094b4}.button-arrow{margin-left:15px}.overview-alert{margin-bottom:18px}.welcome-strip{position:relative;overflow:hidden;background:#eaf1fd;border:1px solid #dce8fc;border-radius:12px;min-height:180px;padding:29px 32px;display:flex;justify-content:space-between;align-items:center}.welcome-kicker{color:#6c88b8}.welcome-strip h2{margin:10px 0 8px;font-size:20px;letter-spacing:-.02em;color:#24426f}.welcome-strip p{color:#6d82a3;font-size:13px;margin:0 0 19px}.welcome-strip a{font-size:12px;font-weight:600;text-decoration:none}.welcome-strip a span{margin-left:7px}.welcome-shape{width:190px;height:125px;position:relative;margin-right:45px}.shape-box{position:absolute;width:63px;height:63px;border:1px solid #afc6ee;background:#ffffff75;border-radius:15px;transform:rotate(-14deg)}.shape-box.one{top:8px;left:20px}.shape-box.two{top:29px;left:75px;background:#dce9ff}.shape-box.three{top:62px;left:33px;width:42px;height:42px}.shape-orbit{position:absolute;inset:-55px -65px;border:1px solid #cbdcf8;border-radius:50%;transform:rotate(-22deg)}.overview-grid{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:20px;margin-top:20px}.overview-side{display:grid;gap:20px}.panel{min-width:0;background:#fff;border:1px solid var(--border);border-radius:10px;padding:24px}.panel-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}.panel-heading h2{font-size:16px;margin:8px 0 0}.panel-heading p{font-size:12px;color:var(--text-secondary);margin:7px 0 0}.quota-panel :deep(.quota-sync){margin-top:25px}.quota-panel :deep(.quota-item){padding:7px 0}.workspace-badge{display:inline-flex;align-items:center;gap:6px;padding:5px 8px;border-radius:6px;background:#fff7e8;color:#a76b13;font-size:11px;white-space:nowrap}.workspace-badge.ready{background:#edf9f1;color:#23814a}.workspace-badge i,.service-row i{display:inline-block;width:6px;height:6px;border-radius:50%;background:#d39533}.workspace-badge.ready i,.service-row i.good{background:#36a469}dl{margin:21px 0}dl div,.service-row{display:flex;justify-content:space-between;gap:20px;align-items:center;font-size:12px;margin-top:14px}dt,.service-row>span:first-child{color:#8492a6}dd{margin:0;color:#42516a;text-align:right;overflow-wrap:anywhere}.panel-link{display:block;border-top:1px solid #eef1f6;padding-top:17px;text-decoration:none;font-weight:600;font-size:12px}.panel-link span{float:right}.service-row{margin-top:15px}.service-row i{margin-right:7px;background:#d27a7a}.service-row i.waiting{background:#d3a044}
-@media(max-width:900px){.overview-grid{grid-template-columns:1fr}.overview-side{grid-template-columns:1fr 1fr}}@media(max-width:600px){.welcome-strip{min-height:0;padding:25px}.welcome-shape{display:none}.overview-side{grid-template-columns:1fr}.panel{padding:20px}}
+.notice {
+  margin-bottom: 16px;
+}
+.summary-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+}
+.summary-card, .panel {
+  min-width: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 22px;
+}
+.summary-card span {
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.summary-card strong {
+  display: block;
+  margin-top: 14px;
+  font-size: 24px;
+}
+.quota-panel {
+  margin-top: 16px;
+}
+.panel-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+.panel-heading h2 {
+  margin: 0;
+  font-size: 16px;
+}
+.panel-heading p {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.panel-heading a, .panel-link {
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.overview-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  gap: 16px;
+  margin-top: 16px;
+}
+.recent-row, dl div {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--border);
+}
+.recent-row > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.recent-row strong, .recent-row small {
+  display: block;
+}
+.recent-row small {
+  margin-top: 5px;
+  color: var(--text-secondary);
+}
+dl {
+  margin: 12px 0;
+}
+dt {
+  color: var(--text-secondary);
+}
+dd {
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.panel-link {
+  display: block;
+  padding-top: 6px;
+}
+@media (max-width: 1000px) {
+  .summary-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 767px) {
+  .overview-grid {
+    grid-template-columns: 1fr;
+  }
+  .summary-card, .panel {
+    padding: 18px;
+  }
+}
 </style>

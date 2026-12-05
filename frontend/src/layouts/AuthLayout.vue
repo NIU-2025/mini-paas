@@ -1,21 +1,205 @@
 <script setup>
 import BrandMark from '../components/BrandMark.vue'
-defineProps({ title: { type: String, required: true }, description: { type: String, default: '' } })
+import NavIcon from '../components/NavIcon.vue'
+
+defineProps({
+  title: { type: String, required: true },
+  description: { type: String, default: '' },
+})
+
+const capabilities = [
+  { icon: 'instances', label: '容器实例管理' },
+  { icon: 'overview', label: '资源配额管理' },
+  { icon: 'monitoring', label: '集群资源监控' },
+  { icon: 'terminal', label: 'Web Terminal' },
+]
 </script>
+
 <template>
   <main class="auth-layout">
     <section class="auth-brand" aria-label="Mini-PaaS 产品介绍">
-      <div class="auth-brand-top"><BrandMark /><span>Mini-PaaS</span><span class="product-label">CLOUD PLATFORM</span></div>
-      <div class="auth-story"><span class="story-label"><span class="story-dot"></span> 开发工作空间</span><h1>让资源准备好，专注于创造</h1><p>在一个清晰、可靠的工作空间中，管理实例、资源和容器环境。</p>
-        <div class="auth-graphic" aria-hidden="true"><div class="graphic-top"><i></i><i></i><i></i><span>WORKSPACE OVERVIEW</span></div><div class="graphic-body"><div class="graphic-side"><b></b><b></b><b></b><b></b></div><div class="graphic-content"><div class="graphic-heading"></div><div class="graphic-cards"><span></span><span></span><span></span></div><div class="graphic-chart"><svg viewBox="0 0 340 90" preserveAspectRatio="none"><path d="M0 70 C40 68 50 43 91 49 S143 62 171 42 S221 49 244 30 S297 40 340 12" fill="none" stroke="#7797de" stroke-width="2"/></svg></div></div></div></div>
-        <div class="auth-benefits"><span>容器实例管理</span><span>资源配额可视</span><span>浏览器终端</span></div>
+      <div class="auth-brand-top">
+        <BrandMark />
+        <span>Mini-PaaS</span>
       </div>
-      <div class="auth-brand-footer">MINI-PAAS <span>·</span> YOUR WORKSPACE, READY.</div>
+      <div class="auth-story">
+        <h2>云原生算力管理平台</h2>
+        <p>统一管理容器实例、计算资源与开发工作空间。</p>
+        <ul class="capabilities">
+          <li v-for="item in capabilities" :key="item.label">
+            <span class="capability-icon">
+              <svg v-if="item.icon === 'terminal'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="16" rx="2" />
+                <path d="m7 9 3 3-3 3m5 0h5" />
+              </svg>
+              <NavIcon v-else :name="item.icon" />
+            </span>
+            {{ item.label }}
+          </li>
+        </ul>
+      </div>
     </section>
-    <section class="auth-panel"><div class="mobile-brand"><BrandMark /><strong>Mini-PaaS</strong></div><div class="auth-form"><div class="auth-kicker">MINI-PAAS / 工作空间</div><h1>{{ title }}</h1><p class="auth-description">{{ description }}</p><slot /></div><div class="auth-footer">Mini-PaaS · 安全、简单的容器工作空间</div></section>
+    <section class="auth-panel">
+      <div class="mobile-brand"><BrandMark /><strong>Mini-PaaS</strong></div>
+      <div class="auth-form">
+        <h1>{{ title }}</h1>
+        <p class="auth-description">{{ description }}</p>
+        <slot />
+      </div>
+      <div class="auth-footer">Mini-PaaS 云工作空间</div>
+    </section>
   </main>
 </template>
-<style scoped>
-.auth-layout{display:grid;grid-template-columns:52% 48%;min-height:100vh;min-height:100dvh;background:#fff}.auth-brand{position:relative;display:flex;flex-direction:column;padding:40px clamp(36px,6vw,100px);overflow:hidden;background:#f1f5fc;border-right:1px solid #e7edf7}.auth-brand:after{content:'';position:absolute;width:520px;height:520px;border:1px solid #dfe8f7;border-radius:50%;right:-275px;top:-250px;box-shadow:0 0 0 75px #f1f5fc,0 0 0 76px #e2eaf8,0 0 0 150px #f1f5fc,0 0 0 151px #e6edf9;pointer-events:none}.auth-brand-top{display:flex;gap:11px;align-items:center;font-size:19px;font-weight:700;letter-spacing:-.4px;z-index:1}.product-label{font-size:9px;letter-spacing:.12em;color:#8290a6;margin-left:8px;border-left:1px solid #d1d9e7;padding-left:16px}.auth-story{width:min(100%,510px);margin:auto 0;position:relative;z-index:1;padding:45px 0}.story-label{display:inline-flex;gap:8px;align-items:center;font-size:12px;font-weight:600;letter-spacing:.06em;color:#4064aa}.story-dot{width:7px;height:7px;background:#5f83d8;border-radius:50%}.auth-story h2{font-size:clamp(30px,3.1vw,46px);line-height:1.3;letter-spacing:-.04em;margin:20px 0 15px;color:#172b4c}.auth-story h2 span{color:#3a68bf}.auth-story>p{color:#687b98;line-height:1.9;font-size:14px;max-width:380px;margin:0}.auth-graphic{margin-top:38px;max-width:450px;border:1px solid #dce5f4;background:#fff;border-radius:11px;box-shadow:0 20px 50px #35588612;overflow:hidden}.graphic-top{height:35px;border-bottom:1px solid #edf1f7;display:flex;align-items:center;gap:5px;padding:0 14px}.graphic-top i{width:5px;height:5px;background:#d5ddeb;border-radius:50%}.graphic-top span{margin-left:10px;color:#a5b3ca;font-size:8px;letter-spacing:.12em}.graphic-body{display:flex;height:160px}.graphic-side{width:55px;border-right:1px solid #edf1f7;padding:17px 13px;display:grid;align-content:start;gap:13px}.graphic-side b{height:5px;background:#edf1f7;border-radius:4px}.graphic-side b:first-child{background:#b8cdf4}.graphic-content{flex:1;padding:17px}.graphic-heading{height:6px;width:30%;background:#cbd8ed;border-radius:4px}.graphic-cards{display:flex;gap:9px;margin:15px 0}.graphic-cards span{height:33px;flex:1;border:1px solid #ecf0f7;background:#fafcff;border-radius:5px}.graphic-chart{height:53px;border-bottom:1px solid #edf1f7}.graphic-chart svg{width:100%;height:100%}.auth-benefits{display:flex;flex-wrap:wrap;gap:12px;margin-top:24px;color:#6a7b96;font-size:12px}.auth-benefits span+span:before{content:'·';margin-right:12px;color:#afbdd0}.auth-brand-footer{font-size:10px;letter-spacing:.12em;color:#94a3b9}.auth-brand-footer span{margin:0 8px}.auth-panel{display:flex;flex-direction:column;min-width:0;padding:34px clamp(24px,5vw,72px) 28px}.auth-form{width:min(100%,400px);margin:auto; padding:35px 0}.auth-kicker{font-size:10px;letter-spacing:.14em;color:#8a9bb6;font-weight:700}.auth-form h1{font-size:29px;letter-spacing:-.03em;margin:15px 0 9px;color:var(--text-primary)}.auth-description{color:var(--text-secondary);font-size:14px;line-height:1.7;margin:0 0 29px}.auth-footer{text-align:center;font-size:12px;color:#9ba8b9}.mobile-brand{display:none}
-@media(max-width:767px){.auth-layout{display:block}.auth-brand{display:none}.auth-panel{min-height:100dvh;padding:24px 22px}.mobile-brand{display:flex;gap:10px;align-items:center;font-size:17px}.auth-form{padding:45px 0}.auth-form h1{font-size:26px}.auth-footer{padding-top:20px}}
+
+<style>
+.auth-layout {
+  display: grid;
+  grid-template-columns: 52% 48%;
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: var(--surface);
+}
+.auth-brand {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 40px clamp(36px, 6vw, 100px);
+  background: #f1f5fc;
+  border-right: 1px solid var(--border);
+}
+.auth-brand-top, .mobile-brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  font-size: 19px;
+  font-weight: 700;
+}
+.auth-story {
+  width: min(100%, 480px);
+  margin: auto 0;
+  padding: 40px 0;
+}
+.auth-story h2 {
+  margin: 0;
+  font-size: clamp(25px, 2.4vw, 36px);
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+.auth-story > p {
+  margin: 16px 0 0;
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 1.8;
+}
+.capabilities {
+  display: grid;
+  gap: 18px;
+  padding: 0;
+  margin: 36px 0 0;
+  list-style: none;
+}
+.capabilities li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: #42516a;
+  font-size: 14px;
+}
+.capability-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border: 1px solid #d9e4f7;
+  border-radius: 9px;
+  background: #fff;
+  color: #4068b4;
+}
+.capability-icon svg {
+  width: 19px;
+  height: 19px;
+}
+.auth-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 34px clamp(24px, 5vw, 72px) 28px;
+}
+.auth-form {
+  width: min(100%, 400px);
+  margin: auto;
+  padding: 24px 0;
+}
+.auth-form h1 {
+  margin: 0 0 9px;
+  color: var(--text-primary);
+  font-size: 29px;
+  line-height: 1.35;
+}
+.auth-description {
+  margin: 0 0 29px;
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 1.7;
+}
+.auth-footer {
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.mobile-brand {
+  display: none;
+}
+@media (max-width: 767px) {
+  .auth-layout {
+    display: block;
+  }
+  .auth-brand {
+    display: none;
+  }
+  .auth-panel {
+    min-height: 100vh;
+    min-height: 100dvh;
+    padding: 24px 22px;
+  }
+  .mobile-brand {
+    display: flex;
+    font-size: 17px;
+  }
+  .auth-form {
+    padding: 36px 0;
+  }
+  .auth-form h1 {
+    font-size: 26px;
+  }
+  .auth-footer {
+    padding-top: 20px;
+  }
+}
+@media (max-height: 700px) and (min-width: 768px) {
+  .auth-brand {
+    padding-top: 24px;
+    padding-bottom: 24px;
+  }
+  .auth-story {
+    padding: 20px 0;
+  }
+  .capabilities {
+    gap: 10px;
+    margin-top: 20px;
+  }
+  .auth-panel {
+    padding-top: 20px;
+    padding-bottom: 18px;
+  }
+  .auth-form {
+    padding: 16px 0;
+  }
+  .auth-description {
+    margin-bottom: 18px;
+  }
+  .auth-form .el-form-item {
+    margin-bottom: 14px;
+  }
+}
 </style>

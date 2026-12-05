@@ -68,6 +68,21 @@ onUnmounted(() => {
   <p>断开后重新连接会创建新的 Shell，会话状态不会恢复。</p>
 </template>
 <style scoped>
-.terminal-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
-.terminal-screen { height: 55vh; min-height: 260px; padding: 8px; background: #000; }
+.terminal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.terminal-screen {
+  height: 55vh;
+  min-height: 260px;
+  padding: 8px;
+  background: #000;
+}
+@media (max-width: 767px) {
+  .terminal-screen {
+    min-height: 0;
+  }
+}
 </style>

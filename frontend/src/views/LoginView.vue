@@ -20,4 +20,18 @@ async function submit() {
   finally { busy.value = false }
 }
 </script>
-<template><AuthLayout title="欢迎回来" description="登录您的账号，继续使用您的云工作空间。"><el-form label-position="top" @submit.prevent="submit"><el-form-item label="用户名或邮箱" :error="errors.account"><el-input v-model="form.account" placeholder="请输入用户名或邮箱" autocomplete="username" @input="errors.account = ''" /></el-form-item><el-form-item label="密码" :error="errors.password"><el-input v-model="form.password" type="password" show-password placeholder="请输入密码" autocomplete="current-password" @input="errors.password = ''" @keyup.enter="submit" /></el-form-item><router-link class="forgot-link" to="/forgot-password">忘记密码？</router-link><el-button class="auth-submit" type="primary" :loading="busy" @click="submit">登录</el-button></el-form><p class="form-foot">还没有账号？ <router-link to="/register">创建账号 →</router-link></p></AuthLayout></template>
+<template>
+  <AuthLayout title="欢迎登录" description="登录 Mini-PaaS 管理控制台">
+    <el-form label-position="top" @submit.prevent="submit">
+      <el-form-item label="用户名或邮箱" :error="errors.account">
+        <el-input v-model="form.account" placeholder="请输入用户名或邮箱" autocomplete="username" @input="errors.account = ''" />
+      </el-form-item>
+      <el-form-item label="密码" :error="errors.password">
+        <el-input v-model="form.password" type="password" show-password placeholder="请输入密码" autocomplete="current-password" @input="errors.password = ''" @keyup.enter="submit" />
+      </el-form-item>
+      <router-link class="forgot-link" to="/forgot-password">忘记密码？</router-link>
+      <el-button class="auth-submit" type="primary" :loading="busy" @click="submit">登录</el-button>
+    </el-form>
+    <p class="form-foot">还没有账号？ <router-link to="/register">立即注册</router-link></p>
+  </AuthLayout>
+</template>
