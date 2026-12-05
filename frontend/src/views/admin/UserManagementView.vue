@@ -4,10 +4,12 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { getUsers, retryNamespace, updateRoles, updateStatus } from '../../api/users'
 import { getUserResourceQuota, updateUserResourceQuota } from '../../api/resourceQuotas'
 import ResourceQuota from '../../components/ResourceQuota.vue'
+import { useMobileViewport } from '../../composables/useMobileViewport'
 
-const rows = ref([]), page = ref(1), pageSize = ref(20), total = ref(0), loading = ref(false)
+const rows = ref([]), page = ref(1), pageSize = ref(20), total = ref(0), loading = ref(false), failed = ref(false)
 const quotaDialog = ref(false), quotaUser = ref(null), quota = ref(null), quotaLoading = ref(false), quotaSaving = ref(false)
 const quotaForm = reactive({ cpu_quota_millicores: null, memory_quota_mib: null, storage_quota_gib: null })
+const mobile = useMobileViewport()
 async function loadQuota() {
   quotaLoading.value = true
   try {
@@ -25,8 +27,8 @@ async function saveQuota() {
 }
 async function load() {
   loading.value = true
-  try { const { data } = await getUsers(page.value, pageSize.value); rows.value = data.items; total.value = data.total }
-  catch { ElMessage.error('用户列表加载失败') } finally { loading.value = false }
+  try { const { data } = await getUsers(page.value, pageSize.value); rows.value = data.items; total.value = data.total; failed.value = false }
+  catch { failed.value = true; ElMessage.error('用户列表加载失败') } finally { loading.value = false }
 }
 async function setStatus(row) {
   const status = row.status === 'active' ? 'disabled' : 'active'
@@ -40,6 +42,85 @@ async function setRoles(row, roles) {
 async function retry(row) { try { await retryNamespace(row.id); ElMessage.success('已执行重试'); await load() } catch { ElMessage.error('重试失败') } }
 onMounted(load)
 </script>
-<template><main><p><router-link to="/">返回首页</router-link></p><h1>用户管理</h1><el-card><el-table v-loading="loading" :data="rows" style="width:100%"><el-table-column prop="username" label="用户名" min-width="130" /><el-table-column prop="email" label="邮箱" min-width="190" /><el-table-column label="角色" min-width="180"><template #default="{ row }"><el-select :model-value="row.roles" multiple @change="roles => setRoles(row, roles)"><el-option label="管理员" value="admin" /><el-option label="普通用户" value="user" /></el-select></template></el-table-column><el-table-column prop="status" label="状态" width="100" /><el-table-column prop="namespace_name" label="Namespace" min-width="140" /><el-table-column prop="namespace_status" label="工作空间状态" min-width="140" /><el-table-column prop="created_at" label="创建时间 (UTC)" min-width="180" /><el-table-column label="操作" min-width="220"><template #default="{ row }"><el-button link type="primary" @click="setStatus(row)">{{ row.status === 'active' ? '禁用' : '启用' }}</el-button><el-button v-if="row.namespace_status === 'failed'" link type="primary" @click="retry(row)">重试</el-button><el-button link type="primary" @click="openQuota(row)">资源配额</el-button></template></el-table-column></el-table><el-pagination v-model:current-page="page" :page-size="pageSize" :total="total" layout="total, prev, pager, next" @current-change="load" /></el-card>
-<el-dialog v-model="quotaDialog" :title="`资源配额：${quotaUser?.username || ''}`" width="min(600px, 95vw)"><div v-loading="quotaLoading"><template v-if="quota"><ResourceQuota :quota="quota" /><p>配额版本：{{ quota.quota_version }}；已同步版本：{{ quota.k8s_synced_version ?? '无' }}；同步错误：{{ quota.k8s_sync_error_code || '无' }}</p><el-form label-position="top"><el-form-item label="CPU 配额（m）"><el-input v-model.number="quotaForm.cpu_quota_millicores" type="number" min="1" step="1" /></el-form-item><el-form-item label="内存配额（Mi）"><el-input v-model.number="quotaForm.memory_quota_mib" type="number" min="1" step="1" /></el-form-item><el-form-item label="存储配额（Gi）"><el-input v-model.number="quotaForm.storage_quota_gib" type="number" min="1" step="1" /></el-form-item></el-form></template></div><template #footer><el-button :loading="quotaLoading" @click="loadQuota">刷新</el-button><el-button type="primary" :disabled="!quota || quotaLoading" :loading="quotaSaving" @click="saveQuota">保存</el-button></template></el-dialog></main></template>
-<style scoped>main{max-width:1400px;margin:40px auto;padding:0 20px} .el-pagination{margin-top:20px}</style>
+<template>
+  <main>
+    <div class="page-heading">
+      <div>
+        <h1>用户管理</h1>
+        <p>管理用户状态、角色和工作空间资源配额。</p>
+      </div>
+      <div class="page-actions">
+        <el-button :loading="loading" @click="load">刷新</el-button>
+      </div>
+    </div>
+    <el-alert v-if="failed" title="用户列表加载失败，请刷新重试" type="error" :closable="false" class="notice" />
+    <section class="table-surface">
+      <div class="table-heading">
+        <div>
+          <h2>用户列表</h2>
+          <p>查看平台用户及工作空间信息</p>
+        </div>
+        <span>{{ failed && !rows.length ? '暂不可用' : `共 ${total} 位用户` }}</span>
+      </div>
+      <el-table v-loading="loading" :data="rows" style="width:100%" :empty-text="failed ? '用户列表加载失败，请刷新重试' : '暂无用户'">
+        <el-table-column prop="username" label="用户名" min-width="130" />
+        <el-table-column prop="email" label="邮箱" min-width="190" />
+        <el-table-column label="角色" min-width="180">
+          <template #default="{ row }">
+            <el-select :model-value="row.roles" multiple @change="roles => setRoles(row, roles)">
+              <el-option label="管理员" value="admin" />
+              <el-option label="普通用户" value="user" />
+            </el-select>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="100">
+          <template #default="{row}">
+            <el-tag :type="row.status === 'active' ? 'success' : 'info'" effect="light" size="small">{{ row.status === 'active' ? '启用' : row.status === 'disabled' ? '禁用' : row.status }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="namespace_name" label="Namespace" min-width="140" />
+        <el-table-column prop="namespace_status" label="工作空间状态" min-width="140" />
+        <el-table-column prop="created_at" label="创建时间 (UTC)" min-width="180" />
+        <el-table-column label="操作" min-width="220" :fixed="mobile ? false : 'right'">
+          <template #default="{ row }">
+            <el-button link type="primary" @click="openQuota(row)">资源配额</el-button>
+            <el-button link type="primary" @click="setStatus(row)">{{ row.status === 'active' ? '禁用' : '启用' }}</el-button>
+            <el-button v-if="row.namespace_status === 'failed'" link type="primary" @click="retry(row)">重试</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <div class="table-pagination">
+        <el-pagination v-model:current-page="page" :page-size="pageSize" :total="total" :layout="mobile ? 'prev, pager, next' : 'total, prev, pager, next'" :pager-count="5" @current-change="load" />
+      </div>
+    </section>
+    <el-dialog v-model="quotaDialog" :title="`资源配额：${quotaUser?.username || ''}`" width="min(600px, 95vw)">
+      <div v-loading="quotaLoading">
+        <template v-if="quota">
+          <ResourceQuota :quota="quota" />
+          <p>配额版本：{{ quota.quota_version }}；已同步版本：{{ quota.k8s_synced_version ?? '无' }}；同步错误：{{ quota.k8s_sync_error_code || '无' }}</p>
+          <el-form label-position="top">
+            <el-form-item label="CPU 配额（m）">
+              <el-input v-model.number="quotaForm.cpu_quota_millicores" type="number" min="1" step="1" />
+            </el-form-item>
+            <el-form-item label="内存配额（Mi）">
+              <el-input v-model.number="quotaForm.memory_quota_mib" type="number" min="1" step="1" />
+            </el-form-item>
+            <el-form-item label="存储配额（Gi）">
+              <el-input v-model.number="quotaForm.storage_quota_gib" type="number" min="1" step="1" />
+            </el-form-item>
+          </el-form>
+        </template>
+      </div>
+      <template #footer>
+        <el-button :loading="quotaLoading" @click="loadQuota">刷新</el-button>
+        <el-button type="primary" :disabled="!quota || quotaLoading" :loading="quotaSaving" @click="saveQuota">保存</el-button>
+      </template>
+    </el-dialog>
+  </main>
+</template>
+<style scoped>
+.table-pagination {
+  padding: 18px 24px;
+  overflow: auto;
+}
+</style>

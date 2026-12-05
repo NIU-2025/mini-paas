@@ -1,0 +1,266 @@
+:root {
+  font-family: Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;
+  font-size: 14px;
+  color: #172033;
+  background: #f5f7fb;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  --app-bg: #f5f7fb;
+  --surface: #fff;
+  --surface-muted: #f8fafc;
+  --text-primary: #172033;
+  --text-secondary: #667085;
+  --text-disabled: #98a2b3;
+  --border: #e5eaf1;
+  --primary: #2563eb;
+  --primary-hover: #1d4ed8;
+  --success: #16a34a;
+  --warning: #d97706;
+  --danger: #dc2626;
+  --info: #64748b;
+  --el-color-primary: #2563eb;
+  --el-color-primary-light-9: #eff5ff;
+  --el-border-radius-base: 8px;
+  --el-text-color-primary: #172033;
+  --el-text-color-regular: #536178;
+  --el-border-color: #e5eaf1;
+}
+* {
+  box-sizing: border-box;
+}
+html,body,#app {
+  margin: 0;
+  min-height: 100%;
+  width: 100%;
+}
+body {
+  min-width: 320px;
+}
+a {
+  color: var(--primary);
+}
+button,input,textarea {
+  font-family: inherit;
+}
+.el-card {
+  --el-card-border-color: var(--border);
+  border-radius: 10px;
+  box-shadow: none!important;
+}
+.el-card__body {
+  padding: 24px;
+}
+.el-button {
+  font-weight: 500;
+}
+.el-dialog {
+  border-radius: 12px;
+  max-width: calc(100vw - 28px);
+}
+.el-table {
+  --el-table-header-bg-color: #f8fafc;
+  --el-table-header-text-color: #667085;
+  --el-table-border-color: #edf0f5;
+  font-size: 13px;
+}
+.el-table th.el-table__cell {
+  font-weight: 600;
+}
+.el-alert {
+  border-radius: 8px;
+}
+.auth-form .el-form-item {
+  margin-bottom: 20px;
+}
+.auth-form .el-form-item__label {
+  font-weight: 600;
+  font-size: 13px;
+}
+.auth-form .el-input__wrapper {
+  min-height: 44px;
+}
+.auth-form .auth-submit {
+  width: 100%;
+  height: 44px;
+  margin-top: 7px;
+}
+.auth-form .form-foot {
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: 13px;
+  margin: 24px 0 0;
+}
+.auth-form .form-foot a {
+  text-decoration: none;
+  font-weight: 600;
+}
+.auth-form .forgot-link {
+  display: block;
+  text-align: right;
+  margin: -10px 0 18px;
+  font-size: 12px;
+  text-decoration: none;
+}
+.auth-form .el-input-group__append {
+  padding: 0 14px;
+  white-space: nowrap;
+}
+.page-heading {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 24px;
+}
+.page-heading h1 {
+  font-size: 24px;
+  letter-spacing: -.03em;
+  margin: 0;
+  color: var(--text-primary);
+}
+.page-heading p {
+  margin: 8px 0 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.page-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.page-actions .el-button+.el-button {
+  margin-left: 0;
+}
+.section-title {
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--text-primary);
+  margin: 0;
+}
+.muted {
+  color: var(--text-secondary);
+}
+.table-surface {
+  min-width: 0;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.table-surface .el-table {
+  width: 100%;
+}
+.empty-hint {
+  padding: 30px;
+  text-align: center;
+  color: var(--text-secondary);
+}
+@media(max-width:767px) {
+  .page-heading {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .page-heading h1 {
+    font-size: 22px;
+  }
+  .el-card__body {
+    padding: 18px;
+  }
+  .el-dialog {
+    width: calc(100% - 28px)!important;
+    margin-top: 5vh!important;
+  }
+  .el-drawer {
+    width: 100%!important;
+  }
+  .el-table {
+    max-width: 100%;
+  }
+}
+@media(max-width:767px) {
+  .el-dialog.terminal-dialog {
+    width: 100%!important;
+    max-width: 100%;
+    height: 100dvh;
+    margin: 0!important;
+    border-radius: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .terminal-dialog .el-dialog__body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .terminal-dialog .terminal-screen {
+    flex: 1;
+    min-height: 0;
+    height: auto;
+  }
+}
+/* Keep long forms usable in short viewports without constraining the terminal. */
+.el-dialog:not(.terminal-dialog) {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  margin: 16px auto !important;
+}
+.el-dialog:not(.terminal-dialog) > .el-dialog__body {
+  min-height: 0;
+  overflow-y: auto;
+}
+.el-dialog:not(.terminal-dialog) > .el-dialog__header,
+.el-dialog:not(.terminal-dialog) > .el-dialog__footer {
+  flex: none;
+}
+.table-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 22px 24px;
+}
+.table-heading h2 {
+  margin: 0;
+  font-size: 15px;
+}
+.table-heading p {
+  margin: 7px 0 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.table-heading > span {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.notice {
+  margin-bottom: 16px;
+}
+.stat-card {
+  padding: 22px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.stat-card span,
+.stat-card small {
+  display: block;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.stat-card strong {
+  display: block;
+  margin: 14px 0 9px;
+  font-size: 27px;
+  letter-spacing: -.03em;
+}
+.stat-card small {
+  font-size: 11px;
+}
+:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
