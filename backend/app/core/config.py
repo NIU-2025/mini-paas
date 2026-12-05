@@ -42,6 +42,11 @@ class Settings(BaseSettings):
     instance_provisioning_timeout_seconds: int = 600
     instance_reconcile_batch_size: int = 100
     instance_log_max_tail_lines: int = 500
+    registry_api_url: str = ''
+    registry_image_prefix: str = 'DESKTOP-12UBIUV:5000'
+    registry_repository_prefix: str = 'mini-paas/workloads/'
+    registry_http_timeout_seconds: int = 8
+    ssh_allowed_cidrs: str = ''
 
     def database_url(self):
         return URL.create('mysql+pymysql', username=self.db_user, password=self.db_password,

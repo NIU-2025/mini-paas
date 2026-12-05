@@ -6,6 +6,7 @@ from app.core.instance_options import resource_bounds
 
 class InstanceRecreate(BaseModel):
     model_config = ConfigDict(extra='forbid')
+    ssh_enabled: bool = Field(default=False, strict=True)
     image_id: int = Field(gt=0, strict=True)
     cpu_millicores: int = Field(strict=True)
     memory_mib: int = Field(strict=True)
