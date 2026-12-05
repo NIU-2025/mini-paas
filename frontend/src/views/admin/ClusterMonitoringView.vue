@@ -23,30 +23,26 @@ async function showDetail(kind, name) {
 </script>
 <template>
 <main>
-<p>
-<router-link to="/">返回首页</router-link>
-</p>
-<h1>集群监控</h1>
-<el-button :loading="loading" @click="refresh">手动刷新</el-button>
-<p>每 30 秒刷新 · 最后成功采集：{{ lastSuccess || '尚无' }}</p>
+<div class="page-heading"><div><div class="page-eyebrow">PLATFORM / MONITORING</div><h1>集群监控</h1><p>查看集群节点、资源请求和实际使用情况。</p></div><div class="page-actions"><el-button :loading="loading" @click="refresh">刷新数据</el-button></div></div>
+<p class="update-note">每 30 秒刷新 · 最后成功采集：{{ lastSuccess || '尚无' }}</p>
 <el-alert v-if="error" title="刷新失败，当前展示上一次成功数据" type="error" :closable="false" />
+<el-skeleton v-if="loading && !data" :rows="6" animated />
 <template v-if="data">
 <el-alert v-if="!data.metrics_available" title="Metrics Server 暂时不可用，部分实际使用量不可获取" type="warning" :closable="false" />
+<div class="cluster-stats"><div v-for="item in [{label:'节点总数',value:data.cluster.node_count},{label:'Ready 节点',value:data.cluster.ready_node_count},{label:'NotReady 节点',value:data.cluster.not_ready_node_count},{label:'活跃 Pod',value:data.cluster.active_pod_count}]" :key="item.label" class="stat-card"><span>{{ item.label }}</span><strong>{{ item.value }}</strong><small>集群概况</small></div></div>
 <el-card>
-<h2>集群概览</h2>
-<p>Node：{{ data.cluster.node_count }}　 Ready：{{ data.cluster.ready_node_count }}　 NotReady：{{ data.cluster.not_ready_node_count }}　 活跃 Pod：{{ data.cluster.active_pod_count }}</p>
+<div class="section-intro"><span>CLUSTER RESOURCES</span><h2>集群资源概览</h2><p>Requests 为资源请求，Usage 为实际使用量。</p></div>
 <p>集群 Pod 状态：<span v-for="(count, phase) in data.pod_phase_counts" :key="phase">{{ phase }}：{{ count }}　</span></p>
-<p>CPU Capacity：{{ formatCpu(data.cluster.cpu_capacity_millicores) }}　 Allocatable：{{ formatCpu(data.cluster.cpu_allocatable_millicores) }}　 Requests：{{ formatCpu(data.cluster.cpu_requests_millicores) }}（{{ formatPercent(data.cluster.cpu_requests_percent) }}）　 Usage：{{ formatCpu(data.cluster.cpu_usage_millicores) }}（{{ formatPercent(data.cluster.cpu_usage_percent) }}）</p>
-<p>Memory Capacity：{{ formatMemory(data.cluster.memory_capacity_bytes) }}　 Allocatable：{{ formatMemory(data.cluster.memory_allocatable_bytes) }}　 Requests：{{ formatMemory(data.cluster.memory_requests_bytes) }}（{{ formatPercent(data.cluster.memory_requests_percent) }}）　 Usage：{{ formatMemory(data.cluster.memory_usage_bytes) }}（{{ formatPercent(data.cluster.memory_usage_percent) }}）</p>
-<p>Usage 表示实际使用量，相对 Capacity；Requests 是 Pod 声明的请求，相对 Allocatable。{{ data.cluster.requests_estimated ? '部分 Requests 为估算。' : '' }}</p>
+<div class="resource-grid"><div><h3>CPU</h3><p>Capacity <b>{{ formatCpu(data.cluster.cpu_capacity_millicores) }}</b></p><p>Allocatable <b>{{ formatCpu(data.cluster.cpu_allocatable_millicores) }}</b></p><p>Requests <b>{{ formatCpu(data.cluster.cpu_requests_millicores) }}（{{ formatPercent(data.cluster.cpu_requests_percent) }}）</b></p><p>Usage <b>{{ formatCpu(data.cluster.cpu_usage_millicores) }}（{{ formatPercent(data.cluster.cpu_usage_percent) }}）</b></p></div><div><h3>Memory</h3><p>Capacity <b>{{ formatMemory(data.cluster.memory_capacity_bytes) }}</b></p><p>Allocatable <b>{{ formatMemory(data.cluster.memory_allocatable_bytes) }}</b></p><p>Requests <b>{{ formatMemory(data.cluster.memory_requests_bytes) }}（{{ formatPercent(data.cluster.memory_requests_percent) }}）</b></p><p>Usage <b>{{ formatMemory(data.cluster.memory_usage_bytes) }}（{{ formatPercent(data.cluster.memory_usage_percent) }}）</b></p></div></div>
+<p class="metric-note">Usage 表示实际使用量，相对 Capacity；Requests 是 Pod 声明的请求，相对 Allocatable。{{ data.cluster.requests_estimated ? '部分 Requests 为估算。' : '' }}</p>
 </el-card>
 <el-card>
-<h2>Node</h2>
+<div class="section-intro"><span>CLUSTER NODES</span><h2>节点列表</h2><p>节点状态与资源指标</p></div>
 <el-table :data="data.nodes">
 <el-table-column prop="name" label="Node" min-width="140" />
 <el-table-column prop="internal_ip" label="内部 IP" min-width="130" />
 <el-table-column label="状态" width="110">
-<template #default="{row}">{{ row.ready ? 'Ready' : 'NotReady' }}</template>
+<template #default="{row}"><el-tag :type="row.ready ? 'success' : 'danger'" size="small" effect="light">{{ row.ready ? 'Ready' : 'NotReady' }}</el-tag></template>
 </el-table-column>
 <el-table-column label="调度" width="100">
 <template #default="{row}">{{ row.unschedulable ? '已 cordon' : '可调度' }}</template>
@@ -72,7 +68,7 @@ async function showDetail(kind, name) {
 </el-table>
 </el-card>
 <el-card>
-<h2>用户工作空间</h2>
+<div class="section-intro"><span>WORKSPACES</span><h2>用户工作空间</h2><p>Namespace 状态及资源请求与使用情况</p></div>
 <el-table :data="data.namespaces">
 <el-table-column prop="username" label="用户" min-width="110" />
 <el-table-column prop="namespace_name" label="Namespace" min-width="130" />
@@ -112,4 +108,7 @@ async function showDetail(kind, name) {
 </el-drawer>
 </main>
 </template>
-<style scoped>main{max-width:1500px;margin:40px auto;padding:0 20px}.el-card,.el-alert{margin-top:16px} h2{font-size:20px}</style>
+<style scoped>
+.page-eyebrow,.section-intro>span{font-size:10px;font-weight:700;letter-spacing:.12em;color:#90a0b9}.page-eyebrow{margin-bottom:9px}.update-note{font-size:12px;color:#8a98aa;margin:-8px 0 20px}.el-card,.el-alert{margin-top:16px}.cluster-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}.stat-card{background:#fff;border:1px solid var(--border);border-radius:10px;padding:22px}.stat-card span,.stat-card small{display:block;color:#8c9aad;font-size:12px}.stat-card strong{display:block;font-size:27px;margin:14px 0 9px;letter-spacing:-.03em}.stat-card small{font-size:11px}.section-intro h2{font-size:15px;margin:8px 0 0}.section-intro p{font-size:12px;color:#92a0b3;margin:8px 0 20px}.resource-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.resource-grid>div{background:var(--surface-muted);border:1px solid #eef1f6;border-radius:9px;padding:16px}.resource-grid h3{font-size:13px;margin:0 0 13px}.resource-grid p{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:#8492a6}.resource-grid b{font-weight:600;color:#42516a;text-align:right}.metric-note{font-size:12px;color:#8a98aa;line-height:1.6}
+@media(max-width:1000px){.cluster-stats{grid-template-columns:repeat(2,1fr)}}@media(max-width:767px){.stat-card{padding:18px}.stat-card strong{font-size:23px}.resource-grid{grid-template-columns:1fr}}
+</style>

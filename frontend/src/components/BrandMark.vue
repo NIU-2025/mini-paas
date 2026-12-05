@@ -1,0 +1,2 @@
+<template><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M16 3.5 27 9.8v12.4L16 28.5 5 22.2V9.8L16 3.5Z" stroke="currentColor" stroke-width="2"/><path d="m9.5 12 6.5 3.7 6.5-3.7M16 15.7v7.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span></template>
+<style scoped>.brand-mark{display:inline-flex;width:36px;height:36px;align-items:center;justify-content:center;background:var(--primary);border-radius:10px;color:white;flex:none}.brand-mark svg{width:26px;height:26px}</style>
