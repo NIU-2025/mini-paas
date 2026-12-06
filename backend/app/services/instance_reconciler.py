@@ -6,6 +6,7 @@ from app.db.session import SessionLocal
 from app.models import Instance, User
 from app.services.instance_lifecycle import cleanup_instance, instance_pods, scale_instance, restart_instance, _deployment, read_optional, verify_ownership, OwnershipError, WorkloadNotFound
 from app.services.instance_service import make_instance_clients
+from kubernetes import client
 from app.services.resource_quota_service import (lock_user_quota, release_instance_resources, QuotaError,
     reconcile_resource_quotas, audit_resource_quotas)
 
@@ -64,10 +65,22 @@ def reconcile_one(db, user, instance, core, apps, now):
             if deployment is not None and pvc is not None:
                 verify_ownership(deployment, user, instance)
                 verify_ownership(pvc, user, instance)
-                instance.creation_status = 'created'
-                instance.operation_status = 'idle'
-                instance.failure_code = None
-                return
+                ready = True
+                if getattr(instance, 'ssh_enabled', False):
+                    name = f'mp-{instance.id}-ssh'
+                    network = client.NetworkingV1Api()
+                    resources = [read_optional(core.read_namespaced_service, name, user.namespace_name),
+                                 read_optional(core.read_namespaced_secret, name, user.namespace_name),
+                                 read_optional(network.read_namespaced_network_policy, name + '-ingress', user.namespace_name)]
+                    ready = all(resource is not None for resource in resources)
+                    if ready:
+                        for resource in resources:
+                            verify_ownership(resource, user, instance)
+                if ready:
+                    instance.creation_status = 'created'
+                    instance.operation_status = 'idle'
+                    instance.failure_code = None
+                    return
         if instance.provisioning_started_at and (now - instance.provisioning_started_at).total_seconds() >= settings.instance_provisioning_timeout_seconds:
             instance.creation_status = 'failed'
             instance.failure_code = 'provisioning_timeout'

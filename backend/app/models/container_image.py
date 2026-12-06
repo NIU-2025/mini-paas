@@ -16,5 +16,6 @@ class ContainerImage(Base):
     startup_command: Mapped[list[str] | None] = mapped_column(JSON)
     startup_args: Mapped[list[str] | None] = mapped_column(JSON)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text('1'))
+    ssh_supported: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text('0'))
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.utc_timestamp())
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.utc_timestamp(), onupdate=func.utc_timestamp())

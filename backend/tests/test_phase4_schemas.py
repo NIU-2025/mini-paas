@@ -47,3 +47,9 @@ class Phase4SchemaTests(unittest.TestCase):
             ImageCreate(display_name='bad', image_ref='nginx: latest')
         with self.assertRaises(ValidationError):
             ImageCreate(display_name='bad', image_ref='nginx:latest', image_pull_secrets=['x'])
+
+    def test_ssh_opt_in_is_strict_boolean_and_defaults_false(self):
+        values = dict(name='app', image_id=1, cpu_millicores=500, memory_mib=512, storage_gib=5)
+        self.assertFalse(InstanceCreate(**values).ssh_enabled)
+        with self.assertRaises(ValidationError):
+            InstanceCreate(**values, ssh_enabled='true')

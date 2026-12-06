@@ -1,9 +1,9 @@
 <script setup>
 import { canOpenTerminal } from '../utils/terminal'
 defineProps({ row: { type: Object, required: true }, busy: { type: Boolean, default: false } })
-const emit = defineEmits(['detail', 'action', 'logs', 'recreate', 'terminal'])
+const emit = defineEmits(['detail', 'action', 'logs', 'recreate', 'terminal', 'ssh'])
 function command(value) {
-  if (value === 'detail' || value === 'logs' || value === 'recreate') emit(value)
+  if (value === 'detail' || value === 'logs' || value === 'recreate' || value === 'ssh') emit(value)
   else emit('action', value)
 }
 </script>
@@ -19,6 +19,7 @@ function command(value) {
       <template #dropdown>
         <el-dropdown-menu>
           <el-dropdown-item command="detail">查看详情</el-dropdown-item>
+          <el-dropdown-item v-if="row.ssh_enabled" command="ssh" :disabled="busy">SSH 连接</el-dropdown-item>
           <el-dropdown-item v-if="row.pod_name" command="logs">查看日志</el-dropdown-item>
           <el-dropdown-item v-if="row.creation_status === 'created' && row.desired_state === 'running' && row.pod_ready && row.operation_status === 'idle'" command="restart" :disabled="busy">重启</el-dropdown-item>
           <el-dropdown-item command="delete" :disabled="busy || row.operation_status === 'deleting' || (row.operation_status === 'cleanup_pending' && row.cleanup_action === 'user_delete')" divided>

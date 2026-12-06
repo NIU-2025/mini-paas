@@ -14,5 +14,6 @@ test('custom values must be integers inside server-provided limits', () => {
 test('creation payload contains only server-allowed fields', () => {
   assert.deepEqual(instancePayload({ name: 'dev', image_id: 3, cpu_millicores: 500, memory_mib: 512,
     storage_gib: 5, namespace: 'bob', image_ref: 'bad' }),
-    { name: 'dev', image_id: 3, cpu_millicores: 500, memory_mib: 512, storage_gib: 5 })
+    { name: 'dev', image_id: 3, cpu_millicores: 500, memory_mib: 512, storage_gib: 5, ssh_enabled: false })
+  assert.equal(instancePayload({ ssh_enabled: true }).ssh_enabled, true)
 })

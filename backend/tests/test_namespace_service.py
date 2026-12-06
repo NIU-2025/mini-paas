@@ -13,6 +13,7 @@ class NamespaceTests(unittest.TestCase):
         guard = patch('app.services.namespace_service.quota_sync_guard').start()
         session = patch('app.services.namespace_service.Session').start()
         self.binding = patch('app.services.namespace_service.provision_exec_rolebinding').start()
+        self.ssh_binding = patch('app.services.namespace_service.provision_ssh_rolebinding').start()
         self.addCleanup(patch.stopall)
         guard.return_value.__enter__.return_value = MagicMock()
         work = session.return_value.__enter__.return_value

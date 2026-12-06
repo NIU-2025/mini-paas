@@ -39,6 +39,32 @@ def provision_exec_rolebinding(namespace):
         raise ValueError('exec role binding conflict')
 
 
+def provision_ssh_rolebinding(namespace):
+    rbac = client.RbacAuthorizationV1Api()
+    name = 'mini-paas-backend-ssh'
+    role = 'mini-paas-user-ssh-resources'
+    body = client.V1RoleBinding(metadata=client.V1ObjectMeta(name=name, namespace=namespace),
+        role_ref=client.V1RoleRef(api_group='rbac.authorization.k8s.io', kind='ClusterRole', name=role),
+        subjects=[client.RbacV1Subject(kind='ServiceAccount', name='mini-paas-backend', namespace='niu-service')])
+    try:
+        existing = rbac.read_namespaced_role_binding(name, namespace, _request_timeout=8)
+    except ApiException as error:
+        if error.status != 404:
+            raise
+        try:
+            rbac.create_namespaced_role_binding(namespace, body, _request_timeout=8)
+            return
+        except ApiException as error:
+            if error.status != 409:
+                raise
+        existing = rbac.read_namespaced_role_binding(name, namespace, _request_timeout=8)
+    ref, subjects = existing.role_ref, existing.subjects or []
+    if ((ref.api_group, ref.kind, ref.name) != ('rbac.authorization.k8s.io', 'ClusterRole', role)
+            or len(subjects) != 1 or (subjects[0].kind, subjects[0].name, subjects[0].namespace)
+            != ('ServiceAccount', 'mini-paas-backend', 'niu-service')):
+        raise ValueError('SSH role binding conflict')
+
+
 def make_clients():
     # Production must never fall back to a local administrator kubeconfig.
     if settings.app_env.lower() == 'production':
@@ -118,6 +144,7 @@ def provision_user_namespace(db, user) -> bool:
                     raise ValueError('namespace ownership conflict')
                 core.patch_namespace(namespace, {'metadata': {'labels': labels}})
                 provision_exec_rolebinding(namespace)
+                provision_ssh_rolebinding(namespace)
                 policy = {'apiVersion': 'networking.k8s.io/v1', 'kind': 'NetworkPolicy',
                           'metadata': {'name': 'default-deny-ingress', 'namespace': namespace},
                           'spec': {'podSelector': {}, 'policyTypes': ['Ingress'], 'ingress': [{'from': [{'podSelector': {}}]}]}}

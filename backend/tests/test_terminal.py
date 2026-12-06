@@ -89,7 +89,7 @@ class TerminalAuthTests(unittest.TestCase):
         core = MagicMock(); clients.return_value = core, MagicMock()
         core.list_namespaced_pod.return_value.items = [pod]
         core.read_namespaced_pod.return_value = pod
-        _, namespace, name, _ = resolve_terminal('token', 9)
+        _, namespace, name, _, _ = resolve_terminal('token', 9)
         self.assertEqual((namespace, name), ('alice', 'pod-9'))
         self.assertIn('instances.user_id', str(db.scalars.call_args.args[0]))
         session.return_value.__exit__.assert_called_once()
@@ -107,7 +107,7 @@ class TerminalAuthTests(unittest.TestCase):
         remote.peek_channel.return_value = False
         remote.close.side_effect = closed.set
         stream.return_value = remote
-        resolve.return_value = MagicMock(), 'alice', 'pod-9', time.time() + 30
+        resolve.return_value = MagicMock(), 'alice', 'pod-9', time.time() + 30, False
         with TestClient(app).websocket_connect('/ws/instances/9/terminal') as ws:
             ws.send_json({'type': 'auth', 'token': 'token'})
             self.assertEqual(ws.receive_json()['type'], 'ready')
@@ -136,7 +136,7 @@ class TerminalAuthTests(unittest.TestCase):
         remote.peek_channel.return_value = False
         remote.close.side_effect = closed.set
         stream.return_value = remote
-        resolve.return_value = MagicMock(), 'alice', 'pod-9', time.time() + 0.3
+        resolve.return_value = MagicMock(), 'alice', 'pod-9', time.time() + 0.3, False
         with TestClient(app).websocket_connect('/ws/instances/9/terminal') as ws:
             ws.send_json({'type': 'auth', 'token': 'token'})
             self.assertEqual(ws.receive_json()['type'], 'ready')
@@ -153,7 +153,7 @@ class TerminalAuthTests(unittest.TestCase):
         remote.peek_channel.side_effect = lambda channel: channel == 1 and not remote.read_channel.called
         remote.read_channel.return_value = '\x1b[31mred\x1b[0m\r\n'
         stream.return_value = remote
-        resolve.return_value = MagicMock(), 'alice', 'pod-9', time.time() + 30
+        resolve.return_value = MagicMock(), 'alice', 'pod-9', time.time() + 30, False
         with TestClient(app).websocket_connect('/ws/instances/9/terminal') as ws:
             ws.send_json({'type': 'auth', 'token': 'token'})
             self.assertEqual(ws.receive_json()['type'], 'ready')

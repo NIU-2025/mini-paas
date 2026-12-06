@@ -44,8 +44,20 @@ rules:
     verbs: ['get', 'create', 'patch']
   - apiGroups: ['rbac.authorization.k8s.io']
     resources: ['clusterroles']
-    resourceNames: ['mini-paas-user-pod-exec']
+    resourceNames: ['mini-paas-user-pod-exec', 'mini-paas-user-ssh-resources']
     verbs: ['bind']
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mini-paas-user-ssh-resources
+rules:
+  - apiGroups: ['']
+    resources: ['services', 'secrets']
+    verbs: ['get', 'create', 'delete']
+  - apiGroups: ['networking.k8s.io']
+    resources: ['networkpolicies']
+    verbs: ['get', 'create', 'delete']
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole

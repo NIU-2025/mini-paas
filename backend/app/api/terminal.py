@@ -40,6 +40,7 @@ def resolve_terminal(token, instance_id):
         owner = SimpleNamespace(id=user.id, namespace_name=user.namespace_name)
         target = SimpleNamespace(id=instance.id, user_id=instance.user_id)
         expires = float(claims['exp'])
+        ssh_capable = bool(getattr(instance, 'ssh_capable_snapshot', False))
     core, _ = make_clients()
     pods = [pod for pod in instance_pods(core, owner, target)
             if pod.status.phase == 'Running' and pod_ready(pod) and pod.metadata.creation_timestamp]
@@ -53,14 +54,15 @@ def resolve_terminal(token, instance_id):
         verify_ownership(current, owner, target)
         if (current.metadata.uid == candidate.metadata.uid and current.status.phase == 'Running'
                 and pod_ready(current) and any(c.name == 'workload' for c in (current.spec.containers or []))):
-            return core, owner.namespace_name, current.metadata.name, expires
+            return core, owner.namespace_name, current.metadata.name, expires, ssh_capable
     raise HTTPException(status_code=409, detail='实例没有可用的 Pod')
 
 
 class ExecBridge:
     """One worker owns the blocking Kubernetes websocket for the whole session."""
-    def __init__(self, loop, core, namespace, pod):
+    def __init__(self, loop, core, namespace, pod, ssh_capable=False):
         self.loop, self.core, self.namespace, self.pod = loop, core, namespace, pod
+        self.ssh_capable = ssh_capable
         self.incoming = queue.Queue(maxsize=128)
         self.events = asyncio.Queue(maxsize=256)
         self.stopped = threading.Event()
@@ -84,8 +86,10 @@ class ExecBridge:
     def run(self):
         ws = None
         try:
+            command = (['runuser', '-u', 'developer', '--', '/bin/sh', '-c', 'cd /workspace && exec /bin/sh']
+                       if self.ssh_capable else ['/bin/sh', '-c', 'cd /workspace && exec /bin/sh'])
             ws = stream(self.core.connect_get_namespaced_pod_exec, self.pod, self.namespace,
-                container='workload', command=['/bin/sh', '-c', 'cd /workspace && exec /bin/sh'],
+                container='workload', command=command,
                 stdin=True, stdout=True, stderr=True, tty=True, _preload_content=False, _request_timeout=8)
             if self.stopped.is_set():
                 return
@@ -141,7 +145,7 @@ async def terminal(websocket: WebSocket, instance_id: int):
             auth = await asyncio.wait_for(websocket.receive_json(), timeout=AUTH_TIMEOUT)
             if not isinstance(auth, dict) or set(auth) != {'type', 'token'} or auth['type'] != 'auth' or not isinstance(auth['token'], str) or len(auth['token']) > 8192:
                 raise ValueError('invalid authentication message')
-            core, namespace, pod, expires = await asyncio.to_thread(resolve_terminal, auth['token'], instance_id)
+            core, namespace, pod, expires, ssh_capable = await asyncio.to_thread(resolve_terminal, auth['token'], instance_id)
             del auth
         except (asyncio.TimeoutError, ValueError, HTTPException):
             await websocket.close(code=4401)
@@ -149,7 +153,7 @@ async def terminal(websocket: WebSocket, instance_id: int):
         if expires <= time.time():
             await websocket.close(code=4401)
             return
-        bridge = ExecBridge(asyncio.get_running_loop(), core, namespace, pod)
+        bridge = ExecBridge(asyncio.get_running_loop(), core, namespace, pod, ssh_capable)
         bridge.thread.start()
 
         async def receive():

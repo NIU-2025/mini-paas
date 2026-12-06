@@ -1,11 +1,12 @@
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getAvailableImages } from '../../api/images'
-import { getInstances, getInstanceOptions, createInstance, startInstance, stopInstance, restartInstance, deleteInstance, recreateInstance, getInstanceLogs } from '../../api/instances'
+import { getInstances, getInstanceOptions, createInstance, startInstance, stopInstance, restartInstance, deleteInstance, recreateInstance, getInstanceLogs, getInstanceSSH } from '../../api/instances'
 import { instancePayload, validInstanceName, validResourceSize } from '../../utils/instances'
 import { isTransitioning } from '../../utils/lifecycle'
 import { getMyResourceQuota } from '../../api/resourceQuotas'
+import { copyText } from '../../utils/clipboard'
 import ResourceQuota from '../../components/ResourceQuota.vue'
 import InstanceTerminal from '../../components/InstanceTerminal.vue'
 import InstanceActions from '../../components/InstanceActions.vue'
@@ -13,7 +14,19 @@ import InstanceStatus from '../../components/InstanceStatus.vue'
 
 const rows = ref([]), loading = ref(false), error = ref(false), dialog = ref(false), optionsLoading = ref(false), submitting = ref(false)
 const images = ref([]), options = ref({ cpu_millicores: [], memory_mib: [], storage_gib: [], minimums: {}, limits: {} })
-const form = reactive({ name: '', image_id: null, cpu_millicores: null, memory_mib: null, storage_gib: null })
+const form = reactive({ name: '', image_id: null, cpu_millicores: null, memory_mib: null, storage_gib: null, ssh_enabled: false })
+const selectedImage = computed(() => images.value.find(image => image.id === form.image_id))
+watch(() => form.image_id, () => { form.ssh_enabled = false })
+const sshDialog = ref(false), sshInfo = ref(null), sshLoading = ref(false), sshVisible = ref(false)
+let sshRequest = 0
+async function showSSH(row) {
+  const request = ++sshRequest; sshInfo.value = null; sshVisible.value = false; sshDialog.value = true; sshLoading.value = true
+  try { const result = await getInstanceSSH(row.id); if (request === sshRequest && sshDialog.value) sshInfo.value = result.data }
+  catch (error) { if (request === sshRequest) ElMessage.error(error.response?.status === 409 ? '实例未运行或 SSH 尚未就绪' : '无法获取 SSH 连接信息') }
+  finally { if (request === sshRequest) sshLoading.value = false }
+}
+function closeSSH() { sshRequest++; sshInfo.value = null; sshVisible.value = false; sshLoading.value = false }
+async function copySSH(value) { try { await copyText(value); ElMessage.success('已复制') } catch { ElMessage.error('复制失败，请手动选择并复制') } }
 const detail = ref(null)
 const terminalRow = ref(null)
 const quota = ref(null)
@@ -33,7 +46,7 @@ async function refresh() {
 async function open(row = null) {
   recreateId.value = row?.id ?? null
   dialog.value = true; optionsLoading.value = true
-  Object.assign(form, { name: row?.name ?? '', image_id: row?.image_id ?? null, cpu_millicores: row?.cpu_millicores ?? null, memory_mib: row?.memory_mib ?? null, storage_gib: row?.storage_gib ?? null })
+  Object.assign(form, { name: row?.name ?? '', image_id: row?.image_id ?? null, cpu_millicores: row?.cpu_millicores ?? null, memory_mib: row?.memory_mib ?? null, storage_gib: row?.storage_gib ?? null, ssh_enabled: false })
   quota.value = null
   try { const [a, b, c] = await Promise.all([getAvailableImages(), getInstanceOptions(), getMyResourceQuota()]); images.value = a.data; options.value = b.data; quota.value = c.data }
   catch { images.value = []; ElMessage.error('无法获取镜像或规格，请重试') } finally { optionsLoading.value = false }
@@ -91,7 +104,7 @@ onMounted(async () => {
   try { options.value = (await getInstanceOptions()).data } catch { /* creation dialog retries */ }
   await refresh()
 })
-onUnmounted(() => { disposed = true; clearTimeout(timer) })
+onUnmounted(() => { disposed = true; clearTimeout(timer); closeSSH() })
 </script>
 <template>
   <main>
@@ -134,7 +147,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
         <el-table-column prop="created_at" label="创建时间（UTC）" min-width="170" />
         <el-table-column label="操作" min-width="170">
           <template #default="{row}">
-            <InstanceActions :row="row" :busy="operatingIds.has(row.id)" @detail="detail = row" @terminal="terminalRow = row" @action="action => act(row, action)" @logs="showLogs(row)" @recreate="open(row)" />
+            <InstanceActions :row="row" :busy="operatingIds.has(row.id)" @detail="detail = row" @terminal="terminalRow = row" @ssh="showSSH(row)" @action="action => act(row, action)" @logs="showLogs(row)" @recreate="open(row)" />
           </template>
         </el-table-column>
       </el-table>
@@ -164,7 +177,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
           </div>
         </div>
         <div class="instance-card-actions">
-          <InstanceActions :row="row" :busy="operatingIds.has(row.id)" @detail="detail = row" @terminal="terminalRow = row" @action="action => act(row, action)" @logs="showLogs(row)" @recreate="open(row)" />
+          <InstanceActions :row="row" :busy="operatingIds.has(row.id)" @detail="detail = row" @terminal="terminalRow = row" @ssh="showSSH(row)" @action="action => act(row, action)" @logs="showLogs(row)" @recreate="open(row)" />
         </div>
       </article>
     </div>
@@ -183,6 +196,10 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
             <el-option v-for="image in images" :key="image.id" :value="image.id" :label="`${image.display_name} · ${image.image_ref}${image.description ? ' · ' + image.description : ''}`" />
           </el-select>
           <p v-if="!optionsLoading && !images.length">暂无可用镜像，请联系管理员。</p>
+        </el-form-item>
+        <el-form-item v-if="selectedImage?.ssh_supported" label="启用 SSH 登录">
+          <el-switch v-model="form.ssh_enabled" />
+          <p>启用后将分配独立的 SSH 内网端口和随机密码，实例运行后可查看连接信息。</p>
         </el-form-item>
         <el-form-item :label="`CPU（m，${options.minimums?.cpu_millicores ?? '—'}–${options.limits?.cpu_millicores ?? '—'}）`">
           <el-input v-model.number="form.cpu_millicores" type="number" step="1" :min="options.minimums?.cpu_millicores" :max="options.limits?.cpu_millicores" placeholder="手动输入整数" />
@@ -207,6 +224,14 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
         <el-button @click="dialog = false">取消</el-button>
         <el-button type="primary" :disabled="optionsLoading || !images.length || !quotaReady" :loading="submitting" @click="submit">提交</el-button>
       </template>
+    </el-dialog>
+    <el-dialog v-model="sshDialog" title="SSH 连接" width="min(600px, 95vw)" @close="closeSSH">
+      <div v-loading="sshLoading" v-if="sshInfo">
+        <p>仅限内网访问，Pod 换节点后主机 IP 可能发生变化。</p>
+        <p>主机：{{ sshInfo.host }}　端口：{{ sshInfo.port }}　用户：{{ sshInfo.username }}</p>
+        <p>密码：{{ sshVisible ? sshInfo.password : '••••••••' }} <el-button link @click="sshVisible = !sshVisible">{{ sshVisible ? '隐藏' : '显示' }}</el-button><el-button link @click="copySSH(sshInfo.password)">复制</el-button></p>
+        <p>{{ sshInfo.command }} <el-button link @click="copySSH(sshInfo.command)">复制命令</el-button></p>
+      </div>
     </el-dialog>
     <el-dialog class="terminal-dialog" :model-value="!!terminalRow" :title="`终端：${terminalRow?.name || ''}`" width="min(1000px, 95vw)" destroy-on-close @close="terminalRow = null">
       <InstanceTerminal v-if="terminalRow" :instance-id="terminalRow.id" />

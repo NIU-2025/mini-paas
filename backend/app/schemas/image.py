@@ -14,6 +14,7 @@ class ImageCreate(BaseModel):
     startup_command: StringArray = Field(default=None, max_length=32)
     startup_args: StringArray = Field(default=None, max_length=32)
     is_active: bool = True
+    ssh_supported: bool = False
 
     @field_validator('display_name')
     @classmethod
@@ -46,3 +47,4 @@ class ImageUpdate(ImageCreate):
     image_ref: str | None = Field(default=None, min_length=1, max_length=512)
     image_pull_policy: PullPolicy | None = None
     is_active: bool | None = None
+    ssh_supported: bool | None = None

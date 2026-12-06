@@ -6,6 +6,7 @@ from app.core.config import settings
 from app.core.instance_options import CPU_OPTIONS_MILLICORES, MEMORY_OPTIONS_MIB, STORAGE_OPTIONS_GIB
 from app.services.namespace_service import LIMITS_NAME, QUOTA_NAME, make_clients
 from app.services.resource_quota_service import check_synced, QuotaError
+from app.services.ssh_service import allowed_cidrs, create_ssh_resources
 
 logger = logging.getLogger('uvicorn.error')
 
@@ -79,16 +80,33 @@ def create_resources(user, instance, image, core=None, apps=None):
         command=image.startup_command, args=image.startup_args,
         resources=client.V1ResourceRequirements(requests=amounts, limits=amounts.copy()),
         volume_mounts=[client.V1VolumeMount(name='workspace', mount_path='/workspace')])
+    volumes = [client.V1Volume(name='workspace', persistent_volume_claim=client.V1PersistentVolumeClaimVolumeSource(claim_name=instance.pvc_name))]
+    if getattr(instance, 'ssh_enabled', False):
+        ssh_name = f'mp-{instance.id}-ssh'
+        container.command = None
+        container.args = None
+        container.env = [client.V1EnvVar(name='MINI_PAAS_SSH_ENABLED', value='1'),
+                         client.V1EnvVar(name='SSH_PASSWORD', value_from=client.V1EnvVarSource(secret_key_ref=client.V1SecretKeySelector(name=ssh_name, key='SSH_PASSWORD')))]
+        container.ports = [client.V1ContainerPort(name='ssh', container_port=22, protocol='TCP')]
+        container.readiness_probe = client.V1Probe(tcp_socket=client.V1TCPSocketAction(port=22), period_seconds=5)
+        container.volume_mounts.append(client.V1VolumeMount(name='ssh-hostkeys', mount_path='/run/ssh-hostkeys', read_only=True))
+        volumes.append(client.V1Volume(name='ssh-hostkeys', secret=client.V1SecretVolumeSource(secret_name=ssh_name,
+            default_mode=0o400, items=[client.V1KeyToPath(key='ssh_host_ed25519_key', path='ssh_host_ed25519_key')])))
     template = client.V1PodTemplateSpec(metadata=client.V1ObjectMeta(labels=labels),
         spec=client.V1PodSpec(containers=[container], automount_service_account_token=False,
-            volumes=[client.V1Volume(name='workspace', persistent_volume_claim=client.V1PersistentVolumeClaimVolumeSource(claim_name=instance.pvc_name))]))
+            volumes=volumes))
     deployment = client.V1Deployment(metadata=client.V1ObjectMeta(name=instance.deployment_name, namespace=namespace, labels=labels),
         spec=client.V1DeploymentSpec(replicas=1, selector=client.V1LabelSelector(match_labels=labels), template=template))
+    if getattr(instance, 'ssh_enabled', False):
+        deployment.spec.strategy = client.V1DeploymentStrategy(type='Recreate')
     try:
         created = core.create_namespaced_persistent_volume_claim(namespace, pvc, _request_timeout=8)
     except Exception as error:
         raise _classify(error) from None
     try:
+        if getattr(instance, 'ssh_enabled', False):
+            _, network = make_clients()
+            create_ssh_resources(user, instance, core, network, allowed_cidrs(settings.ssh_allowed_cidrs))
         apps.create_namespaced_deployment(namespace, deployment, _request_timeout=8)
     except Exception as error:
         # UID precondition prevents deletion of a replacement PVC with the same name.
