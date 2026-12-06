@@ -1,70 +1,641 @@
-# Mini-PaaS 阶段一
+# Mini-PaaS
 
-本阶段提供 Vue、FastAPI 和 MySQL 的基础健康检查及 Kubernetes 部署，不包含业务表。
+**基于 Kubernetes 的轻量级容器实例管理平台**
 
-## Windows 本地开发
+Mini-PaaS 是一个基于 Kubernetes 构建的轻量级 PaaS 平台，采用 Vue 3 + FastAPI + MySQL 技术栈，为多用户提供容器实例创建、资源配额管理、工作空间管理、远程终端和集群资源监控等能力。
 
-本地可使用 Python 3.11；容器目标版本为 Python 3.11。安装 Node.js 22 和 MySQL 8.0.34。以 MySQL 管理员执行以下 SQL，并替换密码：
+平台通过 Kubernetes API 实现容器工作负载的自动化管理，为每位用户分配独立的 Kubernetes Namespace，实现用户之间的资源隔离与配额控制。
 
-```sql
-CREATE DATABASE IF NOT EXISTS mini_paas CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
-CREATE USER IF NOT EXISTS 'mini_paas_app'@'127.0.0.1' IDENTIFIED BY '123456';
-GRANT ALL PRIVILEGES ON mini_paas.* TO 'mini_paas_app'@'127.0.0.1';
+## 一、项目功能
+
+### 1. 用户管理
+
+- 用户注册、邮箱验证码验证及登录。
+- 邮箱验证码找回密码。
+- JWT 身份认证与权限控制。
+- 用户个人信息及密码管理。
+- 管理员管理用户状态和角色。
+- 为用户自动创建独立 Kubernetes Namespace。
+
+### 2. 容器镜像管理
+
+- 管理平台可供用户使用的容器镜像。
+- 配置镜像地址、显示名称和镜像拉取策略。
+- 配置容器启动命令及启动参数。
+- 支持从私有 Docker Registry 导入镜像。
+- 控制镜像启用状态及 SSH 支持能力。
+
+### 3. 容器实例管理
+
+- 根据镜像创建容器实例。
+- 自定义实例 CPU、内存和存储规格。
+- 自动创建 Kubernetes Deployment 和 PVC。
+- 支持实例启动、停止、重启和重新创建。
+- 支持实例删除及关联 Kubernetes 资源清理。
+- 查看实例运行状态、Pod 状态和容器日志。
+- 实例工作空间通过持久化存储保存数据。
+
+### 4. 资源配额管理
+
+- 为每位用户配置独立的 CPU、内存和存储配额。
+- 统计用户资源配额、已预留资源和剩余配额。
+- 创建实例前进行资源额度校验。
+- 防止用户超额申请资源。
+- 将用户资源配额同步至 Kubernetes ResourceQuota。
+- 使用 LimitRange 限制单个容器及 PVC 的资源规格。
+- 支持管理员调整用户资源配额。
+
+### 5. 远程终端与 SSH
+
+- 基于 xterm.js 实现浏览器 Web Terminal。
+- 通过 WebSocket 与后端建立终端连接。
+- 后端通过 Kubernetes Pod Exec 接口连接容器。
+- 支持为指定镜像开启 SSH 能力。
+- 自动创建 SSH Service、Secret 和 NetworkPolicy。
+- 通过 Kubernetes NodePort 实现外部 SSH 连接。
+- 根据实例所在节点返回 SSH 连接地址及端口。
+
+### 6. 资源监控
+
+**用户工作空间监控**
+
+- 查看工作空间 Pod 数量及运行状态。
+- 查看 CPU、内存资源 Requests。
+- 查看 CPU、内存实际 Usage。
+- 查看 Pod 运行状态、节点分布和重启次数。
+
+**管理员集群监控**
+
+- 查看集群节点总数及 Ready 状态。
+- 查看节点 CPU、内存 Capacity 和 Allocatable。
+- 查看集群资源 Requests 和实际 Usage。
+- 查看节点 Pod 分布及运行情况。
+- 查看各用户 Namespace 的资源使用情况。
+- 查看前端、后端和数据库健康状态。
+
+监控数据通过 Kubernetes Metrics API 获取，依赖 Metrics Server。
+
+---
+
+## 二、系统架构
+
+```mermaid
+flowchart TB
+    User["用户 / 管理员浏览器"]
+    Frontend["Vue 3 + Nginx 前端"]
+    Backend["FastAPI 后端"]
+    MySQL[("MySQL 数据库")]
+    Registry["Docker Registry"]
+    K8s["Kubernetes API Server"]
+
+    User --> Frontend
+    Frontend -->|"REST API / WebSocket"| Backend
+    Backend --> MySQL
+    Backend --> Registry
+    Backend --> K8s
+
+    subgraph Cluster["Kubernetes 集群"]
+        K8s --> UserNS["用户独立 Namespace"]
+        UserNS --> Deploy["Deployment / Pod"]
+        UserNS --> PVC["PVC / 持久化工作空间"]
+        UserNS --> Quota["ResourceQuota / LimitRange"]
+        UserNS --> Policy["NetworkPolicy / RBAC"]
+
+        K8s --> Metrics["Metrics Server"]
+    end
+
+    Backend -->|"Metrics API"| Metrics
 ```
 
-在 `backend` 中创建并激活虚拟环境，安装依赖，将 `.env.example` 复制为 `.env` 并填写密码：
+### 核心组件说明
+
+| 组件 | 主要职责 |
+|---|---|
+| Vue 3 + Nginx | 前端页面展示、API 代理和 WebSocket 转发 |
+| FastAPI | 用户认证、业务接口、资源管理和 Kubernetes 操作 |
+| MySQL | 保存用户、角色、镜像、实例及资源配额等业务数据 |
+| Kubernetes | 管理容器实例、工作空间、网络策略及持久化存储 |
+| Docker Registry | 提供平台及用户工作负载镜像 |
+| Metrics Server | 提供 Kubernetes 节点和 Pod 的资源使用指标 |
+
+### 用户资源隔离
+
+平台为每位用户创建独立 Namespace，以用户名作为 Namespace 名称。
+
+每个用户工作空间包含：
+
+- ResourceQuota：限制工作空间资源总量。
+- LimitRange：限制单个容器及 PVC 的资源规格。
+- NetworkPolicy：限制工作空间入站网络流量。
+- RoleBinding：授权后端服务访问用户工作空间内的指定资源。
+
+用户创建实例时，平台会在对应 Namespace 中创建 Deployment 和 PVC，并通过资源预留机制管理用户配额。
+
+---
+
+## 三、技术栈
+
+| 分类 | 技术 |
+|---|---|
+| 前端框架 | Vue 3 |
+| 前端构建 | Vite 6 |
+| UI 组件 | Element Plus |
+| 状态管理 | Pinia |
+| 路由管理 | Vue Router |
+| HTTP 请求 | Axios |
+| Web Terminal | xterm.js、WebSocket |
+| 后端框架 | Python 3.11、FastAPI |
+| ORM | SQLAlchemy 2 |
+| 数据库 | MySQL 8.0 |
+| 数据库迁移 | Alembic |
+| 身份认证 | JWT |
+| 密码安全 | Argon2 |
+| 容器技术 | Docker |
+| 容器编排 | Kubernetes |
+| Kubernetes 接口 | Kubernetes Python Client |
+| 监控 | Metrics Server |
+| Web 服务 | Nginx |
+
+---
+
+## 四、项目目录
+
+```text
+mini-paas/
+│
+├── backend/                         # 后端项目
+│   ├── app/
+│   │   ├── api/                     # REST API 和 WebSocket 接口
+│   │   ├── core/                    # 配置、认证、安全及参数校验
+│   │   ├── db/                      # 数据库连接与 Session
+│   │   ├── models/                  # SQLAlchemy 数据模型
+│   │   ├── schemas/                 # Pydantic 数据结构
+│   │   ├── services/                # 业务服务及 Kubernetes 操作
+│   │   ├── cli.py                   # 后端命令行管理工具
+│   │   └── main.py                  # FastAPI 应用入口
+│   │
+│   ├── alembic/                     # 数据库迁移
+│   ├── tests/                       # 后端测试
+│   ├── requirements.txt             # Python 依赖
+│   ├── Dockerfile                   # 后端镜像构建
+│   └── .env.example                 # 环境变量示例
+│
+├── frontend/                        # 前端项目
+│   ├── src/
+│   │   ├── api/                     # 后端接口封装
+│   │   ├── components/              # 公共组件
+│   │   ├── composables/             # 组合式逻辑
+│   │   ├── layouts/                 # 页面布局
+│   │   ├── router/                  # 路由配置
+│   │   ├── stores/                  # Pinia 状态管理
+│   │   ├── styles/                  # 全局样式
+│   │   ├── utils/                   # 工具函数
+│   │   └── views/                   # 页面视图
+│   │
+│   ├── tests/                       # 前端测试
+│   ├── package.json                 # Node.js 依赖
+│   ├── Dockerfile                   # 前端镜像构建
+│   └── nginx.conf                   # Nginx 配置
+│
+├── deploy/
+│   └── kubernetes/                  # Kubernetes 部署清单
+│       ├── backend/                 # 后端 Deployment、RBAC、Job
+│       ├── frontend/                # 前端 Deployment、Service
+│       ├── mysql/                   # MySQL StatefulSet、Service
+│       ├── namespace.yaml           # 平台 Namespace
+│       ├── configmap.yaml           # 配置
+│       └── secret.example.yaml      # Secret 配置模板
+│
+├── scripts/
+│   ├── build-images.ps1             # 构建前后端镜像
+│   └── push-images.ps1              # 推送前后端镜像
+│
+├── components.yaml                  # Metrics Server 部署清单
+├── .gitignore
+└── README.md
+```
+
+---
+
+## 五、运行环境要求
+
+### 本地开发环境
+
+| 组件 | 版本 |
+|---|---|
+| Python | 3.11 |
+| Node.js | 22 |
+| MySQL | 8.0 |
+| Docker | 已安装 |
+| Kubernetes | 按需连接测试集群 |
+
+### Kubernetes 部署环境
+
+部署前需要准备：
+
+1. 可正常运行的 Kubernetes 集群。
+2. 支持 NetworkPolicy 的 CNI 网络插件。
+3. 可动态创建 PVC 的 StorageClass。
+4. Metrics Server（用于资源监控）。
+5. 可供集群节点访问的容器镜像仓库。
+6. 可供后端使用的 MySQL 持久化存储。
+
+默认 StorageClass 名称为 `local-path`，可根据实际集群环境调整。
+
+---
+
+## 六、本地开发
+
+### 1. 创建 MySQL 数据库
+
+使用 MySQL 管理员账号执行：
+
+```sql
+CREATE DATABASE IF NOT EXISTS mini_paas
+CHARACTER SET utf8mb4
+COLLATE utf8mb4_0900_ai_ci;
+
+CREATE USER IF NOT EXISTS 'mini_paas_app'@'127.0.0.1'
+IDENTIFIED BY 'CHANGE_ME';
+
+GRANT ALL PRIVILEGES ON mini_paas.*
+TO 'mini_paas_app'@'127.0.0.1';
+```
+
+### 2. 启动后端
+
+进入 backend 目录：
 
 ```powershell
 cd backend
+
 py -3.11 -m venv .venv
+
 .\.venv\Scripts\Activate.ps1
+
 pip install -r requirements.txt
+
 Copy-Item .env.example .env
+```
+
+修改 `.env`，填写数据库密码、JWT 密钥、邮箱 SMTP 配置及验证码 Pepper 等参数。
+
+执行数据库迁移：
+
+```powershell
+alembic upgrade head
+```
+
+启动后端：
+
+```powershell
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-后端启动时会执行一次 `SELECT 1` 并在控制台记录结果。`/health/live` 仅检查进程；`/health/ready` 会实际访问数据库。MySQL 8 的 `caching_sha2_password` 认证需要 `requirements.txt` 中的 `cryptography`。若看到错误码 1045，检查 `.env` 密码和数据库账号；`CREATE USER IF NOT EXISTS` 不会修改已有账号的密码。不要在日志或截图中公开密码。
+后端 API 文档：
 
-另开终端执行 `cd frontend; npm ci; npm run dev`。Vite 将 `/api` 转发至本地后端。Alembic 使用相同配置，当前没有业务迁移。
-
-## 镜像与部署
-
-将以下占位符换成实际私人仓库地址。检查节点架构并按需使用 buildx 构建对应架构。不要提交真实凭据。
-
-```powershell
-docker login <REGISTRY_HOST>
-docker build -t <REGISTRY_HOST>/<PROJECT>/mini-paas-frontend:v0.1.0 .\frontend
-docker build -t <REGISTRY_HOST>/<PROJECT>/mini-paas-backend:v0.1.0 .\backend
-docker push <REGISTRY_HOST>/<PROJECT>/mini-paas-frontend:v0.1.0
-docker push <REGISTRY_HOST>/<PROJECT>/mini-paas-backend:v0.1.0
+```text
+http://127.0.0.1:8000/docs
 ```
 
-若节点无法拉取 Docker Hub，需将 mysql:8.0.34 转存私人仓库并修改 StatefulSet 镜像。Worker 的 containerd 需要能访问并信任仓库。
+### 3. 启动前端
 
-安装 v0.0.37 Local Path Provisioner，检查其 StorageClass 不为默认值和节点存储路径，再按顺序部署：
+另开终端：
 
 ```powershell
+cd frontend
+
+npm ci
+
+npm run dev
+```
+
+前端访问地址：
+
+```text
+http://localhost:5173
+```
+
+Vite 已配置 `/api` 代理，默认转发到本地 FastAPI 服务。
+
+本地开发环境下，若需要操作 Kubernetes 集群，请确保后端能够通过本机 kubeconfig 访问目标集群。
+
+---
+
+## 七、Kubernetes 部署
+
+以下步骤以仓库当前 Kubernetes 清单为基础，部署前需要根据实际镜像仓库和集群环境修改配置。
+
+### 1. 检查集群
+
+```bash
 kubectl get nodes -o wide
-kubectl apply -f https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.37/deploy/local-path-storage.yaml
-kubectl get pods -n local-path-storage
+
 kubectl get storageclass
-kubectl apply -f deploy/kubernetes/namespace.yaml
-kubectl apply -f deploy/kubernetes/configmap.yaml
+
+kubectl get pods -A
 ```
 
-复制 `secret.example.yaml` 为 `secret.yaml`，填写两个一致的应用密码及 root 密码，再执行 `kubectl apply -f deploy/kubernetes/secret.yaml`。通过 `kubectl create secret docker-registry registry-credentials -n niu-service --docker-server=<REGISTRY_HOST> --docker-username=<USERNAME> --docker-password=<PASSWORD>` 创建仓库凭据。将两个 Deployment 的镜像占位符替换为真实镜像，然后：
+确认节点正常，且存在可用的 StorageClass。
+
+如果集群尚未安装 Metrics Server，可执行：
+
+```bash
+kubectl apply -f components.yaml
+```
+
+### 2. 构建及推送镜像
+
+在仓库根目录使用 PowerShell：
 
 ```powershell
-kubectl apply -f deploy/kubernetes/mysql/
-kubectl rollout status statefulset/mysql -n niu-service
-kubectl apply -f deploy/kubernetes/backend/service.yaml
-kubectl apply -f deploy/kubernetes/backend/deployment.yaml
-kubectl rollout status deployment/backend -n niu-service
-kubectl apply -f deploy/kubernetes/frontend/
-kubectl rollout status deployment/frontend -n niu-service
-kubectl get pods,svc,pvc -n niu-service
+.\scripts\build-images.ps1 `
+  -Registry "<REGISTRY_HOST>" `
+  -Project "<PROJECT>" `
+  -Tag "v1.0.0"
 ```
 
-访问 `http://<NodeIP>:30080` 和 `/api/health/ready`。检查 PVC 为 Bound。持久化验收时可按实施文档创建临时测试表、重建 mysql Pod、核对数据并删除该测试表；不要删除 PVC。local-path 为节点本地存储，不提供跨节点复制。已有 MySQL 数据目录不会因修改 Secret 自动重置密码。
+推送镜像：
 
-排障时查看 `kubectl describe pod <名称> -n niu-service`、`kubectl logs deployment/backend -n niu-service`、`kubectl logs mysql-0 -n niu-service` 和 `kubectl describe pvc <名称> -n niu-service`。重点检查镜像拉取凭据、containerd 仓库信任、服务端点、密码一致性及节点磁盘。
+```powershell
+.\scripts\push-images.ps1 `
+  -Registry "<REGISTRY_HOST>" `
+  -Project "<PROJECT>" `
+  -Tag "v1.0.0"
+```
+
+将以下清单中的镜像地址修改为实际推送地址：
+
+- `deploy/kubernetes/frontend/deployment.yaml`
+- `deploy/kubernetes/backend/deployment.yaml`
+- `deploy/kubernetes/backend/migration-job.yaml`
+- `deploy/kubernetes/backend/instance-reconciler-cronjob.yaml`
+
+确保 Kubernetes 节点能够访问镜像仓库。
+
+如果仓库需要认证，还需要在 `niu-service` Namespace 中创建 `registry-credentials` Secret，与部署清单中的 `imagePullSecrets` 对应。
+
+### 3. 修改配置文件
+
+复制 Secret 模板：
+
+```powershell
+Copy-Item deploy/kubernetes/secret.example.yaml deploy/kubernetes/secret.yaml
+```
+
+修改 `secret.yaml`：
+
+- `MYSQL_ROOT_PASSWORD`：MySQL root 密码。
+- `MYSQL_PASSWORD`：MySQL 应用用户密码。
+- `DB_PASSWORD`：后端数据库密码，必须与 `MYSQL_PASSWORD` 一致。
+- `JWT_SECRET_KEY`：JWT 签名密钥。
+- `EMAIL_CODE_PEPPER`：邮箱验证码哈希密钥。
+- `SMTP_USERNAME`：SMTP 用户名。
+- `SMTP_PASSWORD`：SMTP 密码或授权码。
+
+修改 `deploy/kubernetes/configmap.yaml`：
+
+- 数据库连接地址。
+- 镜像仓库 API 地址。
+- 镜像仓库地址前缀。
+- 用户默认资源配额。
+- 单个实例资源规格上限。
+- StorageClass 名称。
+- SMTP 邮件服务器地址及发送配置。
+- `SSH_ALLOWED_CIDRS`：允许访问 SSH 的客户端来源网段。
+
+注意：SSH 白名单必须填写客户端访问时实际使用的源 IP 或 CIDR。如果客户端经过 NAT、虚拟网卡或其他网络转发，应以目标网络实际观察到的源地址为准。
+
+### 4. 创建平台 Namespace
+
+```bash
+kubectl apply -f deploy/kubernetes/namespace.yaml
+```
+
+### 5. 创建配置和权限
+
+```bash
+kubectl apply -f deploy/kubernetes/configmap.yaml
+
+kubectl apply -f deploy/kubernetes/secret.yaml
+
+kubectl apply -f deploy/kubernetes/backend/rbac.yaml
+```
+
+如果使用需要认证的镜像仓库，还需要创建 `registry-credentials` Secret。
+
+### 6. 部署 MySQL
+
+```bash
+kubectl apply -f deploy/kubernetes/mysql/headless-service.yaml
+
+kubectl apply -f deploy/kubernetes/mysql/service.yaml
+
+kubectl apply -f deploy/kubernetes/mysql/statefulset.yaml
+```
+
+等待 MySQL 启动：
+
+```bash
+kubectl rollout status statefulset/mysql -n niu-service
+```
+
+### 7. 执行数据库迁移
+
+```bash
+kubectl apply -f deploy/kubernetes/backend/migration-job.yaml
+```
+
+等待迁移完成：
+
+```bash
+kubectl wait --for=condition=complete job/mini-paas-migration -n niu-service --timeout=180s
+```
+
+查看迁移日志：
+
+```bash
+kubectl logs job/mini-paas-migration -n niu-service
+```
+
+### 8. 部署后端
+
+```bash
+kubectl apply -f deploy/kubernetes/backend/service.yaml
+
+kubectl apply -f deploy/kubernetes/backend/deployment.yaml
+```
+
+等待后端启动：
+
+```bash
+kubectl rollout status deployment/backend -n niu-service
+```
+
+### 9. 部署实例协调任务
+
+```bash
+kubectl apply -f deploy/kubernetes/backend/instance-reconciler-cronjob.yaml
+```
+
+该 CronJob 每分钟执行一次实例协调任务，用于处理实例创建状态、启停状态、异常清理及资源配额同步。
+
+### 10. 部署前端
+
+```bash
+kubectl apply -f deploy/kubernetes/frontend/service.yaml
+
+kubectl apply -f deploy/kubernetes/frontend/deployment.yaml
+```
+
+等待前端启动：
+
+```bash
+kubectl rollout status deployment/frontend -n niu-service
+```
+
+### 11. 检查部署状态
+
+```bash
+kubectl get pods,svc,pvc -n niu-service
+
+kubectl get cronjob -n niu-service
+
+kubectl get apiservice v1beta1.metrics.k8s.io
+```
+
+前端默认通过 NodePort 30080 对外提供访问。
+
+访问地址：
+
+```text
+http://<NODE_IP>:30080
+```
+
+后端健康检查：
+
+```text
+http://<NODE_IP>:30080/api/health/ready
+```
+
+FastAPI 接口文档：
+
+```text
+http://<NODE_IP>:30080/api/docs
+```
+
+---
+
+## 八、用户工作空间初始化
+
+用户注册成功后，后端会自动尝试创建对应的 Kubernetes Namespace，并初始化资源配额、LimitRange、NetworkPolicy 和相关 RBAC 权限。
+
+对于已有用户，或需要批量重新初始化用户工作空间的情况，可以执行：
+
+```bash
+kubectl exec -n niu-service deploy/backend -- python -m app.cli provision-all-user-namespaces
+```
+
+初始化指定用户：
+
+```bash
+kubectl exec -n niu-service deploy/backend -- python -m app.cli provision-namespace --username <USERNAME>
+```
+
+如果实例状态需要主动协调，也可以执行：
+
+```bash
+kubectl exec -n niu-service deploy/backend -- python -m app.cli reconcile-instances
+```
+
+---
+
+## 九、默认资源配置
+
+当前部署配置中的默认资源参数如下，均可通过环境变量及 ConfigMap 调整。
+
+| 配置项 | 默认值 |
+|---|---:|
+| 用户 CPU 配额 | 2000m |
+| 用户内存配额 | 2048Mi |
+| 用户存储配额 | 20Gi |
+| 用户最大 Pod 数 | 3 |
+| 用户最大 PVC 数 | 3 |
+| 单实例最大 CPU | 1000m |
+| 单实例最大内存 | 1024Mi |
+| 单实例最大存储 | 10Gi |
+| 实例创建超时时间 | 600 秒 |
+| 实例协调批次大小 | 100 |
+
+当前实例可选规格：
+
+| 资源 | 可选规格 |
+|---|---|
+| CPU | 250m / 500m / 1000m |
+| 内存 | 256Mi / 512Mi / 1024Mi |
+| 存储 | 1Gi / 5Gi / 10Gi |
+
+注意：
+
+- 用户资源配额中的 allocated 表示实例已预留资源，不等同于实际使用量。
+- 实际 CPU 和内存使用量通过 Metrics Server 获取。
+- 实例停止或重启不会删除工作空间 PVC。
+- 永久删除实例会删除其 Deployment、Pod、PVC 和实例记录，工作空间文件也会随 PVC 删除。
+
+---
+
+## 十、重要部署说明
+
+1. **数据库密码**：`MYSQL_PASSWORD` 与后端 `DB_PASSWORD` 必须保持一致。MySQL 已有持久化数据时，修改 Kubernetes Secret 不会自动修改现有数据库账号密码。
+
+2. **持久化存储**：默认使用 `local-path`，数据保存在节点本地磁盘，不具备跨节点数据复制能力。MySQL 使用 StatefulSet 和 PVC，实例工作目录挂载至 `/workspace`。
+
+3. **Metrics Server**：集群监控及工作空间实际资源使用量依赖 Kubernetes Metrics API。Metrics Server 不可用时，实际 Usage 指标可能无法获取。
+
+4. **网络策略**：集群 CNI 必须支持 Kubernetes NetworkPolicy，否则用户工作空间的网络隔离及 SSH 来源限制无法按预期生效。
+
+5. **镜像仓库**：后端需要能够访问 Registry V2 API，Kubernetes 节点需要能够拉取实际工作负载镜像。两者的网络访问条件需要分别确认。
+
+6. **SSH 网络访问**：SSH 使用 Kubernetes NodePort，端口由 Kubernetes 分配。实例运行节点、节点防火墙、网络路由及 `SSH_ALLOWED_CIDRS` 必须相互匹配。
+
+7. **生产配置**：生产环境设置 `APP_ENV=production`，后端通过 Kubernetes ServiceAccount 使用集群内配置访问 Kubernetes API，不依赖本地管理员 kubeconfig。
+
+8. **部署规模**：当前 Kubernetes 清单默认采用单副本部署，MySQL 为单实例 StatefulSet，适用于当前项目部署规模，不代表高可用部署方案。
+
+9. **敏感信息**：不要将数据库密码、SMTP 密码、JWT 密钥及其他真实凭据提交至 Git 仓库。
+
+---
+
+## 十一、测试
+
+### 后端测试
+
+```bash
+cd backend
+
+pip install pytest
+
+pytest
+```
+
+### 前端测试
+
+```bash
+cd frontend
+
+npm test
+```
+
+前端生产构建：
+
+```bash
+npm run build
+```
+
+---
+
+## 十二、项目说明
+
+Mini-PaaS 通过 Vue 3、FastAPI 和 Kubernetes 构建完整的容器实例管理流程，将用户管理、资源配额、容器实例生命周期、持久化工作空间、远程终端及集群监控整合在统一的平台中。
+
+项目重点在于利用 Kubernetes 原生资源实现多用户工作空间隔离和容器实例自动化管理，形成从用户申请资源到容器创建、运行、监控和释放的完整管理闭环。
