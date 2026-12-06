@@ -1,6 +1,9 @@
+import base64
+import ipaddress
 from types import SimpleNamespace
 from uuid import uuid4
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from kubernetes import client
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -15,6 +18,7 @@ from app.services.instance_service import CreationError, create_resources, ensur
 from app.services.instance_lifecycle import (instance_pods, verify_ownership, scale_instance, restart_instance,
     OwnershipError, WorkloadNotFound, read_optional)
 from app.services.instance_reconciler import utcnow, pod_ready
+from app.services.ssh_service import allowed_cidrs
 from app.services.resource_quota_service import (QuotaError, check_synced, get_user_quota_snapshot,
     lock_user_quota, reserve_instance_resources)
 from datetime import timezone
@@ -52,6 +56,7 @@ def instance_info(instance, runtime=None):
             'desired_state': instance.desired_state, 'operation_status': instance.operation_status, 'cleanup_action': instance.cleanup_action,
             'operation_error_code': instance.operation_error_code,
             'failure_code': instance.failure_code, 'created_at': instance.created_at,
+            'ssh_enabled': bool(getattr(instance, 'ssh_enabled', False)),
             **(runtime or {'pod_name': None, 'pod_phase': 'Unknown', 'pod_ready': False, 'pod_created_at': None,
                             'deployment_replicas': None, 'pvc_status': None, 'node_name': None,
                             'restart_count': 0, 'container_waiting_reason': None, 'container_terminated_reason': None})}
@@ -103,7 +108,10 @@ def _lock_verified_quota(db, user_id, snapshot):
 @router.post('', status_code=201, dependencies=[Depends(reject_namespace_query)])
 def create_instance(body: InstanceCreate, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
     if body.ssh_enabled:
-        raise HTTPException(status_code=503, detail='SSH 功能尚未启用')
+        try:
+            allowed_cidrs(settings.ssh_allowed_cidrs)
+        except ValueError:
+            raise HTTPException(status_code=409, detail='SSH 可信客户端网段未正确配置') from None
     if user.namespace_status != 'ready':
         raise HTTPException(status_code=409, detail='工作空间尚未就绪')
     try:
@@ -126,6 +134,9 @@ def create_instance(body: InstanceCreate, user: User = Depends(authenticated_use
     if image is None or not image.is_active:
         db.rollback()
         raise HTTPException(status_code=404, detail='镜像不存在或不可用')
+    if body.ssh_enabled and not image.ssh_supported:
+        db.rollback()
+        raise HTTPException(status_code=422, detail='该镜像不支持 SSH')
     if db.scalar(select(Instance.id).where(Instance.user_id == user.id, Instance.name == body.name)) is not None:
         db.rollback()
         raise HTTPException(status_code=409, detail='实例名称已存在')
@@ -136,7 +147,8 @@ def create_instance(body: InstanceCreate, user: User = Depends(authenticated_use
     instance = Instance(user_id=user.id, image_id=image.id, name=body.name, image_ref=image.image_ref,
         cpu_millicores=body.cpu_millicores, memory_mib=body.memory_mib, storage_gib=body.storage_gib,
         deployment_name=f'tmp-{temporary}', pvc_name=f'tmp-{temporary}-pvc', creation_status='provisioning',
-        desired_state='running', operation_status='idle', provisioning_started_at=utcnow())
+        desired_state='running', operation_status='idle', provisioning_started_at=utcnow(),
+        ssh_enabled=body.ssh_enabled, ssh_capable_snapshot=bool(getattr(image, 'ssh_supported', False)))
     db.add(instance)
     try:
         db.flush()
@@ -215,6 +227,52 @@ def get_instance(instance_id: int, user: User = Depends(authenticated_user), db:
     if instance is None:
         raise HTTPException(status_code=404, detail='实例不存在')
     return instance_info(instance, _runtimes(user, [instance]).get(instance.id))
+
+
+@router.get('/{instance_id}/ssh', dependencies=[Depends(reject_namespace_query)])
+def ssh_connection(instance_id: int, response: Response, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+    response.headers['Cache-Control'] = 'no-store'
+    instance = db.scalars(select(Instance).where(Instance.id == instance_id, Instance.user_id == user.id)).first()
+    if instance is None:
+        raise HTTPException(status_code=404, detail='实例不存在')
+    if not instance.ssh_enabled or instance.creation_status != 'created' or instance.desired_state != 'running' or instance.operation_status != 'idle':
+        raise HTTPException(status_code=409, detail='SSH 当前不可连接')
+    try:
+        core, _ = make_instance_clients()
+        pods = [pod for pod in instance_pods(core, user, instance) if pod.status.phase == 'Running' and pod_ready(pod) and pod.spec.node_name]
+        if len(pods) != 1:
+            raise HTTPException(status_code=409, detail='SSH 实例尚未就绪')
+        pod = pods[0]
+        verify_ownership(pod, user, instance)
+        name = f'mp-{instance.id}-ssh'
+        service = read_optional(core.read_namespaced_service, name, user.namespace_name)
+        secret = read_optional(core.read_namespaced_secret, name, user.namespace_name)
+        policy = read_optional(client.NetworkingV1Api().read_namespaced_network_policy, name + '-ingress', user.namespace_name)
+        if service is None or secret is None or policy is None:
+            raise HTTPException(status_code=409, detail='SSH 资源缺失')
+        verify_ownership(service, user, instance)
+        verify_ownership(secret, user, instance)
+        verify_ownership(policy, user, instance)
+        expected = {'app.kubernetes.io/managed-by': 'mini-paas', 'mini-paas.io/managed-by': 'mini-paas',
+                    'mini-paas.io/user-id': str(user.id), 'mini-paas.io/instance-id': str(instance.id)}
+        if service.spec.type != 'NodePort' or service.spec.external_traffic_policy != 'Local' or service.spec.selector != expected:
+            raise HTTPException(status_code=409, detail='SSH 服务配置异常')
+        port = next((p.node_port for p in service.spec.ports if p.name == 'ssh' and p.port == 22 and p.node_port), None)
+        node = core.read_node(pod.spec.node_name, _request_timeout=8)
+        host = next((a.address for a in node.status.addresses if a.type == 'InternalIP'), None)
+        if not host or not port:
+            raise HTTPException(status_code=409, detail='SSH 地址尚不可用')
+        host = str(ipaddress.ip_address(host))
+        password = base64.b64decode(secret.data['SSH_PASSWORD'], validate=True).decode('utf-8')
+        command_host = f'[{host}]' if ':' in host else host
+        return {'enabled': True, 'host': host, 'port': port, 'username': 'developer', 'password': password,
+                'command': f'ssh -p {port} developer@{command_host}'}
+    except HTTPException:
+        raise
+    except OwnershipError:
+        raise HTTPException(status_code=409, detail='SSH 资源归属异常') from None
+    except Exception:
+        raise HTTPException(status_code=503, detail='SSH 连接信息暂不可用') from None
 
 
 def _owned_locked(db, instance_id, user):
@@ -331,7 +389,10 @@ def instance_logs(instance_id: int, tail_lines: int = 200, user: User = Depends(
 def recreate_instance(instance_id: int, body: InstanceRecreate, user: User = Depends(authenticated_user),
                       db: Session = Depends(get_db)):
     if body.ssh_enabled:
-        raise HTTPException(status_code=503, detail='SSH 功能尚未启用')
+        try:
+            allowed_cidrs(settings.ssh_allowed_cidrs)
+        except ValueError:
+            raise HTTPException(status_code=409, detail='SSH 可信客户端网段未正确配置') from None
     instance = db.scalars(select(Instance).where(Instance.id == instance_id, Instance.user_id == user.id)).first()
     if instance is None:
         raise HTTPException(status_code=404, detail='实例不存在')
@@ -372,8 +433,13 @@ def recreate_instance(instance_id: int, body: InstanceRecreate, user: User = Dep
     if image is None or not image.is_active:
         db.rollback()
         raise HTTPException(status_code=404, detail='镜像不存在或不可用')
+    if body.ssh_enabled and not image.ssh_supported:
+        db.rollback()
+        raise HTTPException(status_code=422, detail='该镜像不支持 SSH')
     snapshot = SimpleNamespace(image_pull_policy=image.image_pull_policy, startup_command=image.startup_command, startup_args=image.startup_args)
     instance.image_id = image.id
+    instance.ssh_enabled = body.ssh_enabled
+    instance.ssh_capable_snapshot = bool(getattr(image, 'ssh_supported', False))
     instance.image_ref = image.image_ref
     instance.cpu_millicores = body.cpu_millicores
     instance.memory_mib = body.memory_mib

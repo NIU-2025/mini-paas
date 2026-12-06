@@ -73,6 +73,25 @@ def cleanup_instance(user, instance, core, apps):
         return False
     if instance_pods(core, user, instance):
         return False
+    if getattr(instance, 'ssh_enabled', False):
+        network = client.NetworkingV1Api()
+        name = f'mp-{instance.id}-ssh'
+        for resource_name, read, delete in (
+            (name, core.read_namespaced_service, core.delete_namespaced_service),
+            (name + '-ingress', network.read_namespaced_network_policy, network.delete_namespaced_network_policy),
+            (name, core.read_namespaced_secret, core.delete_namespaced_secret),
+        ):
+            resource = read_optional(read, resource_name, namespace)
+            if resource is not None:
+                verify_ownership(resource, user, instance)
+                if not resource.metadata.deletion_timestamp:
+                    try:
+                        delete(resource_name, namespace, body=client.V1DeleteOptions(
+                            preconditions=client.V1Preconditions(uid=resource.metadata.uid)), _request_timeout=8)
+                    except ApiException as error:
+                        if error.status != 404:
+                            raise
+                return False
     pvc = read_optional(core.read_namespaced_persistent_volume_claim, instance.pvc_name, namespace)
     if pvc is not None:
         verify_ownership(pvc, user, instance)

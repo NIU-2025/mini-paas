@@ -1,18 +1,34 @@
 <script setup>
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { createImage, getAdminImages, updateImage } from '../../api/images'
+import { createImage, getAdminImages, updateImage, getRegistryImages, importRegistryImages } from '../../api/images'
 import { useMobileViewport } from '../../composables/useMobileViewport'
 
 const rows = ref([]), loading = ref(false), failed = ref(false), dialog = ref(false), busy = ref(false), editId = ref(null)
-const form = reactive({ display_name: '', image_ref: '', description: '', image_pull_policy: 'IfNotPresent', startup_command: '', startup_args: '', is_active: true })
+const form = reactive({ display_name: '', image_ref: '', description: '', image_pull_policy: 'IfNotPresent', startup_command: '', startup_args: '', is_active: true, ssh_supported: false })
+const registryDialog = ref(false), registryLoading = ref(false), registryRows = ref([]), selected = ref([])
+async function openRegistry() {
+  registryDialog.value = true; registryLoading.value = true; selected.value = []
+  try { registryRows.value = (await getRegistryImages()).data.map(item => ({ ...item, display_name: item.repository.split('/').at(-1), description: '', ssh_supported: false, image_pull_policy: 'IfNotPresent' })) }
+  catch { registryRows.value = []; ElMessage.error('无法读取私有仓库，请检查配置与网络') }
+  finally { registryLoading.value = false }
+}
+async function importSelected() {
+  busy.value = true
+  try {
+    const items = selected.value.map(({ repository, tag, display_name, description, ssh_supported, image_pull_policy }) => ({ repository, tag, display_name, description: description || null, ssh_supported, image_pull_policy }))
+    const results = (await importRegistryImages(items)).data.results
+    ElMessage.info(`已导入 ${results.filter(x => x.status === 'imported').length}，已存在或失败 ${results.filter(x => x.status !== 'imported').length}`)
+    registryDialog.value = false; await load()
+  } catch { ElMessage.error('导入失败，请重试') } finally { busy.value = false }
+}
 const mobile = useMobileViewport()
 async function load() { loading.value = true; try { rows.value = (await getAdminImages()).data; failed.value = false } catch { failed.value = true } finally { loading.value = false } }
 function open(row = null) {
   editId.value = row?.id ?? null
   Object.assign(form, { display_name: row?.display_name ?? '', image_ref: row?.image_ref ?? '', description: row?.description ?? '',
     image_pull_policy: row?.image_pull_policy ?? 'IfNotPresent', startup_command: row?.startup_command ? JSON.stringify(row.startup_command) : '',
-    startup_args: row?.startup_args ? JSON.stringify(row.startup_args) : '', is_active: row?.is_active ?? true })
+    startup_args: row?.startup_args ? JSON.stringify(row.startup_args) : '', is_active: row?.is_active ?? true, ssh_supported: row?.ssh_supported ?? false })
   dialog.value = true
 }
 function parseArray(value) {
@@ -26,7 +42,7 @@ async function save() {
   let command, args
   try { command = parseArray(form.startup_command); args = parseArray(form.startup_args) } catch { return ElMessage.warning('启动命令和参数必须是 JSON 字符串数组') }
   const payload = { display_name: form.display_name, image_ref: form.image_ref, description: form.description || null,
-    image_pull_policy: form.image_pull_policy, startup_command: command, startup_args: args, is_active: form.is_active }
+    image_pull_policy: form.image_pull_policy, startup_command: command, startup_args: args, is_active: form.is_active, ssh_supported: form.ssh_supported }
   busy.value = true
   try { if (editId.value === null) await createImage(payload); else await updateImage(editId.value, payload); dialog.value = false; ElMessage.success('已保存'); await load() }
   catch (error) { ElMessage.error(error.response?.status === 409 ? '镜像地址已存在' : '保存失败，请检查输入或重试') } finally { busy.value = false }
@@ -43,6 +59,7 @@ onMounted(load)
       </div>
       <div class="page-actions">
         <el-button :loading="loading" @click="load">刷新</el-button>
+        <el-button @click="openRegistry">从私有仓库导入</el-button>
         <el-button type="primary" @click="open()">＋ 新增镜像</el-button>
       </div>
     </div>
@@ -60,6 +77,7 @@ onMounted(load)
         <el-table-column prop="image_ref" label="镜像地址" min-width="200" />
         <el-table-column prop="description" label="说明" min-width="180" />
         <el-table-column prop="image_pull_policy" label="拉取策略" min-width="130" />
+        <el-table-column label="SSH" width="90"><template #default="{row}">{{ row.ssh_supported ? '支持' : '不支持' }}</template></el-table-column>
         <el-table-column label="状态" width="90">
           <template #default="{row}">
             <el-tag :type="row.is_active ? 'success' : 'info'" size="small" effect="light">{{ row.is_active ? '启用' : '停用' }}</el-tag>
@@ -98,11 +116,23 @@ onMounted(load)
         <el-form-item label="启用">
           <el-switch v-model="form.is_active" />
         </el-form-item>
+        <el-form-item label="支持 SSH"><el-switch v-model="form.ssh_supported" /></el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="dialog = false">取消</el-button>
         <el-button type="primary" :loading="busy" @click="save">保存</el-button>
       </template>
+    </el-dialog>
+    <el-dialog v-model="registryDialog" title="从私有仓库导入" width="min(1100px, 95vw)">
+      <el-table v-loading="registryLoading" :data="registryRows" @selection-change="selected = $event">
+        <el-table-column type="selection" width="45" />
+        <el-table-column prop="image_ref" label="镜像地址" min-width="220" />
+        <el-table-column label="显示名称" min-width="160"><template #default="{row}"><el-input v-model="row.display_name" /></template></el-table-column>
+        <el-table-column label="描述" min-width="160"><template #default="{row}"><el-input v-model="row.description" /></template></el-table-column>
+        <el-table-column label="SSH" width="80"><template #default="{row}"><el-switch v-model="row.ssh_supported" /></template></el-table-column>
+        <el-table-column label="拉取策略" width="160"><template #default="{row}"><el-select v-model="row.image_pull_policy"><el-option v-for="p in ['Always', 'IfNotPresent', 'Never']" :key="p" :value="p" :label="p" /></el-select></template></el-table-column>
+      </el-table>
+      <template #footer><el-button @click="registryDialog = false">取消</el-button><el-button type="primary" :disabled="!selected.length" :loading="busy" @click="importSelected">导入</el-button></template>
     </el-dialog>
   </main>
 </template>

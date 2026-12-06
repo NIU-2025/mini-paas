@@ -15,6 +15,7 @@ class Instance(Base):
     image_id: Mapped[int] = mapped_column(BIGINT(unsigned=True), ForeignKey('container_images.id', ondelete='RESTRICT'), nullable=False)
     name: Mapped[str] = mapped_column(String(40), nullable=False)
     ssh_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text('0'))
+    ssh_capable_snapshot: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text('0'))
     image_ref: Mapped[str] = mapped_column(String(512), nullable=False)
     cpu_millicores: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
     memory_mib: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)

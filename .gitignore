@@ -10,3 +10,4 @@ ex-file/
 deploy/kubernetes/secret.yaml
 docs/
 *.sql
+image/
