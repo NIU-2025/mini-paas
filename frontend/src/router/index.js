@@ -10,6 +10,8 @@ import ClusterMonitoringView from '../views/admin/ClusterMonitoringView.vue'
 import WorkspaceMonitoringView from '../views/workspace/WorkspaceMonitoringView.vue'
 import InstanceListView from '../views/instances/InstanceListView.vue'
 import ImageManagementView from '../views/admin/ImageManagementView.vue'
+import AgentView from '../views/AgentView.vue'
+import AgentMonitoringView from '../views/admin/AgentMonitoringView.vue'
 
 const router = createRouter({ history: createWebHistory(), routes: [
   { path: '/', component: HomeView, meta: { auth: true } },
@@ -21,6 +23,8 @@ const router = createRouter({ history: createWebHistory(), routes: [
   { path: '/workspace/monitoring', component: WorkspaceMonitoringView, meta: { auth: true } },
   { path: '/instances', component: InstanceListView, meta: { auth: true } },
   { path: '/admin/images', component: ImageManagementView, meta: { auth: true, admin: true } },
+  { path: '/agent', component: AgentView, meta: { auth: true } },
+  { path: '/admin/agent', component: AgentMonitoringView, meta: { auth: true, admin: true } },
 ] })
 
 router.beforeEach(async to => {

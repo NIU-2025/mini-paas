@@ -1,4 +1,5 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field
 from sqlalchemy import URL
 
 
@@ -47,6 +48,26 @@ class Settings(BaseSettings):
     registry_repository_prefix: str = 'mini-paas/workloads/'
     registry_http_timeout_seconds: int = 8
     ssh_allowed_cidrs: str = ''
+    llm_api_key: str = ''
+    llm_base_url: str = ''
+    llm_model: str = ''
+    llm_max_output_tokens: int = 2048
+    langfuse_public_key: str = ''
+    langfuse_secret_key: str = ''
+    langfuse_base_url: str = ''
+    langfuse_project_id: str = ''
+    usd_to_cny_rate: float = Field(default=6.67, gt=0, allow_inf_nan=False)
+    agent_max_tool_calls: int = 10
+    agent_max_iterations: int = 8
+    agent_run_timeout_seconds: int = 120
+    agent_tool_timeout_seconds: int = 15
+    agent_recent_turns: int = 10
+    agent_summary_token_budget: int = 2000
+    agent_memory_token_budget: int = 1000
+    agent_tool_result_token_budget: int = 4000
+    agent_context_token_budget: int = 16000
+    langfuse_metrics_cache_ttl_seconds: int = 60
+    langfuse_trace_cache_ttl_seconds: int = 60
 
     def database_url(self):
         return URL.create('mysql+pymysql', username=self.db_user, password=self.db_password,
