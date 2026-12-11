@@ -1,0 +1,34 @@
+from dataclasses import dataclass
+from typing import Callable
+from pydantic import BaseModel
+
+
+@dataclass(frozen=True)
+class Tool:
+    name: str
+    description: str
+    input_schema: type[BaseModel]
+    handler: Callable
+    allowed_roles: frozenset[str]
+    resource_scope: str = 'own'
+    enabled: bool = True
+    risk_level: str = 'readonly'
+    requires_approval: bool = False
+    timeout_seconds: int = 15
+    admin_input_schema: type[BaseModel] | None = None
+
+
+class ToolRegistry:
+    def __init__(self):
+        self._tools = {}
+
+    def register(self, tool: Tool):
+        if tool.name in self._tools or tool.risk_level != 'readonly' or tool.requires_approval:
+            raise ValueError('Duplicate or non-readonly tool')
+        self._tools[tool.name] = tool
+
+    def get(self, name):
+        return self._tools.get(name)
+
+    def visible(self, roles):
+        return [tool for tool in self._tools.values() if tool.enabled and tool.allowed_roles.intersection(roles)]

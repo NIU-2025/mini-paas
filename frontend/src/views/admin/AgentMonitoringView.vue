@@ -1,0 +1,38 @@
+<script setup>
+import { onMounted, reactive, ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import { agentMetrics, agentRuns, agentTools, agentExecutions, agentTrace } from '../../api/agent'
+const metrics = ref(null), runs = ref([]), tools = ref([]), executions = ref([]), loading = ref(false)
+const traceOpen = ref(false), trace = ref(null), traceRun = ref(null)
+const filters = reactive({ page: 1, page_size: 20, user_id: null, tool_name: '', status: '', days: 7 })
+function formatCost(usd) {
+  if (usd == null || usd === '' || metrics.value?.usd_to_cny_rate == null) return '未知'
+  const amount = Number(usd) * Number(metrics.value.usd_to_cny_rate)
+  if (!Number.isFinite(amount) || amount < 0) return '未知'
+  if (amount > 0 && amount < 0.000001) return '<¥0.000001'
+  return `¥${amount.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 6 })}`
+}
+async function loadAudit() { executions.value = (await agentExecutions(filters)).items }
+async function openTrace(row, cursor = null) { traceRun.value = row; trace.value = await agentTrace(row.id, cursor); traceOpen.value = true }
+async function refresh() {
+  loading.value = true
+  try {
+    const [m, r, t] = await Promise.all([agentMetrics(), agentRuns(), agentTools()])
+    metrics.value = m; runs.value = r.items; tools.value = t; await loadAudit()
+  } catch { ElMessage.error('助手监控数据暂不可用') } finally { loading.value = false }
+}
+onMounted(refresh)
+</script>
+<template><main>
+  <div class="page-heading"><div><h1>助手监控</h1><p>查看助手执行情况和只读工具审计。</p></div><el-button :loading="loading" @click="refresh">刷新</el-button></div>
+  <div v-if="metrics" class="stats">
+    <div v-for="item in [{label:'请求数',value:metrics.runs},{label:'成功率',value:metrics.runs ? `${(metrics.succeeded * 100 / metrics.runs).toFixed(1)}%` : '暂无'},{label:'失败数',value:metrics.failed},{label:'平均耗时',value:metrics.average_duration_ms == null ? '暂无' : `${Math.round(metrics.average_duration_ms)} ms`},{label:'P95 耗时',value:metrics.p95_duration_ms == null ? '暂无' : `${metrics.p95_duration_ms} ms`},{label:'工具调用',value:metrics.tool_calls},{label:'工具成功率',value:metrics.tool_calls ? `${(metrics.tool_succeeded * 100 / metrics.tool_calls).toFixed(1)}%` : '暂无'},{label:'鉴权拒绝',value:metrics.tool_denied},{label:'Token',value:metrics.tokens ?? '暂无'},{label:'成本',value:formatCost(metrics.cost)}]" :key="item.label" class="stat-card"><span>{{ item.label }}</span><strong>{{ item.value }}</strong></div>
+  </div>
+  <p v-if="metrics" class="exchange-note">人民币金额为估算值，配置汇率：1 USD = {{ metrics.usd_to_cny_rate }} CNY</p>
+  <el-alert v-if="metrics?.langfuse_status !== 'available'" title="Langfuse 指标暂不可用，Token 和成本未显示为零。" type="info" :closable="false" class="notice" />
+  <section class="table-surface section"><div class="table-heading"><h2>最近运行</h2></div><el-table :data="runs"><el-table-column prop="id" label="Run ID" min-width="260"/><el-table-column prop="user_id" label="用户 ID" width="90"/><el-table-column prop="status" label="状态" width="110"/><el-table-column prop="duration_ms" label="耗时 ms" width="100"/><el-table-column prop="error_code" label="错误"/><el-table-column prop="created_at" label="时间" min-width="160"/><el-table-column label="Trace"><template #default="{row}"><el-button link :disabled="!row.trace_id" @click="openTrace(row)">查看</el-button></template></el-table-column></el-table></section>
+  <section class="table-surface section"><div class="table-heading"><h2>已注册工具</h2></div><el-table :data="tools"><el-table-column prop="name" label="名称" min-width="190"/><el-table-column prop="description" label="说明"/><el-table-column label="角色"><template #default="{row}">{{ row.allowed_roles.join(', ') }}</template></el-table-column><el-table-column prop="resource_scope" label="范围"/><el-table-column prop="risk_level" label="风险"/></el-table></section>
+  <section class="table-surface section"><div class="table-heading"><h2>工具审计</h2></div><div class="filters"><el-input-number v-model="filters.user_id" :min="1" placeholder="用户 ID"/><el-input v-model="filters.tool_name" placeholder="工具名称" clearable/><el-input v-model="filters.status" placeholder="执行状态" clearable/><el-input-number v-model="filters.days" :min="1" :max="90" aria-label="查询天数"/><el-button @click="filters.page=1; loadAudit()">筛选</el-button></div><el-table :data="executions"><el-table-column type="expand"><template #default="{row}"><div class="audit-detail">安全参数：{{ JSON.stringify(row.arguments) }}<br>结果摘要：{{ row.result_summary || '暂无' }}</div></template></el-table-column><el-table-column prop="user_id" label="用户 ID" width="90"/><el-table-column prop="tool_name" label="工具" min-width="180"/><el-table-column prop="authorization_status" label="鉴权"/><el-table-column prop="execution_status" label="状态"/><el-table-column prop="duration_ms" label="耗时 ms"/><el-table-column prop="error_code" label="错误"/><el-table-column prop="created_at" label="时间" min-width="160"/></el-table><div class="pagination"><el-button :disabled="filters.page <= 1" @click="filters.page--; loadAudit()">上一页</el-button><span>第 {{ filters.page }} 页</span><el-button :disabled="executions.length < filters.page_size" @click="filters.page++; loadAudit()">下一页</el-button></div></section>
+  <el-dialog v-model="traceOpen" title="Trace 详情" width="min(900px, 92vw)"><el-alert v-if="trace?.status !== 'available'" title="Trace 暂不可用或显示缓存数据" type="info" :closable="false"/><el-table :data="trace?.items || []"><el-table-column prop="name" label="名称"/><el-table-column prop="type" label="类型"/><el-table-column prop="latency" label="耗时"/><el-table-column prop="model" label="模型"/><el-table-column label="成本"><template #default="{row}">{{ formatCost(row.totalCost) }}</template></el-table-column></el-table><el-button v-if="trace?.cursor" @click="openTrace(traceRun, trace.cursor)">下一页</el-button></el-dialog>
+</main></template>
+<style scoped>.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:14px}.exchange-note{color:var(--text-secondary);font-size:12px}.section{margin-top:18px;padding-bottom:16px}.notice{margin-top:16px}.filters{display:flex;flex-wrap:wrap;gap:10px;padding:0 20px 15px}.filters .el-input{max-width:220px}.pagination{display:flex;align-items:center;gap:12px;padding:16px 20px 0}.audit-detail{padding:12px 24px;line-height:1.8}</style>

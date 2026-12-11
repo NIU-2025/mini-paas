@@ -1,0 +1,42 @@
+import api from './client'
+import { parseEventStream } from '../utils/agent-stream'
+
+export const listConversations = () => api.get('/agent/conversations').then(r => r.data)
+export const createConversation = title => api.post('/agent/conversations', { title }).then(r => r.data)
+export const updateConversation = (id, changes) => api.patch(`/agent/conversations/${id}`, changes).then(r => r.data)
+export const deleteConversation = id => api.delete(`/agent/conversations/${id}`)
+export const listMessages = (id, beforeSequence) => api.get(`/agent/conversations/${id}/messages`, {
+  params: beforeSequence ? { before_sequence: beforeSequence } : {},
+}).then(r => r.data)
+export const listMemories = () => api.get('/agent/memories').then(r => r.data)
+export const updateMemory = (id, memory_value) => api.patch(`/agent/memories/${id}`, { memory_value }).then(r => r.data)
+export const deleteMemory = id => api.delete(`/agent/memories/${id}`)
+export const cancelRun = id => api.post(`/agent/runs/${id}/cancel`).then(r => r.data)
+export const getRun = id => api.get(`/agent/runs/${id}`).then(r => r.data)
+export const agentMetrics = () => api.get('/admin/agent/metrics').then(r => r.data)
+export const agentRuns = () => api.get('/admin/agent/runs').then(r => r.data)
+export const agentTrace = (id, cursor) => api.get(`/admin/agent/runs/${id}/trace`, { params: cursor ? { cursor } : {} }).then(r => r.data)
+export const agentTools = () => api.get('/admin/agent/tools').then(r => r.data)
+export const agentExecutions = params => api.get('/admin/agent/tool-executions', { params }).then(r => r.data)
+
+export async function chat(id, payload, onEvent) {
+  const token = sessionStorage.getItem('mini-paas-token')
+  const response = await fetch(`/api/agent/conversations/${encodeURIComponent(id)}/chat`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(payload),
+  })
+  if (response.status === 401) {
+    sessionStorage.removeItem('mini-paas-token')
+    window.dispatchEvent(new Event('mini-paas-auth-expired'))
+  }
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}))
+    throw new Error(typeof body.detail === 'string' ? body.detail : '发送失败，请稍后重试')
+  }
+  if (!response.headers.get('content-type')?.includes('text/event-stream')) {
+    const data = await response.json()
+    onEvent({ event: 'existing_run', data })
+    return
+  }
+  for await (const event of parseEventStream(response.body)) onEvent(event)
+}

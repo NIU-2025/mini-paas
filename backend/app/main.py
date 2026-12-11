@@ -1,4 +1,6 @@
 import logging
+import asyncio
+from contextlib import suppress
 from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
@@ -16,6 +18,8 @@ from app.api.images import router as images_router
 from app.api.instances import router as instances_router
 from app.api.resource_quotas import router as resource_quotas_router
 from app.api.terminal import router as terminal_router
+from app.api.agent import router as agent_router
+from app.api.admin_agent import router as admin_agent_router
 
 logger = logging.getLogger('uvicorn.error')
 
@@ -29,6 +33,21 @@ def log_database_error(error: Exception) -> None:
         logger.warning('MySQL 认证需要 cryptography；请在后端虚拟环境中安装 requirements.txt')
 
 
+def _recover_agent_runs():
+    from app.agent.runs import recover_stale_runs
+    with SessionLocal() as db:
+        recover_stale_runs(db, settings.agent_run_timeout_seconds)
+
+
+async def _agent_recovery_loop():
+    while True:
+        try:
+            await asyncio.to_thread(_recover_agent_runs)
+        except Exception as error:
+            logger.warning('Agent recovery unavailable: %s', type(error).__name__)
+        await asyncio.sleep(60)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info('正在检查 MySQL 连接：%s:%s/%s，用户=%s',
@@ -40,7 +59,13 @@ async def lifespan(app: FastAPI):
     except (SQLAlchemyError, RuntimeError) as error:
         log_database_error(error)
         logger.warning('应用继续启动；数据库恢复后就绪检查会自动重试')
-    yield
+    recovery = asyncio.create_task(_agent_recovery_loop())
+    try:
+        yield
+    finally:
+        recovery.cancel()
+        with suppress(asyncio.CancelledError):
+            await recovery
 
 
 app = FastAPI(title='Mini-PaaS', lifespan=lifespan)
@@ -51,6 +76,8 @@ app.include_router(images_router)
 app.include_router(instances_router)
 app.include_router(resource_quotas_router)
 app.include_router(terminal_router)
+app.include_router(agent_router)
+app.include_router(admin_agent_router)
 
 
 @app.exception_handler(RequestValidationError)
