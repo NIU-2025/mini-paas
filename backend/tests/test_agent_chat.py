@@ -1,8 +1,9 @@
 import asyncio
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, SystemMessage
 from app.agent.chat import RunCancelled, _run, event_stream
+from app.agent.tools.platform import build_registry
 
 
 class ChatTests(unittest.IsolatedAsyncioTestCase):
@@ -48,6 +49,32 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(('message_delta', {'content': 'answer'}), events)
         self.assertEqual(events[-1][0], 'run_completed')
         self.assertEqual(finish.call_args.args[6]['total_tokens'], 7)
+        messages = model.ainvoke.await_args.args[0]
+        self.assertIsInstance(messages[0], SystemMessage)
+        self.assertIn('【当前请求的服务端权限上下文】', messages[0].content)
+        self.assertIn('当前账号角色：普通用户', messages[0].content)
+        schemas = model_class.return_value.bind_tools.call_args.args[0]
+        self.assertEqual({item['function']['name'] for item in schemas},
+                         {tool.name for tool in build_registry().visible({'user'})})
+        self.assertNotIn('get_cluster_overview', {item['function']['name'] for item in schemas})
+
+    @patch('app.agent.chat._finish', return_value=True)
+    @patch('app.agent.chat._check_cancel')
+    @patch('app.agent.chat.create_trace', return_value=None)
+    @patch('app.agent.chat._context', return_value=({'admin'}, [('user', '查询集群状态')], None, [], [], 0))
+    @patch('app.agent.chat.ChatOpenAI')
+    async def test_admin_context_and_schemas_use_visible_tools(self, model_class, context, trace, cancel, finish):
+        model = MagicMock()
+        model.ainvoke = AsyncMock(return_value=AIMessage(content='answer'))
+        model_class.return_value.bind_tools.return_value = model
+        await _run(1, 'conversation', 'run', asyncio.Queue())
+        messages = model.ainvoke.await_args.args[0]
+        self.assertIsInstance(messages[0], SystemMessage)
+        self.assertIn('当前账号角色：管理员', messages[0].content)
+        schemas = model_class.return_value.bind_tools.call_args.args[0]
+        self.assertEqual({item['function']['name'] for item in schemas},
+                         {tool.name for tool in build_registry().visible({'admin'})})
+        self.assertIn('get_cluster_overview', {item['function']['name'] for item in schemas})
 
     @patch('app.agent.chat._finish', return_value=True)
     @patch('app.agent.chat.create_trace', return_value=None)
