@@ -1,6 +1,6 @@
 import unittest
 from unittest.mock import MagicMock, patch
-from app.agent.observability import create_trace, fetch_metrics, fetch_trace, resolve_project_id, _metrics_cache, _trace_cache
+from app.agent.observability import create_trace, fetch_metrics, fetch_trace, resolve_project_id, trace_summary, _metrics_cache, _trace_cache
 
 
 class ObservabilityTests(unittest.TestCase):
@@ -65,3 +65,62 @@ class ObservabilityTests(unittest.TestCase):
         response.json.return_value = {'data': [{'id': 'project-discovered'}]}
         get.return_value = response
         self.assertEqual(resolve_project_id(), 'project-discovered')
+
+    @patch('app.agent.observability.fetch_trace')
+    def test_trace_summary_uses_root_duration_and_generations_from_all_pages(self, fetch):
+        fetch.side_effect = [
+            {'status': 'available', 'items': [
+                {'name': 'agent_run', 'parentObservationId': None, 'latency': 27.655, 'type': 'SPAN', 'totalCost': 50},
+                {'name': 'child', 'parentObservationId': 'root', 'latency': 10, 'type': 'SPAN'},
+                {'type': 'GENERATION', 'totalCost': 0.02},
+            ], 'cursor': 'next'},
+            {'status': 'available', 'items': [{'type': 'GENERATION', 'totalCost': 0.035417}], 'cursor': None},
+        ]
+        result = trace_summary('trace', 1000)
+        self.assertEqual(result['duration_seconds'], 27.655)
+        self.assertEqual(result['total_cost_usd'], 0.055417)
+        self.assertEqual(result['generation_count'], 2)
+        self.assertTrue(result['cost_available'])
+        self.assertEqual(fetch.call_args_list[1].args, ('trace', 'next'))
+
+    @patch('app.agent.observability.fetch_trace')
+    def test_trace_summary_falls_back_to_run_duration_and_zero_for_no_generation(self, fetch):
+        fetch.return_value = {'status': 'available', 'items': [{'type': 'SPAN', 'totalCost': 10}], 'cursor': None}
+        self.assertEqual(trace_summary('trace', 4597), {'duration_seconds': 4.597, 'total_cost_usd': 0.0,
+                                                        'cost_available': True, 'generation_count': 0})
+
+    @patch('app.agent.observability.fetch_trace')
+    def test_trace_summary_does_not_return_partial_or_missing_generation_cost(self, fetch):
+        fetch.return_value = {'status': 'available', 'items': [
+            {'type': 'GENERATION', 'totalCost': 0.5}, {'type': 'GENERATION', 'totalCost': None}], 'cursor': None}
+        result = trace_summary('trace', 1000)
+        self.assertIsNone(result['total_cost_usd'])
+        self.assertFalse(result['cost_available'])
+        self.assertEqual(result['generation_count'], 2)
+
+    @patch('app.agent.observability.fetch_trace')
+    def test_trace_summary_unavailable_or_incomplete_keeps_run_fallback(self, fetch):
+        fetch.side_effect = [
+            {'status': 'available', 'items': [{'type': 'GENERATION', 'totalCost': 0.5}], 'cursor': 'next'},
+            {'status': 'unavailable', 'items': [], 'cursor': None},
+        ]
+        result = trace_summary('trace', 4597)
+        self.assertEqual(result['duration_seconds'], 4.597)
+        self.assertIsNone(result['total_cost_usd'])
+        self.assertFalse(result['cost_available'])
+
+    @patch('app.agent.observability.fetch_trace')
+    def test_repeated_cursor_cannot_produce_a_partial_total(self, fetch):
+        fetch.return_value = {'status': 'available', 'items': [{'type': 'GENERATION', 'totalCost': 1}], 'cursor': 'same'}
+        result = trace_summary('trace', 1000)
+        self.assertFalse(result['cost_available'])
+        self.assertIsNone(result['total_cost_usd'])
+
+    @patch('app.agent.observability.fetch_trace')
+    def test_nested_or_multiple_roots_are_not_added_together(self, fetch):
+        fetch.return_value = {'status': 'available', 'cursor': None, 'items': [
+            {'name': 'agent_run', 'parentObservationId': 'parent', 'latency': 99},
+            {'name': 'agent_run', 'parentObservationId': None, 'latency': 2},
+            {'name': 'agent_run', 'parentObservationId': None, 'latency': 3},
+        ]}
+        self.assertEqual(trace_summary('trace', 1000)['duration_seconds'], 2)

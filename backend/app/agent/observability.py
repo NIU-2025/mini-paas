@@ -1,5 +1,7 @@
 import logging
 import json
+import math
+from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
 from threading import Lock
 from time import monotonic
@@ -159,3 +161,53 @@ def fetch_trace(trace_id, cursor=None):
                 _trace_cache.pop(next(iter(_trace_cache)))
             _trace_cache[key] = (monotonic(), result)
             return result
+
+
+def trace_summary(trace_id, duration_ms):
+    """Summarize complete observation pages; never treat partial results as complete."""
+    fallback = _nonnegative_number(duration_ms)
+    duration = float(fallback / 1000) if fallback is not None else None
+    unavailable = {'duration_seconds': duration, 'total_cost_usd': None,
+                   'cost_available': False, 'generation_count': None}
+    if not trace_id:
+        return unavailable
+    cursor, seen, generation_count, total = None, set(), 0, Decimal(0)
+    cost_available, root_found = True, False
+    deadline = monotonic() + 10
+    while True:
+        if monotonic() >= deadline or cursor in seen:
+            return unavailable
+        seen.add(cursor)
+        page = fetch_trace(trace_id, cursor)
+        if page['status'] != 'available':
+            return unavailable
+        for item in page['items']:
+            if not root_found and item.get('name') == 'agent_run' and not item.get('parentObservationId'):
+                root_latency = _nonnegative_number(item.get('latency'))
+                if root_latency is not None:
+                    duration = float(root_latency)
+                    root_found = True
+            if item.get('type') == 'GENERATION':
+                generation_count += 1
+                cost = _nonnegative_number(item.get('totalCost'))
+                if cost is None:
+                    cost_available = False
+                else:
+                    total += cost
+        cursor = page.get('cursor')
+        if not cursor:
+            total_cost = float(total) if cost_available else None
+            if total_cost is not None and not math.isfinite(total_cost):
+                total_cost, cost_available = None, False
+            return {'duration_seconds': duration, 'total_cost_usd': total_cost,
+                    'cost_available': cost_available, 'generation_count': generation_count}
+
+
+def _nonnegative_number(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number.is_finite() and number >= 0 and math.isfinite(float(number)) else None
