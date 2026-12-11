@@ -30,5 +30,8 @@ class ToolRegistry:
     def get(self, name):
         return self._tools.get(name)
 
+    def enabled_tools(self):
+        return [tool for tool in self._tools.values() if tool.enabled]
+
     def visible(self, roles):
-        return [tool for tool in self._tools.values() if tool.enabled and tool.allowed_roles.intersection(roles)]
+        return [tool for tool in self.enabled_tools() if tool.allowed_roles.intersection(roles)]
