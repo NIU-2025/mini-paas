@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.api.auth_dependencies import authenticated_user
 from app.db.dependencies import get_db
+from app.db.session import SessionLocal
 from app.models import User
 from app.models.agent import AgentConversation, AgentMemory, AgentMessage, AgentRun
 from app.agent.runs import begin_run, ConversationNotFound, RunConflict, utcnow
@@ -112,16 +113,27 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=16000)
 
 
-def _prepare_run(db, user_id, conversation_id, request_id, message, version):
-    run, created = begin_run(db, user_id, conversation_id, request_id, message, settings.llm_model, version)
-    return run.id, run.status, created
+def _conversation_owned(user_id, conversation_id):
+    with SessionLocal() as db:
+        return db.scalars(select(AgentConversation.id).where(AgentConversation.id == conversation_id,
+                          AgentConversation.user_id == user_id)).first() is not None
+
+
+def _prepare_run(user_id, conversation_id, request_id, message, version):
+    with SessionLocal() as db:
+        try:
+            run, created = begin_run(db, user_id, conversation_id, request_id, message, settings.llm_model, version)
+            return run.id, run.status, created
+        except Exception:
+            db.rollback()
+            raise
 
 
 @router.post('/conversations/{conversation_id}/chat')
-async def chat(conversation_id: str, body: ChatRequest, user: User = Depends(authenticated_user),
-               db: Session = Depends(get_db)):
+async def chat(conversation_id: str, body: ChatRequest, user: User = Depends(authenticated_user)):
     user_id = user.id
-    await run_in_threadpool(_owned, db, user, conversation_id)
+    if not await run_in_threadpool(_conversation_owned, user_id, conversation_id):
+        raise HTTPException(status_code=404, detail='对话不存在')
     if not settings.llm_api_key or not settings.llm_model:
         raise HTTPException(status_code=503, detail='助手模型尚未配置')
     message = body.message.strip()
@@ -133,7 +145,7 @@ async def chat(conversation_id: str, body: ChatRequest, user: User = Depends(aut
     from app.agent.chat import event_stream, start_chat
     _, version = load_prompt()
     try:
-        run_id, run_status, created = await run_in_threadpool(_prepare_run, db, user_id, conversation_id,
+        run_id, run_status, created = await run_in_threadpool(_prepare_run, user_id, conversation_id,
                                                               str(body.request_id), message, version)
     except ConversationNotFound:
         raise HTTPException(status_code=404, detail='对话不存在') from None

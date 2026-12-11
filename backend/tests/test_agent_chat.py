@@ -1,7 +1,7 @@
 import asyncio
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
-from langchain_core.messages import AIMessage, SystemMessage
+from langchain_core.messages import AIMessageChunk, SystemMessage
 from app.agent.chat import RunCancelled, _run, event_stream
 from app.agent.tools.platform import build_registry
 
@@ -35,9 +35,12 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
     @patch('app.agent.chat.create_trace', return_value=None)
     @patch('app.agent.chat._context', return_value=({'user'}, [('user', 'hi')], None, [], [], 0))
     @patch('app.agent.chat.ChatOpenAI')
-    async def test_nonstreaming_model_response_is_sent_as_delta(self, model_class, context, trace, cancel, finish):
+    async def test_model_chunks_are_sent_once_in_order(self, model_class, context, trace, cancel, finish):
         model = MagicMock()
-        model.ainvoke = AsyncMock(return_value=AIMessage(content='answer', usage_metadata={'input_tokens': 5, 'output_tokens': 2, 'total_tokens': 7}))
+        async def stream(messages):
+            yield AIMessageChunk(content='an')
+            yield AIMessageChunk(content='swer', usage_metadata={'input_tokens': 5, 'output_tokens': 2, 'total_tokens': 7})
+        model.astream.side_effect = stream
         model_class.return_value.bind_tools.return_value = model
         queue = asyncio.Queue()
         await _run(1, 'conversation', 'run', queue)
@@ -46,10 +49,11 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
             item = queue.get_nowait()
             if item:
                 events.append(item)
-        self.assertIn(('message_delta', {'content': 'answer'}), events)
+        self.assertEqual([event[1]['content'] for event in events if event[0] == 'message_delta'], ['an', 'swer'])
         self.assertEqual(events[-1][0], 'run_completed')
+        self.assertEqual(finish.call_args.args[4], 'answer')
         self.assertEqual(finish.call_args.args[6]['total_tokens'], 7)
-        messages = model.ainvoke.await_args.args[0]
+        messages = model.astream.call_args.args[0]
         self.assertIsInstance(messages[0], SystemMessage)
         self.assertIn('【当前请求的服务端权限上下文】', messages[0].content)
         self.assertIn('当前账号角色：普通用户', messages[0].content)
@@ -65,16 +69,74 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
     @patch('app.agent.chat.ChatOpenAI')
     async def test_admin_context_and_schemas_use_visible_tools(self, model_class, context, trace, cancel, finish):
         model = MagicMock()
-        model.ainvoke = AsyncMock(return_value=AIMessage(content='answer'))
+        async def stream(messages):
+            yield AIMessageChunk(content='answer')
+        model.astream.side_effect = stream
         model_class.return_value.bind_tools.return_value = model
         await _run(1, 'conversation', 'run', asyncio.Queue())
-        messages = model.ainvoke.await_args.args[0]
+        messages = model.astream.call_args.args[0]
         self.assertIsInstance(messages[0], SystemMessage)
         self.assertIn('当前账号角色：管理员', messages[0].content)
         schemas = model_class.return_value.bind_tools.call_args.args[0]
         self.assertEqual({item['function']['name'] for item in schemas},
                          {tool.name for tool in build_registry().visible({'admin'})})
         self.assertIn('get_cluster_overview', {item['function']['name'] for item in schemas})
+
+    @patch('app.agent.chat._dispatch', return_value={'ok': True, 'data': {}})
+    @patch('app.agent.chat._finish', return_value=True)
+    @patch('app.agent.chat._check_cancel')
+    @patch('app.agent.chat.create_trace', return_value=None)
+    @patch('app.agent.chat._context', return_value=({'user'}, [('user', 'hi')], None, [], [], 0))
+    @patch('app.agent.chat.ChatOpenAI')
+    async def test_tool_call_then_final_answer_accumulates_usage(self, model_class, context, trace, cancel, finish, dispatch):
+        model = MagicMock()
+        calls = 0
+        async def stream(messages):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                yield AIMessageChunk(content='', tool_call_chunks=[{'name': 'list_my_instances', 'args': '{}',
+                    'id': 'call-1', 'index': 0}], usage_metadata={'input_tokens': 3, 'output_tokens': 1, 'total_tokens': 4})
+            else:
+                yield AIMessageChunk(content='答')
+                yield AIMessageChunk(content='案', usage_metadata={'input_tokens': 4, 'output_tokens': 2, 'total_tokens': 6})
+        model.astream.side_effect = stream
+        model_class.return_value.bind_tools.return_value = model
+        queue = asyncio.Queue()
+        await _run(1, 'conversation', 'run', queue)
+        events = [item for item in list(queue._queue) if item]
+        self.assertEqual([data['content'] for event, data in events if event == 'message_delta'], ['答', '案'])
+        self.assertIn('tool_completed', [event for event, data in events])
+        self.assertEqual(finish.call_args.args[4], '答案')
+        self.assertEqual(finish.call_args.args[6]['total_tokens'], 10)
+        self.assertEqual(events[-1][0], 'run_completed')
+
+    @patch('app.agent.chat._finish', return_value=True)
+    @patch('app.agent.chat._check_cancel')
+    @patch('app.agent.chat.create_trace', return_value=None)
+    @patch('app.agent.chat._context', return_value=({'user'}, [('user', 'hi')], None, [], [], 0))
+    @patch('app.agent.chat.ChatOpenAI')
+    async def test_delta_arrives_before_model_finishes(self, model_class, context, trace, cancel, finish):
+        release = asyncio.Event()
+        model = MagicMock()
+        async def stream(messages):
+            yield AIMessageChunk(content='first')
+            await release.wait()
+            yield AIMessageChunk(content='second')
+        model.astream.side_effect = stream
+        model_class.return_value.bind_tools.return_value = model
+        queue = asyncio.Queue()
+        task = asyncio.create_task(_run(1, 'conversation', 'run', queue))
+        try:
+            while True:
+                event, data = await asyncio.wait_for(queue.get(), timeout=5)
+                if event == 'message_delta':
+                    break
+            self.assertEqual(data['content'], 'first')
+            self.assertFalse(task.done())
+        finally:
+            release.set()
+            await task
 
     @patch('app.agent.chat._finish', return_value=True)
     @patch('app.agent.chat.create_trace', return_value=None)
@@ -85,3 +147,12 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         events = [item for item in list(queue._queue) if item]
         self.assertEqual(events[-1][0], 'run_cancelled')
         self.assertEqual(finish.call_args.args[3], 'cancelled')
+
+    @patch('app.agent.chat._finish', return_value=True)
+    @patch('app.agent.chat.create_trace', return_value=None)
+    @patch('app.agent.chat._context', side_effect=TimeoutError())
+    async def test_timeout_emits_error(self, context, trace, finish):
+        queue = asyncio.Queue()
+        await _run(1, 'conversation', 'run', queue)
+        events = [item for item in list(queue._queue) if item]
+        self.assertEqual(events[-1][1]['code'], 'RUN_TIMEOUT')

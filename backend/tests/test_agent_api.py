@@ -6,6 +6,8 @@ from app.api.auth_dependencies import authenticated_user
 from app.db.dependencies import get_db
 from app.main import app
 from app.api.admin_agent import runs
+from app.api.agent import _conversation_owned, _prepare_run
+from app.agent.runs import RunConflict
 
 
 class AgentApiTests(unittest.TestCase):
@@ -44,11 +46,68 @@ class AgentApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
         self.assertIn('agent_memories.user_id', str(self.db.scalars.call_args.args[0]))
 
+    @patch('app.api.agent._conversation_owned', return_value=True)
     @patch('app.core.config.settings.llm_api_key', '')
-    def test_chat_reports_missing_model_configuration(self):
+    def test_chat_reports_missing_model_configuration(self, owned):
         response = self.client.post('/agent/conversations/conversation-1/chat',
                                     json={'request_id': '4a62b08b-a413-4264-b78c-a53f9e756a31', 'message': 'hello'})
         self.assertEqual(response.status_code, 503)
+        owned.assert_called_once_with(1, 'conversation-1')
+
+    @patch('app.api.agent.SessionLocal')
+    def test_conversation_check_uses_owned_session(self, session_factory):
+        db = session_factory.return_value.__enter__.return_value
+        db.scalars.return_value.first.return_value = 'conversation-1'
+        self.assertTrue(_conversation_owned(1, 'conversation-1'))
+        self.assertIn('agent_conversations.user_id', str(db.scalars.call_args.args[0]))
+        session_factory.return_value.__exit__.assert_called_once()
+
+    @patch('app.api.agent.begin_run')
+    @patch('app.api.agent.SessionLocal')
+    def test_prepare_run_closes_session_and_returns_scalars(self, session_factory, begin):
+        db = session_factory.return_value.__enter__.return_value
+        begin.return_value = (SimpleNamespace(id='run', status='running'), True)
+        self.assertEqual(_prepare_run(1, 'conversation', 'request', 'hello', 'v1'), ('run', 'running', True))
+        self.assertIs(begin.call_args.args[0], db)
+        session_factory.return_value.__exit__.assert_called_once()
+
+    @patch('app.api.agent.begin_run', side_effect=RuntimeError('failed'))
+    @patch('app.api.agent.SessionLocal')
+    def test_prepare_run_rolls_back_and_closes_session_on_error(self, session_factory, begin):
+        db = session_factory.return_value.__enter__.return_value
+        with self.assertRaises(RuntimeError):
+            _prepare_run(1, 'conversation', 'request', 'hello', 'v1')
+        db.rollback.assert_called_once()
+        session_factory.return_value.__exit__.assert_called_once()
+
+    @patch('app.api.agent._conversation_owned', return_value=False)
+    def test_chat_rejects_conversation_not_owned(self, owned):
+        response = self.client.post('/agent/conversations/other/chat',
+                                    json={'request_id': '4a62b08b-a413-4264-b78c-a53f9e756a31', 'message': 'hello'})
+        self.assertEqual(response.status_code, 404)
+        owned.assert_called_once_with(1, 'other')
+
+    @patch('app.agent.prompts.manager.load_prompt', return_value=('prompt', 'v1'))
+    @patch('app.api.agent._prepare_run', return_value=('run-1', 'running', False))
+    @patch('app.api.agent._conversation_owned', return_value=True)
+    @patch('app.core.config.settings.llm_model', 'model')
+    @patch('app.core.config.settings.llm_api_key', 'key')
+    def test_duplicate_request_returns_existing_run(self, owned, prepare, prompt):
+        request_id = '4a62b08b-a413-4264-b78c-a53f9e756a31'
+        response = self.client.post('/agent/conversations/conversation-1/chat', json={'request_id': request_id, 'message': 'hello'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'run_id': 'run-1', 'status': 'running'})
+        prepare.assert_called_once_with(1, 'conversation-1', request_id, 'hello', 'v1')
+
+    @patch('app.agent.prompts.manager.load_prompt', return_value=('prompt', 'v1'))
+    @patch('app.api.agent._prepare_run', side_effect=RunConflict())
+    @patch('app.api.agent._conversation_owned', return_value=True)
+    @patch('app.core.config.settings.llm_model', 'model')
+    @patch('app.core.config.settings.llm_api_key', 'key')
+    def test_chat_conflict_returns_409(self, owned, prepare, prompt):
+        response = self.client.post('/agent/conversations/conversation-1/chat',
+                                    json={'request_id': '4a62b08b-a413-4264-b78c-a53f9e756a31', 'message': 'hello'})
+        self.assertEqual(response.status_code, 409)
 
     def test_admin_monitoring_rejects_normal_user(self):
         response = self.client.get('/admin/agent/metrics')

@@ -1,43 +1,64 @@
 import unittest
 from unittest.mock import AsyncMock
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessageChunk, HumanMessage
 from app.agent.graph import build_graph
 
 
+class FakeModel:
+    def __init__(self, *responses):
+        self.responses = iter(responses)
+        self.calls = 0
+
+    async def astream(self, messages):
+        self.calls += 1
+        for chunk in next(self.responses):
+            yield chunk
+
+
 class AgentGraphTests(unittest.IsolatedAsyncioTestCase):
-    async def test_direct_answer_does_not_execute_tool(self):
-        model = AsyncMock()
-        model.ainvoke.return_value = AIMessage(content='ready')
-        dispatcher = AsyncMock()
-        graph = build_graph(model, dispatcher, max_iterations=3, max_tool_calls=3)
-        result = await graph.ainvoke({'messages': [HumanMessage(content='hello')], 'iterations': 0, 'tool_count': 0})
-        self.assertEqual(result['messages'][-1].content, 'ready')
+    async def run_graph(self, model, dispatcher, **kwargs):
+        graph = build_graph(model, dispatcher, max_iterations=kwargs.get('max_iterations', 3),
+                            max_tool_calls=kwargs.get('max_tool_calls', 3), on_token=kwargs.get('on_token'))
+        return await graph.ainvoke({'messages': [HumanMessage(content='hello')], 'iterations': 0, 'tool_count': 0})
+
+    async def test_streams_and_aggregates_text_and_usage(self):
+        model = FakeModel([AIMessageChunk(content='hel'), AIMessageChunk(content='lo',
+            usage_metadata={'input_tokens': 5, 'output_tokens': 2, 'total_tokens': 7})])
+        callback, dispatcher = AsyncMock(), AsyncMock()
+        result = await self.run_graph(model, dispatcher, on_token=callback)
+        self.assertEqual([call.args[0] for call in callback.await_args_list], ['hel', 'lo'])
+        self.assertEqual(result['messages'][-1].content, 'hello')
+        self.assertEqual(result['messages'][-1].usage_metadata['total_tokens'], 7)
         dispatcher.assert_not_awaited()
 
-    async def test_tool_call_uses_dispatcher_and_returns_to_model(self):
-        model = AsyncMock()
-        model.ainvoke.side_effect = [AIMessage(content='', tool_calls=[{'name': 'query', 'args': {}, 'id': 'id-1'}]),
-                                   AIMessage(content='answer')]
-        dispatcher = AsyncMock(return_value={'ok': True, 'data': {'count': 1}})
-        graph = build_graph(model, dispatcher, max_iterations=3, max_tool_calls=3)
-        result = await graph.ainvoke({'messages': [HumanMessage(content='query')], 'iterations': 0, 'tool_count': 0})
+    async def test_tool_chunks_are_merged_and_model_continues(self):
+        model = FakeModel([
+            AIMessageChunk(content='', tool_call_chunks=[{'name': 'query', 'args': '{"x":', 'id': 'id-1', 'index': 0}]),
+            AIMessageChunk(content='', tool_call_chunks=[{'name': None, 'args': '1}', 'id': None, 'index': 0}])],
+            [AIMessageChunk(content='an'), AIMessageChunk(content='swer')])
+        dispatcher, callback = AsyncMock(return_value={'ok': True, 'data': {}}), AsyncMock()
+        result = await self.run_graph(model, dispatcher, on_token=callback)
+        self.assertEqual(dispatcher.await_args.args[0]['name'], 'query')
+        self.assertEqual(dispatcher.await_args.args[0]['args'], {'x': 1})
+        self.assertEqual(dispatcher.await_args.args[0]['id'], 'id-1')
         self.assertEqual(result['messages'][-1].content, 'answer')
-        dispatcher.assert_awaited_once()
+        self.assertEqual([c.args[0] for c in callback.await_args_list], ['an', 'swer'])
 
-    async def test_tool_call_limit_stops_without_dispatch(self):
-        model = AsyncMock()
-        model.ainvoke.return_value = AIMessage(content='', tool_calls=[{'name': 'query', 'args': {}, 'id': 'id-1'}])
-        dispatcher = AsyncMock()
-        graph = build_graph(model, dispatcher, max_iterations=3, max_tool_calls=0)
-        result = await graph.ainvoke({'messages': [HumanMessage(content='query')], 'iterations': 0, 'tool_count': 0})
-        self.assertTrue(result['limit_reached'])
-        dispatcher.assert_not_awaited()
+    async def test_only_visible_text_blocks_are_sent(self):
+        model = FakeModel([AIMessageChunk(content=[{'type': 'reasoning', 'text': 'private'},
+                                                    {'type': 'text', 'text': 'visible'}])])
+        callback = AsyncMock()
+        await self.run_graph(model, AsyncMock(), on_token=callback)
+        callback.assert_awaited_once_with('visible')
 
-    async def test_denied_tool_is_not_retried(self):
-        model = AsyncMock()
-        model.ainvoke.return_value = AIMessage(content='', tool_calls=[{'name': 'query', 'args': {}, 'id': 'id-1'}])
-        dispatcher = AsyncMock(return_value={'ok': False, 'error': {'code': 'FORBIDDEN'}})
-        graph = build_graph(model, dispatcher, max_iterations=3, max_tool_calls=3)
-        result = await graph.ainvoke({'messages': [HumanMessage(content='query')], 'iterations': 0, 'tool_count': 0})
-        self.assertEqual(model.ainvoke.await_count, 1)
+    async def test_limits_and_denied_tool(self):
+        call = AIMessageChunk(content='', tool_calls=[{'name': 'query', 'args': {}, 'id': 'id-1'}])
+        for limits in ({'max_tool_calls': 0}, {'max_iterations': 1}):
+            dispatcher = AsyncMock()
+            result = await self.run_graph(FakeModel([call]), dispatcher, **limits)
+            self.assertTrue(result['limit_reached'])
+            dispatcher.assert_not_awaited()
+        model = FakeModel([call])
+        result = await self.run_graph(model, AsyncMock(return_value={'ok': False, 'error': {'code': 'FORBIDDEN'}}))
+        self.assertEqual(model.calls, 1)
         self.assertIn('权限', result['messages'][-1].content)

@@ -1,6 +1,42 @@
 import unittest
 from unittest.mock import MagicMock, patch
-from app.agent.observability import create_trace, fetch_metrics, fetch_trace, resolve_project_id, trace_summary, _metrics_cache, _trace_cache
+from langchain_core.messages import AIMessageChunk
+from app.agent.observability import ObservedModel, create_trace, fetch_metrics, fetch_trace, resolve_project_id, trace_summary, _metrics_cache, _trace_cache
+
+
+class ObservedModelStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_chunks_and_usage_are_recorded(self):
+        async def stream(messages):
+            yield AIMessageChunk(content='a')
+            yield AIMessageChunk(content='b', usage_metadata={'input_tokens': 5, 'output_tokens': 2, 'total_tokens': 7})
+        model, trace = MagicMock(), MagicMock()
+        model.astream.side_effect = stream
+        chunks = [chunk async for chunk in ObservedModel(model, trace, 'model').astream([])]
+        self.assertEqual([chunk.content for chunk in chunks], ['a', 'b'])
+        generation = trace.start_generation.return_value
+        generation.update.assert_called_once_with(usage_details={'input': 5, 'output': 2})
+        generation.end.assert_called_once()
+
+    async def test_exception_and_cancel_close_generation(self):
+        import asyncio
+        for error in (RuntimeError('model failed'), asyncio.CancelledError()):
+            async def stream(messages):
+                yield AIMessageChunk(content='a')
+                raise error
+            model, trace = MagicMock(), MagicMock()
+            model.astream.side_effect = stream
+            with self.assertRaises(type(error)):
+                _ = [chunk async for chunk in ObservedModel(model, trace, 'model').astream([])]
+            trace.start_generation.return_value.end.assert_called_once()
+
+    async def test_langfuse_failure_does_not_stop_stream(self):
+        async def stream(messages):
+            yield AIMessageChunk(content='answer')
+        model, trace = MagicMock(), MagicMock()
+        model.astream.side_effect = stream
+        trace.start_generation.side_effect = RuntimeError('unavailable')
+        chunks = [chunk async for chunk in ObservedModel(model, trace, 'model').astream([])]
+        self.assertEqual(chunks[0].content, 'answer')
 
 
 class ObservabilityTests(unittest.TestCase):
