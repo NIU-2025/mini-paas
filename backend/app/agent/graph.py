@@ -1,6 +1,8 @@
 import json
+from contextlib import aclosing
 from typing import Annotated, Any, TypedDict
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.messages.utils import message_chunk_to_message
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 
@@ -13,11 +15,30 @@ class AgentState(TypedDict):
     stop_reason: str
 
 
-def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: int, check_cancel=None):
+def visible_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return ''.join(block if isinstance(block, str) else block.get('text', '')
+                       for block in content if isinstance(block, str) or
+                       (isinstance(block, dict) and block.get('type') == 'text' and isinstance(block.get('text'), str)))
+    return ''
+
+
+def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: int, check_cancel=None, on_token=None):
     async def call_model(state: AgentState):
         if check_cancel:
             await check_cancel()
-        message = await model.ainvoke(state['messages'])
+        combined = None
+        async with aclosing(model.astream(state['messages'])) as stream:
+            async for chunk in stream:
+                combined = chunk if combined is None else combined + chunk
+                text = visible_text(chunk.content)
+                if text and on_token:
+                    await on_token(text)
+        if combined is None:
+            raise RuntimeError('model returned an empty stream')
+        message = message_chunk_to_message(combined)
         return {'messages': [message], 'iterations': state.get('iterations', 0) + 1}
 
     def route(state: AgentState):

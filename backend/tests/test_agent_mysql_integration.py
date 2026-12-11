@@ -3,7 +3,7 @@ import secrets
 import unittest
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessageChunk
 from app.agent.chat import _run
 from app.api.admin_agent import metrics
 from app.agent.tools.dispatcher import dispatch
@@ -50,7 +50,10 @@ class AgentMySQLTests(unittest.TestCase):
         run, _ = begin_run(self.db, self.user_id, self.conversation_id, secrets.token_hex(16), '你好', 'test', 'version')
         run_id = run.id
         model = MagicMock()
-        model.ainvoke = AsyncMock(return_value=AIMessage(content='你好，测试完成'))
+        async def stream(messages):
+            yield AIMessageChunk(content='你好，')
+            yield AIMessageChunk(content='测试完成')
+        model.astream.side_effect = stream
         model_factory = MagicMock()
         model_factory.return_value.bind_tools.return_value = model
         def session_factory():
@@ -69,7 +72,7 @@ class AgentMySQLTests(unittest.TestCase):
             events = asyncio.run(execute())
         self.db.expire_all()
         self.assertEqual(events[-1][0], 'run_completed')
-        self.assertIn(('message_delta', {'content': '你好，测试完成'}), events)
+        self.assertEqual([event[1]['content'] for event in events if event[0] == 'message_delta'], ['你好，', '测试完成'])
         self.assertEqual(self.db.query(AgentMessage).filter_by(run_id=run_id, role='assistant').one().content, '你好，测试完成')
 
     def test_readonly_tool_audit_is_written_to_mysql(self):

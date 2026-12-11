@@ -3,6 +3,7 @@ import json
 import math
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
+from contextlib import aclosing
 from threading import Lock
 from time import monotonic
 import httpx
@@ -57,6 +58,23 @@ class ObservedModel:
             return result
         finally:
             if generation:
+                _safe(generation.end)
+
+    async def astream(self, messages):
+        generation = _safe(self.trace.start_generation, name='model_call', model=self.model_name) if self.trace else None
+        usage = {}
+        try:
+            async with aclosing(self.model.astream(messages)) as stream:
+                async for chunk in stream:
+                    for source, target in (('input_tokens', 'input'), ('output_tokens', 'output')):
+                        value = (chunk.usage_metadata or {}).get(source)
+                        if value is not None:
+                            usage[target] = usage.get(target, 0) + value
+                    yield chunk
+        finally:
+            if generation:
+                if usage:
+                    _safe(generation.update, usage_details=usage)
                 _safe(generation.end)
 
 

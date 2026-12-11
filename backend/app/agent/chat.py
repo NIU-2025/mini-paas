@@ -3,11 +3,11 @@ import json
 from contextlib import suppress
 from types import SimpleNamespace
 from threading import Event
-from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from sqlalchemy import select, update
 from sqlalchemy.orm import selectinload
-from app.agent.graph import build_graph
+from app.agent.graph import build_graph, visible_text
 from app.agent.context import clip_history, partition_history, summary_batch
 from app.agent.memory import relevant_memories
 from app.agent.observability import ObservedModel, _safe, create_trace
@@ -253,31 +253,29 @@ async def _run(user_id, conversation_id, run_id, queue):
             messages.extend(HumanMessage(content=content) if role == 'user' else AIMessage(content=content)
                             for role, content in history)
             model = raw_model.bind_tools(schemas)
-            graph = build_graph(ObservedModel(model, trace, settings.llm_model), tool_call, max_iterations=settings.agent_max_iterations,
-                                max_tool_calls=settings.agent_max_tool_calls, check_cancel=check_cancel)
             final = None
             current_stream = ''
-            async for mode, data in graph.astream({'messages': messages, 'iterations': 0, 'tool_count': 0},
-                                                   stream_mode=['messages', 'updates']):
-                if mode == 'messages':
-                    chunk, metadata = data
-                    if isinstance(chunk, AIMessageChunk) and isinstance(chunk.content, str) and chunk.content:
-                        content += chunk.content
-                        current_stream += chunk.content
-                        await emit('message_delta', {'content': chunk.content})
-                elif mode == 'updates':
-                    for update in data.values():
-                        if isinstance(update, dict) and update.get('messages'):
-                            last = update['messages'][-1]
-                            if isinstance(last, AIMessage) and last.usage_metadata:
-                                for key in usage:
-                                    usage[key] += last.usage_metadata.get(key, 0) or 0
-                                usage_recorded = True
-                            if isinstance(last, AIMessage) and not last.tool_calls and isinstance(last.content, str):
-                                final = last.content
-                                if final and not current_stream:
-                                    await emit('message_delta', {'content': final})
-                            current_stream = ''
+            async def on_token(text):
+                nonlocal content, current_stream
+                content += text
+                current_stream += text
+                await emit('message_delta', {'content': text})
+
+            graph = build_graph(ObservedModel(model, trace, settings.llm_model), tool_call, max_iterations=settings.agent_max_iterations,
+                                max_tool_calls=settings.agent_max_tool_calls, check_cancel=check_cancel, on_token=on_token)
+            async for data in graph.astream({'messages': messages, 'iterations': 0, 'tool_count': 0}, stream_mode='updates'):
+                for update in data.values():
+                    if isinstance(update, dict) and update.get('messages'):
+                        last = update['messages'][-1]
+                        if isinstance(last, AIMessage) and last.usage_metadata:
+                            for key in usage:
+                                usage[key] += last.usage_metadata.get(key, 0) or 0
+                            usage_recorded = True
+                        if isinstance(last, AIMessage) and not last.tool_calls:
+                            final = visible_text(last.content)
+                            if final and not current_stream:
+                                await emit('message_delta', {'content': final})
+                        current_stream = ''
             await check_cancel()
             content = final if final is not None else content
             status, error_code = 'succeeded', None
