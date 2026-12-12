@@ -11,6 +11,8 @@ test('trace names and types use Chinese fallbacks', () => {
 test('run statuses and visible sequences are readable', () => {
   assert.deepEqual(['queued', 'running', 'succeeded', 'failed', 'cancelled', 'interrupted', 'other'].map(runStatus),
     ['排队中', '运行中', '已成功', '失败', '已取消', '已中断', '未知状态'])
+  assert.deepEqual(['preparing_approval', 'awaiting_approval', 'resume_pending'].map(runStatus),
+    ['准备审批', '等待确认', '等待恢复'])
   assert.deepEqual([0, 1].map(runSequence), ['第 1 次', '第 2 次'])
 })
 

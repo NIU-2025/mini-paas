@@ -19,6 +19,10 @@ from app.services.instance_lifecycle import (instance_pods, verify_ownership, sc
     OwnershipError, WorkloadNotFound, read_optional)
 from app.services.instance_reconciler import utcnow, pod_ready
 from app.services.ssh_service import allowed_cidrs
+from app.services.instance_application_service import (_owned_locked, _set_lifecycle, delete_instance_intent,
+    create_instance_intent, provision_created_instance)
+from app.services.operation_service import record_ui_intent, OperationConflict
+from app.services.ui_audit import audit_ui_operation
 from app.services.resource_quota_service import (QuotaError, check_synced, get_user_quota_snapshot,
     lock_user_quota, reserve_instance_resources)
 from datetime import timezone
@@ -106,6 +110,7 @@ def _lock_verified_quota(db, user_id, snapshot):
 
 
 @router.post('', status_code=201, dependencies=[Depends(reject_namespace_query)])
+@audit_ui_operation('create')
 def create_instance(body: InstanceCreate, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
     if body.ssh_enabled:
         try:
@@ -137,55 +142,16 @@ def create_instance(body: InstanceCreate, user: User = Depends(authenticated_use
     if body.ssh_enabled and not image.ssh_supported:
         db.rollback()
         raise HTTPException(status_code=422, detail='该镜像不支持 SSH')
-    if db.scalar(select(Instance.id).where(Instance.user_id == user.id, Instance.name == body.name)) is not None:
-        db.rollback()
-        raise HTTPException(status_code=409, detail='实例名称已存在')
-    # Snapshot administrator-controlled execution settings before the transaction ends.
-    image_snapshot = SimpleNamespace(image_pull_policy=image.image_pull_policy,
-        startup_command=image.startup_command, startup_args=image.startup_args)
-    temporary = uuid4().hex
-    instance = Instance(user_id=user.id, image_id=image.id, name=body.name, image_ref=image.image_ref,
-        cpu_millicores=body.cpu_millicores, memory_mib=body.memory_mib, storage_gib=body.storage_gib,
-        deployment_name=f'tmp-{temporary}', pvc_name=f'tmp-{temporary}-pvc', creation_status='provisioning',
-        desired_state='running', operation_status='idle', provisioning_started_at=utcnow(),
-        ssh_enabled=body.ssh_enabled, ssh_capable_snapshot=bool(getattr(image, 'ssh_supported', False)))
-    db.add(instance)
     try:
-        db.flush()
-        instance.deployment_name = f'mp-{instance.id}'
-        instance.pvc_name = f'mp-{instance.id}-workspace'
-        reserve_instance_resources(db, quota, instance, body.cpu_millicores, body.memory_mib, body.storage_gib)
-        db.commit()
+        instance_id, image_snapshot = create_instance_intent(db, user, body, quota, image)
     except QuotaError as error:
         db.rollback()
         raise _quota_error(error) from None
-    except IntegrityError:
+    except (IntegrityError, OperationConflict):
         db.rollback()
-        raise HTTPException(status_code=409, detail='实例名称已存在') from None
-    # Serialize in-flight creation against deletion and reconciliation for this ID.
-    instance_id = instance.id
-    instance = db.scalars(select(Instance).where(Instance.id == instance_id, Instance.user_id == user.id)
-                          .with_for_update()).first()
-    if instance is None or instance.creation_status != 'provisioning' or instance.operation_status != 'idle':
-        db.rollback()
-        raise HTTPException(status_code=409, detail='实例状态已变化，请刷新')
-    try:
-        create_resources(user, instance, image_snapshot, core, apps)
-    except CreationError as error:
-        instance.failure_code = error.code
-        if error.code != 'kubernetes_unavailable':
-            instance.creation_status = 'failed'
-            instance.operation_status = 'cleanup_pending'
-            instance.cleanup_action = 'creation_failure'
-        db.commit()
-        message = '资源额度不足' if error.code == 'quota_exceeded' else ('资源名称冲突' if error.status == 409 else 'Kubernetes API 暂不可用')
-        raise HTTPException(status_code=error.status, detail=message) from None
-    except Exception:
-        instance.failure_code = 'provisioning_error'
-        db.commit()
-        raise HTTPException(status_code=503, detail='实例创建暂不可用') from None
-    # Deployment acceptance does not imply Pod readiness; reconciler completes creation.
-    db.commit()
+        raise HTTPException(status_code=409, detail='实例名称已存在或资源正在操作') from None
+    instance = provision_created_instance(db, user, instance_id, image_snapshot, core, apps,
+                                          create_fn=create_resources)
     return instance_info(instance)
 
 
@@ -275,87 +241,28 @@ def ssh_connection(instance_id: int, response: Response, user: User = Depends(au
         raise HTTPException(status_code=503, detail='SSH 连接信息暂不可用') from None
 
 
-def _owned_locked(db, instance_id, user):
-    instance = db.scalars(select(Instance).where(Instance.id == instance_id, Instance.user_id == user.id)
-                          .with_for_update()).first()
-    if instance is None:
-        raise HTTPException(status_code=404, detail='实例不存在')
-    return instance
-
-
-def _set_lifecycle(instance_id, action, user, db):
-    instance = _owned_locked(db, instance_id, user)
-    if instance.creation_status != 'created':
-        raise HTTPException(status_code=409, detail='实例尚未完成创建')
-    target = 'running' if action == 'start' else 'stopped'
-    pending = 'starting' if action == 'start' else 'stopping'
-    if action in ('start', 'stop') and instance.operation_status == pending and instance.desired_state == target:
-        return {'message': '请求已受理'}
-    if instance.operation_status != 'idle':
-        raise HTTPException(status_code=409, detail='实例正在执行其他操作')
-    if action == 'restart' and instance.desired_state != 'running':
-        raise HTTPException(status_code=409, detail='已停止的实例不能重启')
-    try:
-        core, apps = make_instance_clients()
-        deployment = read_optional(apps.read_namespaced_deployment, instance.deployment_name, user.namespace_name)
-        if deployment is None:
-            raise WorkloadNotFound()
-        verify_ownership(deployment, user, instance)
-        if action in ('start', 'stop') and instance.desired_state == target and deployment.spec.replicas == (1 if action == 'start' else 0):
-            return {'message': '请求已受理'}
-        if action == 'restart' and not any(pod_ready(p) for p in instance_pods(core, user, instance)):
-            raise HTTPException(status_code=409, detail='实例尚未就绪，不能重启')
-    except HTTPException:
-        raise
-    except (WorkloadNotFound, OwnershipError):
-        raise HTTPException(status_code=409, detail='实例工作负载不存在或归属异常') from None
-    except Exception:
-        raise HTTPException(status_code=503, detail='Kubernetes API 暂不可用') from None
-    instance.desired_state = instance.desired_state if action == 'restart' else target
-    instance.operation_status = 'restarting' if action == 'restart' else pending
-    # MySQL DATETIME stores whole seconds; use the same value in the rollout annotation.
-    instance.operation_started_at = utcnow().replace(microsecond=0)
-    instance.operation_error_code = None
-    timestamp = instance.operation_started_at.replace(tzinfo=timezone.utc).isoformat()
-    db.commit()
-    try:
-        if action == 'restart':
-            restart_instance(user, instance, apps, timestamp)
-        else:
-            scale_instance(user, instance, apps, 1 if action == 'start' else 0)
-    except Exception:
-        # Keep the committed intent: a timeout can mean the API accepted the patch.
-        raise HTTPException(status_code=503, detail='操作结果待确认，系统将继续协调') from None
-    return {'message': '请求已受理'}
-
-
 @router.post('/{instance_id}/start', status_code=202, dependencies=[Depends(reject_namespace_query)])
+@audit_ui_operation('start')
 def start_instance(instance_id: int, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
     return _set_lifecycle(instance_id, 'start', user, db)
 
 
 @router.post('/{instance_id}/stop', status_code=202, dependencies=[Depends(reject_namespace_query)])
+@audit_ui_operation('stop')
 def stop_instance(instance_id: int, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
     return _set_lifecycle(instance_id, 'stop', user, db)
 
 
 @router.post('/{instance_id}/restart', status_code=202, dependencies=[Depends(reject_namespace_query)])
+@audit_ui_operation('restart')
 def restart_instance_api(instance_id: int, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
     return _set_lifecycle(instance_id, 'restart', user, db)
 
 
 @router.delete('/{instance_id}', status_code=202, dependencies=[Depends(reject_namespace_query)])
+@audit_ui_operation('delete')
 def delete_instance(instance_id: int, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
-    instance = _owned_locked(db, instance_id, user)
-    if instance.cleanup_action == 'user_delete' and instance.operation_status in ('deleting', 'cleanup_pending'):
-        return {'message': '删除请求已受理'}
-    instance.operation_status = 'deleting'
-    instance.desired_state = 'stopped'
-    instance.cleanup_action = 'user_delete'
-    instance.operation_started_at = utcnow()
-    instance.operation_error_code = None
-    db.commit()
-    return {'message': '删除请求已受理'}
+    return delete_instance_intent(instance_id, user, db)
 
 
 @router.get('/{instance_id}/logs', dependencies=[Depends(reject_namespace_query)])
@@ -386,6 +293,7 @@ def instance_logs(instance_id: int, tail_lines: int = 200, user: User = Depends(
 
 
 @router.post('/{instance_id}/recreate', status_code=202, dependencies=[Depends(reject_namespace_query)])
+@audit_ui_operation('recreate')
 def recreate_instance(instance_id: int, body: InstanceRecreate, user: User = Depends(authenticated_user),
                       db: Session = Depends(get_db)):
     if body.ssh_enabled:
@@ -415,16 +323,16 @@ def recreate_instance(instance_id: int, body: InstanceRecreate, user: User = Dep
         raise
     except Exception:
         raise HTTPException(status_code=503, detail='Kubernetes API 暂不可用') from None
-    # Recheck state under row lock after the unlocked Kubernetes preflight.
-    instance = _owned_locked(db, instance_id, user)
-    if instance.creation_status != 'failed' or instance.operation_status != 'idle' or instance.cleanup_action is not None:
-        db.rollback()
-        raise HTTPException(status_code=409, detail='上次创建资源仍在清理或状态不允许重建')
+    # All quota-changing instance flows lock quota before instance rows.
     try:
         quota = _lock_verified_quota(db, user.id, quota_snapshot)
     except QuotaError as error:
         db.rollback()
         raise _quota_error(error) from None
+    instance = _owned_locked(db, instance_id, user)
+    if instance.creation_status != 'failed' or instance.operation_status != 'idle' or instance.cleanup_action is not None:
+        db.rollback()
+        raise HTTPException(status_code=409, detail='上次创建资源仍在清理或状态不允许重建')
     from app.models import InstanceResourceAllocation
     if db.scalars(select(InstanceResourceAllocation).where(InstanceResourceAllocation.instance_id == instance.id)).first() is not None:
         db.rollback()
@@ -452,7 +360,11 @@ def recreate_instance(instance_id: int, body: InstanceRecreate, user: User = Dep
     instance.operation_error_code = None
     try:
         reserve_instance_resources(db, quota, instance, body.cpu_millicores, body.memory_mib, body.storage_gib)
+        record_ui_intent(db, user, instance, 'recreate', {'instance_id': instance_id, **body.model_dump()})
         db.commit()
+    except OperationConflict:
+        db.rollback()
+        raise HTTPException(status_code=409, detail='实例正在执行其他操作') from None
     except QuotaError as error:
         db.rollback()
         raise _quota_error(error) from None

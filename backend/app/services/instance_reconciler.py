@@ -1,9 +1,10 @@
 import logging
 from datetime import datetime, timezone
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from app.core.config import settings
 from app.db.session import SessionLocal
-from app.models import Instance, User
+from app.models import Instance, User, UserResourceQuota
+from app.models.agent import OperationAudit
 from app.services.instance_lifecycle import cleanup_instance, instance_pods, scale_instance, restart_instance, _deployment, read_optional, verify_ownership, OwnershipError, WorkloadNotFound
 from app.services.instance_service import make_instance_clients
 from kubernetes import client
@@ -23,6 +24,54 @@ def pod_ready(pod):
         condition.type == 'Ready' and condition.status == 'True' for condition in (pod.status.conditions or []))
 
 
+def _finish_operation(db, instance, status, error_code=None):
+    operation_id = getattr(instance, 'active_operation_id', None)
+    if not operation_id:
+        return
+    audit = db.scalars(select(OperationAudit).where(OperationAudit.operation_id == operation_id,
+        OperationAudit.resource_id == instance.id).with_for_update()).first()
+    if audit is None or (audit.execution_status not in ('accepted', 'executing', 'unknown')
+                         and not (audit.execution_status == 'failed' and status == 'failed')):
+        return
+    audit.execution_status = status
+    audit.error_code = error_code
+    audit.finished_at = getattr(audit, 'finished_at', None) or utcnow()
+    audit.after_state = {'creation_status': instance.creation_status,
+                         'desired_state': instance.desired_state, 'operation_status': instance.operation_status}
+    # Repeated UI requests point to the original operation; close them when
+    # the reconciler observes that operation's terminal state.
+    db.execute(update(OperationAudit).where(OperationAudit.resource_id == instance.id,
+        OperationAudit.source == 'ui', OperationAudit.intent_committed_at.is_(None),
+        OperationAudit.execution_status.in_(['accepted', 'unknown']),
+        OperationAudit.before_state['related_operation_id'].as_string() == operation_id)
+        .values(execution_status=status, error_code=error_code, finished_at=audit.finished_at,
+                result_summary='关联操作已完成' if status == 'succeeded' else '关联操作失败'))
+    instance.active_operation_id = None
+
+
+def _mark_operation_failed(db, instance, error_code):
+    operation_id = getattr(instance, 'active_operation_id', None)
+    if not operation_id:
+        return
+    audit = db.scalars(select(OperationAudit).where(OperationAudit.operation_id == operation_id,
+        OperationAudit.resource_id == instance.id).with_for_update()).first()
+    if audit is not None and audit.execution_status in ('accepted', 'executing', 'unknown'):
+        audit.execution_status = 'failed'
+        audit.error_code = error_code
+        audit.finished_at = utcnow()
+
+
+def _mark_operation_unknown(db, instance, error_code):
+    operation_id = getattr(instance, 'active_operation_id', None)
+    if not operation_id:
+        return
+    audit = db.scalars(select(OperationAudit).where(OperationAudit.operation_id == operation_id,
+        OperationAudit.resource_id == instance.id).with_for_update()).first()
+    if audit is not None and audit.execution_status in ('accepted', 'executing', 'unknown'):
+        audit.execution_status = 'unknown'
+        audit.error_code = error_code
+
+
 def reconcile_one(db, user, instance, core, apps, now):
     if instance.operation_status in ('deleting', 'cleanup_pending'):
         if instance.cleanup_action not in ('user_delete', 'creation_failure') or (instance.cleanup_action == 'creation_failure' and instance.creation_status != 'failed'):
@@ -37,11 +86,13 @@ def reconcile_one(db, user, instance, core, apps, now):
                     release_instance_resources(db, quota, instance)
                     db.flush()  # Allocation FK is RESTRICT; delete it before its instance.
                     if instance.cleanup_action == 'user_delete':
+                        _finish_operation(db, instance, 'succeeded')
                         db.delete(instance)
                     elif instance.cleanup_action == 'creation_failure':
                         instance.operation_status = 'idle'
                         instance.cleanup_action = None
                         instance.operation_error_code = None
+                        _finish_operation(db, instance, 'failed', instance.failure_code or 'creation_failed')
             else:
                 instance.operation_status = 'cleanup_pending'
         except QuotaError as error:
@@ -80,12 +131,14 @@ def reconcile_one(db, user, instance, core, apps, now):
                     instance.creation_status = 'created'
                     instance.operation_status = 'idle'
                     instance.failure_code = None
+                    _finish_operation(db, instance, 'succeeded')
                     return
         if instance.provisioning_started_at and (now - instance.provisioning_started_at).total_seconds() >= settings.instance_provisioning_timeout_seconds:
             instance.creation_status = 'failed'
             instance.failure_code = 'provisioning_timeout'
             instance.operation_status = 'cleanup_pending'
             instance.cleanup_action = 'creation_failure'
+            _mark_operation_failed(db, instance, 'provisioning_timeout')
         return
 
     if instance.creation_status != 'created' or instance.operation_status not in ('starting', 'stopping', 'restarting'):
@@ -113,9 +166,12 @@ def reconcile_one(db, user, instance, core, apps, now):
             instance.operation_status = 'idle'
     if instance.operation_status == 'idle':
         instance.operation_error_code = None
+        _finish_operation(db, instance, 'succeeded')
     elif instance.operation_status in ('starting', 'restarting') and instance.operation_started_at and (now - instance.operation_started_at).total_seconds() >= settings.instance_provisioning_timeout_seconds:
-        instance.operation_status = 'idle'
         instance.operation_error_code = 'operation_timeout'
+        _mark_operation_unknown(db, instance, 'operation_timeout')
+        if not getattr(instance, 'active_operation_id', None):
+            instance.operation_status = 'idle'
 
 
 def reconcile_instances():
@@ -127,14 +183,28 @@ def reconcile_instances():
         raise
     # Select IDs first; each instance is then independently locked and committed.
     with SessionLocal() as db:
-        ids = list(db.scalars(select(Instance.id).where(or_(Instance.creation_status == 'provisioning',
+        ids = list(db.execute(select(Instance.id, Instance.user_id, Instance.operation_status).where(or_(Instance.creation_status == 'provisioning',
             Instance.operation_status.in_(['starting', 'stopping', 'restarting', 'deleting', 'cleanup_pending'])))
             .order_by(Instance.updated_at, Instance.id).limit(settings.instance_reconcile_batch_size)).all())
-    for instance_id in ids:
+    for instance_id, user_id, selected_status in ids:
         with SessionLocal() as db:
             try:
-                instance = db.scalars(select(Instance).where(Instance.id == instance_id).with_for_update(skip_locked=True)).first()
+                # Only cleanup releases quota. Claim quota first for cleanup candidates;
+                # ordinary readiness/rollout reconciliation need not hold a quota lock.
+                cleanup_candidate = selected_status in ('deleting', 'cleanup_pending')
+                if cleanup_candidate:
+                    quota = db.scalars(select(UserResourceQuota).where(UserResourceQuota.user_id == user_id)
+                                       .with_for_update(skip_locked=True)).first()
+                    if quota is None:
+                        continue
+                instance = db.scalars(select(Instance).where(Instance.id == instance_id, Instance.user_id == user_id)
+                                      .with_for_update(skip_locked=True)).first()
                 if instance is None:
+                    continue
+                # The unlocked candidate scan may have raced with deletion. Never take
+                # quota after instance; release and let the next scan claim it in order.
+                if not cleanup_candidate and instance.operation_status in ('deleting', 'cleanup_pending'):
+                    db.rollback()
                     continue
                 user = db.get(User, instance.user_id)
                 if user is None:
@@ -146,7 +216,9 @@ def reconcile_instances():
                     if (instance.creation_status == 'created' and instance.operation_status in ('starting', 'restarting')
                             and instance.operation_started_at and
                             (utcnow() - instance.operation_started_at).total_seconds() >= settings.instance_provisioning_timeout_seconds):
-                        instance.operation_status = 'idle'
+                        _mark_operation_unknown(db, instance, instance.operation_error_code)
+                        if not getattr(instance, 'active_operation_id', None):
+                            instance.operation_status = 'idle'
                 except Exception as error:
                     instance.operation_error_code = 'kubernetes_unavailable'
                     logger.warning('Instance reconciliation API error: %s', type(error).__name__)

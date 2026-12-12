@@ -9,6 +9,9 @@ from app.services.instance_lifecycle import instance_pods, verify_ownership
 from app.services.instance_service import make_instance_clients, instance_runtime
 from app.services.resource_quota_service import serialize_user_quota
 from app.agent.tools.registry import Tool, ToolRegistry
+from app.core.config import settings
+from app.core.instance_options import CPU_OPTIONS_MILLICORES, MEMORY_OPTIONS_MIB, STORAGE_OPTIONS_GIB, resource_bounds
+from app.schemas.instance import InstanceCreate
 
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=63, pattern=r'^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$')]
@@ -128,9 +131,22 @@ def get_my_resource_quota(db, user, args):
 
 
 def list_available_images(db, user, args):
-    images = db.scalars(select(ContainerImage).where(ContainerImage.is_active.is_(True)).limit(100)).all()
+    prefix = settings.registry_image_prefix.rstrip('/') + '/' + settings.registry_repository_prefix.strip('/') + '/'
+    images = db.scalars(select(ContainerImage).where(ContainerImage.is_active.is_(True),
+        ContainerImage.image_ref.startswith(prefix, autoescape=True)).limit(100)).all()
     return [{'id': image.id, 'display_name': image.display_name, 'description': image.description,
-             'image_ref': image.image_ref} for image in images]
+             'image_ref': image.image_ref, 'ssh_supported': image.ssh_supported} for image in images]
+
+
+def get_instance_options(db, user, args):
+    bounds = resource_bounds(settings)
+    return {'cpu_millicores': [v for v in CPU_OPTIONS_MILLICORES if v <= settings.instance_max_cpu_millicores],
+            'memory_mib': [v for v in MEMORY_OPTIONS_MIB if v <= settings.instance_max_memory_mib],
+            'storage_gib': [v for v in STORAGE_OPTIONS_GIB if v <= settings.instance_max_storage_gib],
+            'minimums': {key: value[0] for key, value in bounds.items()},
+            'limits': {key: value[1] for key, value in bounds.items()},
+            'namespace_quota': {'pods': settings.user_namespace_quota_pods,
+                                'persistentvolumeclaims': settings.user_namespace_quota_pvcs}}
 
 
 def get_cluster_overview(db, user, args):
@@ -180,7 +196,11 @@ def get_pod_events(db, user, args):
     return events[:100]
 
 
-def build_registry():
+def _write_requires_workflow(db, user, args):
+    raise PermissionError('write tools require the approval workflow')
+
+
+def build_registry(*, enable_writes=False):
     registry = ToolRegistry()
     entries = [
         ('list_my_instances', '查询我的实例', EmptyInput, list_my_instances, False),
@@ -189,6 +209,7 @@ def build_registry():
         ('get_my_workspace', '查询我的工作空间', EmptyInput, get_my_workspace, False),
         ('get_my_resource_quota', '查询我的资源配额', EmptyInput, get_my_resource_quota, False),
         ('list_available_images', '查询可用镜像', EmptyInput, list_available_images, False),
+        ('get_instance_options', '查询可用实例规格', EmptyInput, get_instance_options, False),
         ('get_cluster_overview', '查询集群概览', EmptyInput, get_cluster_overview, True),
         ('get_node_detail', '查询节点详情', NodeInput, get_node_detail, True),
         ('list_cluster_pods', '查询集群 Pod', PodListInput, list_cluster_pods, True),
@@ -200,4 +221,13 @@ def build_registry():
         registry.register(Tool(name, description, schema, handler,
             frozenset({'admin'} if admin_only else {'user', 'admin'}), resource_scope='cluster' if admin_only else 'own',
             admin_input_schema=AdminEventInput if name == 'get_pod_events' else None))
+    for name, description, schema in [
+        ('create_instance', '创建自己的实例，需要确认', InstanceCreate),
+        ('start_instance', '启动自己的实例，需要确认', InstanceInput),
+        ('stop_instance', '停止自己的实例，需要确认', InstanceInput),
+        ('restart_instance', '重启自己的实例，需要确认', InstanceInput),
+        ('delete_instance', '删除自己的实例及其数据，需要确认', InstanceInput),
+    ]:
+        registry.register(Tool(name, description, schema, _write_requires_workflow, frozenset({'user', 'admin'}),
+            enabled=enable_writes, risk_level='write', requires_approval=True))
     return registry

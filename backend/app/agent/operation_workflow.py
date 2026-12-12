@@ -1,0 +1,175 @@
+"""Durable, server-owned preparation of agent operations."""
+from pydantic import ValidationError
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import selectinload
+
+from app.agent.runs import utcnow
+from app.agent.tools.platform import build_registry
+from app.agent.tools.authorization import allowed_for_user
+from app.core.config import settings
+from app.db.session import SessionLocal
+from app.models import User, ContainerImage, Role
+from app.models.user import user_roles
+from app.models.agent import AgentConversation, AgentRun, AgentToolExecution, OperationAudit
+from app.services.operation_preflight import check_operation, PreflightError
+from app.services.operation_service import prepare_operation, approved_operation_for_execution, payload_hash, OperationConflict, OperationNotFound
+from app.services.resource_quota_service import QuotaError, check_synced, lock_user_quota
+
+
+def _current_authorized(db, user, tool):
+    # Locking reads bypass an earlier REPEATABLE READ snapshot and prevent a
+    # concurrent role removal while a newly approved business intent commits.
+    if user is None or user.status != 'active':
+        return False
+    roles = set(db.scalars(select(Role.role_code).join(user_roles, Role.id == user_roles.c.role_id)
+                           .where(user_roles.c.user_id == user.id).with_for_update(read=True)).all())
+    return bool(roles.intersection(tool.allowed_roles))
+
+
+def prepare_agent_operation(user_id, conversation_id, run_id, call):
+    registry = build_registry(enable_writes=True)
+    tool = registry.get(call.get('name'))
+    if tool is None or tool.risk_level != 'write' or not tool.requires_approval:
+        return {'ok': False, 'message': '操作不可用'}
+    action = tool.name.removesuffix('_instance')
+    with SessionLocal() as db:
+        try:
+            user = db.scalars(select(User).options(selectinload(User.roles)).where(User.id == user_id)).first()
+            if user is None or not allowed_for_user(user, tool):
+                return {'ok': False, 'message': '没有权限执行该操作'}
+            args = tool.input_schema.model_validate(call.get('args')).model_dump()
+            snapshot = check_operation(db, user, action, args)
+            # Preflight may release its read transaction. Lock in the same order as run creation.
+            conversation = db.scalars(select(AgentConversation).where(AgentConversation.id == conversation_id,
+                AgentConversation.user_id == user_id).with_for_update()).first()
+            run = db.scalars(select(AgentRun).where(AgentRun.id == run_id, AgentRun.user_id == user_id,
+                AgentRun.conversation_id == conversation_id).with_for_update()).first()
+            user = db.scalars(select(User).options(selectinload(User.roles)).where(User.id == user_id)
+                              .with_for_update(read=True).execution_options(populate_existing=True)).first()
+            if (conversation is None or conversation.active_run_id != run_id or run is None or
+                    run.cancel_requested_at or not _current_authorized(db, user, tool) or
+                    user.namespace_name != snapshot['namespace'] or user.namespace_status != 'ready'):
+                raise OperationConflict('authorization or run changed')
+            operation = prepare_operation(db, user=user, run=run, tool_call_id=call.get('id'), action=action,
+                payload=snapshot, resource_name=snapshot['resource_name'], namespace=snapshot['namespace'],
+                ttl_seconds=settings.agent_approval_ttl_seconds)
+            db.add(AgentToolExecution(run_id=run_id, conversation_id=conversation_id, user_id=user_id,
+                tool_call_id=call['id'], operation_id=operation.operation_id, tool_name=tool.name,
+                arguments={}, risk_level='write', authorization_status='allowed',
+                execution_status='awaiting_approval', started_at=utcnow()))
+            operation_id = operation.operation_id
+            db.commit()
+            return {'ok': True, 'operation_id': operation_id}
+        except PreflightError as error:
+            db.rollback()
+            return {'ok': False, 'message': error.message, 'code': error.code, 'details': error.details}
+        except QuotaError as error:
+            db.rollback()
+            return {'ok': False, 'message': error.message, 'code': error.code}
+        except (ValidationError, TypeError, ValueError, OperationConflict):
+            db.rollback()
+            return {'ok': False, 'message': '操作参数无效或状态已变化，请重新发起'}
+
+
+def execute_agent_operation(user_id, conversation_id, run_id, operation_id, lease_owner, epoch):
+    """Execute a lifecycle intent after rechecking identity, snapshot and fencing token."""
+    from fastapi import HTTPException
+    from app.services.instance_application_service import (_set_lifecycle, delete_instance_intent,
+        create_instance_intent, provision_created_instance)
+    from app.services.instance_service import make_instance_clients
+    from app.schemas.instance import InstanceCreate
+    with SessionLocal() as db:
+        try:
+            user = db.scalars(select(User).options(selectinload(User.roles)).where(User.id == user_id)).first()
+            initial = db.scalars(select(OperationAudit).where(OperationAudit.operation_id == operation_id,
+                OperationAudit.actor_user_id == user_id, OperationAudit.run_id == run_id)).first()
+            if user is None or initial is None:
+                raise OperationNotFound()
+            tool = build_registry(enable_writes=True).get(initial.action_type + '_instance')
+            if tool is None or not allowed_for_user(user, tool):
+                raise OperationConflict('authorization changed')
+            action, snapshot = initial.action_type, initial.request_payload
+            if initial.intent_committed_at is not None:
+                return {'ok': True, 'message': '该操作已提交，请查看操作记录'}
+            current = check_operation(db, user, action, snapshot['arguments'])
+            if current != snapshot:
+                raise OperationConflict('operation target changed')
+            core, apps = make_instance_clients() if action == 'create' else (None, None)
+            conversation = db.scalars(select(AgentConversation).where(AgentConversation.id == conversation_id,
+                AgentConversation.user_id == user_id).with_for_update()).first()
+            run = db.scalars(select(AgentRun).where(AgentRun.id == run_id, AgentRun.user_id == user_id,
+                AgentRun.conversation_id == conversation_id).with_for_update().execution_options(populate_existing=True)).first()
+            operation = approved_operation_for_execution(db, user_id, operation_id)
+            user = db.scalars(select(User).options(selectinload(User.roles)).where(User.id == user_id)
+                              .with_for_update(read=True).execution_options(populate_existing=True)).first()
+            if (not conversation or conversation.active_run_id != run_id or not run or
+                    run.status not in ('running', 'resume_pending') or operation.run_id != run_id or
+                    run.lease_owner != lease_owner or run.execution_epoch != epoch or not run.lease_until or
+                    run.lease_until <= utcnow() or run.cancel_requested_at or not user or
+                    not _current_authorized(db, user, tool) or user.namespace_name != snapshot['namespace'] or
+                    user.namespace_status != 'ready' or user.namespace_name != user.username):
+                raise OperationConflict('authorization or lease changed')
+            if operation.intent_committed_at is not None:
+                return {'ok': True, 'message': '该操作已提交，请查看操作记录'}
+            if action == 'create':
+                body = InstanceCreate.model_validate(snapshot['arguments'])
+                quota = lock_user_quota(db, user_id)
+                check_synced(quota)
+                if quota.quota_version != snapshot['quota_version']:
+                    raise OperationConflict('quota changed')
+                image = db.scalars(select(ContainerImage).where(ContainerImage.id == body.image_id)
+                    .with_for_update().execution_options(populate_existing=True)).first()
+                prefix = settings.registry_image_prefix.rstrip('/') + '/' + settings.registry_repository_prefix.strip('/') + '/'
+                if image is None or not image.is_active or not image.image_ref.startswith(prefix):
+                    raise OperationConflict('image unavailable')
+                actual_hash = payload_hash({'image_ref': image.image_ref, 'ssh_supported': image.ssh_supported,
+                    'image_pull_policy': image.image_pull_policy, 'startup_command': image.startup_command,
+                    'startup_args': image.startup_args})
+                if actual_hash != snapshot['image_hash'] or (body.ssh_enabled and not image.ssh_supported):
+                    raise OperationConflict('image changed')
+                instance_id, image_snapshot = create_instance_intent(db, user, body, quota, image, operation)
+                provision_created_instance(db, user, instance_id, image_snapshot, core, apps)
+                return {'ok': True, 'message': '实例创建请求已受理，实际状态请查看实例列表'}
+            if action == 'delete':
+                result = delete_instance_intent(snapshot['arguments']['instance_id'], user, db, operation)
+            else:
+                result = _set_lifecycle(snapshot['arguments']['instance_id'], action, user, db, operation)
+            return {'ok': True, 'message': result['message']}
+        except (PreflightError, ValidationError, QuotaError, IntegrityError, OperationConflict, OperationNotFound, KeyError, TypeError, ValueError):
+            db.rollback()
+            _record_outcome(db, run_id, operation_id, lease_owner, epoch, uncertain=False)
+            return {'ok': False, 'message': '操作条件已变化，请重新发起'}
+        except HTTPException:
+            # A timed-out Kubernetes request may have been accepted; never retry the intent here.
+            db.rollback()
+            _record_outcome(db, run_id, operation_id, lease_owner, epoch, uncertain=True)
+            return {'ok': False, 'message': '操作未完成或结果待确认，请查看操作记录'}
+        except Exception:
+            db.rollback()
+            _record_outcome(db, run_id, operation_id, lease_owner, epoch, uncertain=True)
+            return {'ok': False, 'message': '操作未完成或结果待确认，请查看操作记录'}
+
+
+def _record_outcome(db, run_id, operation_id, owner, epoch, *, uncertain):
+    """Record only a still-fenced result; never reissue a committed intent."""
+    run = db.scalars(select(AgentRun).where(AgentRun.id == run_id).with_for_update()).first()
+    if not run or run.lease_owner != owner or run.execution_epoch != epoch or not run.lease_until or run.lease_until <= utcnow():
+        db.rollback()
+        return
+    operation = db.scalars(select(OperationAudit).where(OperationAudit.operation_id == operation_id,
+        OperationAudit.run_id == run_id).with_for_update()).first()
+    if operation is None:
+        db.rollback()
+        return
+    if operation.intent_committed_at:
+        if uncertain and operation.execution_status == 'accepted':
+            operation.execution_status = 'unknown'
+            operation.error_code = 'EXTERNAL_RESULT_UNKNOWN'
+    elif operation.approval_status == 'approved' and operation.execution_status == 'pending':
+        operation.execution_status = 'blocked'
+        operation.error_code = 'CONDITIONS_CHANGED'
+        operation.finished_at = utcnow()
+        db.execute(update(AgentToolExecution).where(AgentToolExecution.operation_id == operation_id)
+                   .values(execution_status='failed', error_code='CONDITIONS_CHANGED', finished_at=utcnow()))
+    db.commit()

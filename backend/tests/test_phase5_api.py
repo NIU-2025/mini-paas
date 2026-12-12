@@ -22,7 +22,7 @@ class LifecycleApiTests(unittest.TestCase):
             self.assertEqual(getattr(self.client, method)(path).status_code, 404)
 
     def test_delete_records_intent_and_is_idempotent(self):
-        item = Obj(creation_status='created', operation_status='idle', desired_state='running', cleanup_action=None,
+        item = Obj(id=1, name='demo', creation_status='created', operation_status='idle', desired_state='running', cleanup_action=None,
                    operation_started_at=None, operation_error_code=None)
         self.db.scalars.return_value.first.return_value = item
         self.assertEqual(self.client.delete('/instances/1').status_code, 202)
@@ -42,10 +42,10 @@ class LifecycleApiTests(unittest.TestCase):
     def test_log_tail_limit_is_enforced(self):
         self.assertEqual(self.client.get('/instances/1/logs?tail_lines=0').status_code, 422)
 
-    @patch('app.api.instances.scale_instance')
-    @patch('app.api.instances.make_instance_clients')
+    @patch('app.services.instance_application_service.scale_instance')
+    @patch('app.services.instance_application_service.make_instance_clients')
     def test_stop_records_intent_before_scale(self, clients, scale):
-        item = Obj(id=1, user_id=1, deployment_name='mp-1', creation_status='created', operation_status='idle',
+        item = Obj(id=1, user_id=1, name='demo', deployment_name='mp-1', creation_status='created', operation_status='idle',
                    desired_state='running', operation_started_at=None, operation_error_code=None)
         self.db.scalars.return_value.first.return_value = item
         core, apps = MagicMock(), MagicMock()
