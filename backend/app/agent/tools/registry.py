@@ -23,8 +23,10 @@ class ToolRegistry:
         self._tools = {}
 
     def register(self, tool: Tool):
-        if tool.name in self._tools or tool.risk_level != 'readonly' or tool.requires_approval:
-            raise ValueError('Duplicate or non-readonly tool')
+        if (tool.name in self._tools or tool.risk_level not in ('readonly', 'write') or
+                (tool.risk_level == 'write') != tool.requires_approval or
+                (tool.risk_level == 'write' and tool.resource_scope != 'own')):
+            raise ValueError('Duplicate or invalid tool policy')
         self._tools[tool.name] = tool
 
     def get(self, name):

@@ -16,6 +16,14 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('event: message_delta\n', parts[0])
         self.assertIn('你好\\n世界', parts[0])
 
+    async def test_event_stream_serializes_approval_expiry(self):
+        from datetime import datetime
+        queue = asyncio.Queue()
+        await queue.put(('approval_required', {'expires_at': datetime(2026, 12, 12, 12, 0)}))
+        await queue.put(None)
+        parts = [item async for item in event_stream(queue)]
+        self.assertIn('2026-12-12T12:00:00', parts[0])
+
     @patch('app.agent.chat._finish', return_value=False)
     @patch('app.agent.chat.create_trace', return_value=None)
     @patch('app.agent.chat._context', side_effect=RuntimeError('unavailable'))
@@ -156,3 +164,29 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         await _run(1, 'conversation', 'run', queue)
         events = [item for item in list(queue._queue) if item]
         self.assertEqual(events[-1][1]['code'], 'RUN_TIMEOUT')
+
+
+class ApprovalChatTests(unittest.IsolatedAsyncioTestCase):
+    @patch('app.agent.chat._set_prompt_version')
+    @patch('app.agent.operation_workflow.prepare_agent_operation', return_value={'ok': True, 'operation_id': 'op-1'})
+    @patch('app.agent.chat._pause_for_approval', return_value={'run_id': 'run', 'operation_id': 'op-1', 'approval_status': 'pending'})
+    @patch('app.agent.chat._finish')
+    @patch('app.agent.chat._check_cancel')
+    @patch('app.agent.chat.create_trace', return_value=None)
+    @patch('app.agent.chat._context', return_value=({'user'}, [('user', '启动实例')], None, [], [], 0))
+    @patch('app.agent.chat.ChatOpenAI')
+    async def test_approval_is_emitted_only_after_saved_interrupt(self, model_class, context, trace, cancel, finish, pause, prepare, prompt_version):
+        from langgraph.checkpoint.memory import InMemorySaver
+        model = MagicMock()
+        async def stream(messages):
+            yield AIMessageChunk(content='', tool_calls=[{'name': 'start_instance', 'args': {'instance_id': 1}, 'id': 'call-1'}])
+        model.astream.side_effect = stream
+        model_class.return_value.bind_tools.return_value = model
+        queue = asyncio.Queue()
+        await _run(1, 'conversation', 'run', queue, InMemorySaver())
+        events = [item for item in list(queue._queue) if item]
+        self.assertEqual(events[-1][0], 'approval_required')
+        self.assertEqual(events[-1][1]['operation_id'], 'op-1')
+        pause.assert_called_once()
+        finish.assert_not_called()
+        self.assertNotIn('run_completed', [event for event, _ in events])

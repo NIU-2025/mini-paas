@@ -6,7 +6,8 @@ const traceNames = {
 }
 const traceTypes = { GENERATION: '模型调用', SPAN: '执行步骤' }
 const runStatuses = {
-  queued: '排队中', running: '运行中', succeeded: '已成功',
+  queued: '排队中', running: '运行中', preparing_approval: '准备审批',
+  awaiting_approval: '等待确认', resume_pending: '等待恢复', succeeded: '已成功',
   failed: '失败', cancelled: '已取消', interrupted: '已中断',
 }
 

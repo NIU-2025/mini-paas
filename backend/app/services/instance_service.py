@@ -50,8 +50,8 @@ def ensure_protection(core, namespace, user_quota):
                   ('PersistentVolumeClaim', 'storage', f'{min(STORAGE_OPTIONS_GIB)}Gi', f'{settings.instance_max_storage_gib}Gi')]
         for kind, resource, minimum, maximum in bounds:
             item = limits[kind]
-            if parse_quantity(item.min[resource]) < parse_quantity(minimum) or parse_quantity(item.max[resource]) > parse_quantity(maximum):
-                raise ValueError('limit range weaker than configured protection')
+            if parse_quantity(item.min[resource]) != parse_quantity(minimum) or parse_quantity(item.max[resource]) != parse_quantity(maximum):
+                raise ValueError('limit range does not match configured protection')
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
         raise CreationError('resource_quota_mismatch', 409) from None
 

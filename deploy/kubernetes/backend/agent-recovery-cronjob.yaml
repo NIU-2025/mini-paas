@@ -1,0 +1,31 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: mini-paas-agent-recovery, namespace: niu-service}
+spec:
+  schedule: '* * * * *'
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 60
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 180
+      template:
+        metadata:
+          labels: {app: agent-recovery}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: mini-paas-backend
+          imagePullSecrets: [{name: registry-credentials}]
+          containers:
+            - name: agent-recovery
+              image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.2.1
+              command: ['python', '-m', 'app.cli', 'recover-agent-runs']
+              envFrom:
+                - configMapRef: {name: backend-config}
+                - secretRef: {name: backend-db-secret}
+                - secretRef: {name: backend-checkpoint-secret}
+              resources:
+                requests: {cpu: 100m, memory: 128Mi}
+                limits: {cpu: '1', memory: 512Mi}

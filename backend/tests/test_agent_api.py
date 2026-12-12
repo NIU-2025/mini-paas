@@ -34,6 +34,20 @@ class AgentApiTests(unittest.TestCase):
         response = self.client.post('/agent/conversations', json={'title': 'test', 'user_id': 2})
         self.assertEqual(response.status_code, 422)
 
+    def test_operation_audits_are_scoped_to_authenticated_user(self):
+        self.db.scalars.return_value.all.return_value = []
+        response = self.client.get('/agent/operation-audits')
+        self.assertEqual(response.status_code, 200)
+        statement = self.db.scalars.call_args.args[0]
+        self.assertIn('operation_audits.actor_user_id', str(statement))
+        self.assertIn(1, statement.compile().params.values())
+
+    def test_other_users_operation_is_not_found(self):
+        self.db.scalars.return_value.first.return_value = None
+        response = self.client.get('/agent/operations/other')
+        self.assertEqual(response.status_code, 404)
+        self.assertIn('operation_audits.actor_user_id', str(self.db.scalars.call_args.args[0]))
+
     def test_cancel_other_users_run_is_not_found(self):
         self.db.scalars.return_value.first.return_value = None
         response = self.client.post('/agent/runs/other-run/cancel')

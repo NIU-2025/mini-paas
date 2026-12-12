@@ -9,9 +9,37 @@ from app.agent.observability import fetch_metrics, fetch_trace, trace_summary
 from app.core.config import settings
 from app.db.dependencies import get_db
 from app.models import User
-from app.models.agent import AgentRun, AgentToolExecution
+from app.models.agent import AgentRun, AgentToolExecution, OperationAudit
+from app.services.operation_service import operation_info
 
 router = APIRouter(prefix='/admin/agent')
+
+
+@router.get('/operation-audits')
+def operation_audits(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+                     user_id: int | None = Query(None, gt=0), action: str | None = Query(None, max_length=16),
+                     status: str | None = Query(None, max_length=24),
+                     admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    query = select(OperationAudit)
+    if user_id is not None:
+        query = query.where(OperationAudit.actor_user_id == user_id)
+    if action:
+        query = query.where(OperationAudit.action_type == action)
+    if status:
+        query = query.where(OperationAudit.execution_status == status)
+    rows = db.scalars(query.order_by(OperationAudit.created_at.desc(), OperationAudit.id.desc())
+                      .offset((page - 1) * page_size).limit(page_size)).all()
+    return {'items': [{**operation_info(row), 'actor_user_id': row.actor_user_id,
+                       'actor_name': row.actor_name_snapshot} for row in rows], 'page': page, 'page_size': page_size}
+
+
+@router.get('/operation-audits/{operation_id}')
+def operation_audit_detail(operation_id: str, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    operation = db.scalars(select(OperationAudit).where(OperationAudit.operation_id == operation_id)).first()
+    if operation is None:
+        raise HTTPException(status_code=404, detail='操作不存在')
+    return {**operation_info(operation), 'actor_user_id': operation.actor_user_id,
+            'actor_name': operation.actor_name_snapshot}
 
 
 def _period(days):

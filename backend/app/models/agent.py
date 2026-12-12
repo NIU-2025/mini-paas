@@ -70,6 +70,14 @@ class AgentRun(Base):
     status = mapped_column(String(20), nullable=False)
     model_name = mapped_column(String(128))
     prompt_version = mapped_column(String(64))
+    graph_version = mapped_column(String(64))
+    checkpoint_deleted_at = mapped_column(DateTime, index=True)
+    execution_epoch = mapped_column(BIGINT, nullable=False, server_default='0')
+    lease_owner = mapped_column(String(64))
+    lease_until = mapped_column(DateTime)
+    approval_wait_started_at = mapped_column(DateTime)
+    approval_wait_ms = mapped_column(BIGINT, nullable=False, server_default='0')
+    trace_ids = mapped_column(JSON)
     error_code = mapped_column(String(64))
     error_message = mapped_column(Text)
     token_usage = mapped_column(JSON)
@@ -92,6 +100,7 @@ class AgentToolExecution(Base):
     conversation_id = mapped_column(String(36), ForeignKey('agent_conversations.id', ondelete='SET NULL'))
     user_id = mapped_column(BIGINT(unsigned=True), ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
     tool_call_id = mapped_column(String(64), index=True)
+    operation_id = mapped_column(String(36), index=True)
     tool_name = mapped_column(String(100), nullable=False)
     arguments = mapped_column(JSON)
     risk_level = mapped_column(String(16), nullable=False, server_default='readonly')
@@ -103,3 +112,50 @@ class AgentToolExecution(Base):
     finished_at = mapped_column(DateTime)
     duration_ms = mapped_column(BIGINT)
     created_at = mapped_column(DateTime, nullable=False, server_default=func.utc_timestamp())
+
+
+class OperationAudit(Base):
+    __tablename__ = 'operation_audits'
+    __table_args__ = (
+        UniqueConstraint('operation_id', name='uq_operation_audit_operation'),
+        UniqueConstraint('run_id', name='uq_operation_audit_run'),
+        UniqueConstraint('run_id', 'tool_call_id', name='uq_operation_audit_tool'),
+        Index('ix_operation_actor_created', 'actor_user_id', 'created_at'),
+        Index('ix_operation_target_created', 'target_user_id', 'created_at'),
+        Index('ix_operation_execution_updated', 'execution_status', 'updated_at'),
+        Index('ix_operation_approval_expires', 'approval_status', 'expires_at'),
+        Index('ix_operation_resource_created', 'resource_id', 'created_at'),
+        {'mysql_engine': 'InnoDB', 'mysql_charset': 'utf8mb4'},
+    )
+    id = mapped_column(BIGINT(unsigned=True), primary_key=True, autoincrement=True)
+    operation_id = mapped_column(String(36), nullable=False)
+    run_id = mapped_column(String(36), ForeignKey('agent_runs.id', ondelete='SET NULL'))
+    tool_call_id = mapped_column(String(64))
+    actor_user_id = mapped_column(BIGINT(unsigned=True), ForeignKey('users.id', ondelete='SET NULL'))
+    target_user_id = mapped_column(BIGINT(unsigned=True), ForeignKey('users.id', ondelete='SET NULL'))
+    actor_name_snapshot = mapped_column(String(128))
+    target_name_snapshot = mapped_column(String(128))
+    source = mapped_column(String(16), nullable=False)
+    actor_role_snapshot = mapped_column(String(32))
+    action_type = mapped_column(String(16), nullable=False)
+    resource_type = mapped_column(String(32), nullable=False)
+    resource_id = mapped_column(BIGINT(unsigned=True))
+    resource_name = mapped_column(String(128))
+    namespace_snapshot = mapped_column(String(128))
+    request_payload = mapped_column(JSON, nullable=False)
+    payload_hash = mapped_column(String(64), nullable=False)
+    before_state = mapped_column(JSON)
+    after_state = mapped_column(JSON)
+    approval_status = mapped_column(String(20), nullable=False)
+    approved_by_user_id = mapped_column(BIGINT(unsigned=True), ForeignKey('users.id', ondelete='SET NULL'))
+    approved_at = mapped_column(DateTime)
+    decision_at = mapped_column(DateTime)
+    expires_at = mapped_column(DateTime)
+    execution_status = mapped_column(String(24), nullable=False)
+    result_summary = mapped_column(Text)
+    error_code = mapped_column(String(64))
+    intent_committed_at = mapped_column(DateTime)
+    started_at = mapped_column(DateTime)
+    finished_at = mapped_column(DateTime)
+    created_at = mapped_column(DateTime, nullable=False, server_default=func.utc_timestamp())
+    updated_at = mapped_column(DateTime, nullable=False, server_default=func.utc_timestamp(), onupdate=func.utc_timestamp())

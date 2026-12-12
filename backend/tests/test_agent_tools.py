@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 from pydantic import BaseModel, ConfigDict
 from app.agent.tools.registry import Tool, ToolRegistry
 from app.agent.tools.dispatcher import bounded_result, dispatch
-from app.agent.tools.platform import InstanceInput, NamespaceInput, _redact, build_registry, get_instance_detail, get_namespace_detail
+from app.agent.tools.platform import InstanceInput, NamespaceInput, _redact, build_registry, get_instance_detail, get_namespace_detail, list_available_images, get_instance_options
 
 
 class EmptyInput(BaseModel):
@@ -42,9 +42,38 @@ class AgentToolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.registry.register(Tool('mutate', 'bad', EmptyInput, self.handler, frozenset({'admin'}), risk_level='write'))
 
+    def test_write_tool_requires_approval_and_own_scope(self):
+        self.registry.register(Tool('write', 'write', EmptyInput, self.handler, frozenset({'user'}),
+                                    risk_level='write', requires_approval=True))
+        with self.assertRaises(ValueError):
+            self.registry.register(Tool('cluster_write', 'write', EmptyInput, self.handler, frozenset({'admin'}),
+                risk_level='write', requires_approval=True, resource_scope='cluster'))
+        result = dispatch(self.registry, self.db, self.user, 'run', 'conversation', 'call', 'write', {})
+        self.assertFalse(result['ok'])
+        self.handler.assert_not_called()
+
     def test_visible_tools_follow_roles(self):
         self.assertEqual(self.registry.visible({'user'}), [])
         self.assertEqual([tool.name for tool in self.registry.visible({'admin'})], ['admin_only'])
+
+    def test_instance_options_distinguish_presets_from_dynamic_ranges(self):
+        with patch('app.agent.tools.platform.settings.instance_max_cpu_millicores', 1800), \
+             patch('app.agent.tools.platform.settings.instance_max_memory_mib', 1700), \
+             patch('app.agent.tools.platform.settings.instance_max_storage_gib', 15):
+            result = get_instance_options(self.db, self.user, EmptyInput())
+        self.assertEqual(result['presets']['cpu_millicores'], [250, 500, 1000])
+        self.assertEqual(result['resource_ranges']['cpu_millicores'], {'min': 250, 'max': 1800, 'unit': 'm'})
+        self.assertEqual(result['resource_ranges']['memory_mib'], {'min': 256, 'max': 1700, 'unit': 'MiB'})
+        self.assertEqual(result['resource_ranges']['storage_gib'], {'min': 1, 'max': 15, 'unit': 'GiB'})
+        self.assertIn('namespace_quota', result)
+
+    def test_images_query_filters_workload_prefix_and_exposes_ssh(self):
+        self.db.scalars.return_value.all.return_value = [SimpleNamespace(id=1, display_name='image',
+            description='', image_ref='registry/mini-paas/workloads/image:1', ssh_supported=True)]
+        result = list_available_images(self.db, self.user, EmptyInput())
+        statement = self.db.scalars.call_args.args[0]
+        self.assertIn('container_images.image_ref', str(statement))
+        self.assertTrue(result[0]['ssh_supported'])
 
     def test_other_users_instance_is_rejected_before_kubernetes_access(self):
         self.db.get.return_value = SimpleNamespace(id=8, user_id=2)
@@ -54,7 +83,7 @@ class AgentToolTests(unittest.TestCase):
     def test_only_readonly_tools_are_registered(self):
         registry = build_registry()
         tools = registry.visible({'admin'})
-        self.assertEqual(len(tools), 12)
+        self.assertEqual(len(tools), 13)
         self.assertTrue(all(tool.risk_level == 'readonly' and not tool.requires_approval for tool in tools))
         self.assertNotIn('get_cluster_overview', {tool.name for tool in registry.visible({'user'})})
 

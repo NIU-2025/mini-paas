@@ -30,6 +30,7 @@ class Instance(Base):
     provisioning_started_at: Mapped[datetime | None] = mapped_column(DateTime)
     operation_started_at: Mapped[datetime | None] = mapped_column(DateTime)
     operation_error_code: Mapped[str | None] = mapped_column(String(64))
+    active_operation_id: Mapped[str | None] = mapped_column(String(36), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.utc_timestamp())
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.utc_timestamp(), onupdate=func.utc_timestamp())
     image = relationship('ContainerImage')

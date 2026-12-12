@@ -1,4 +1,6 @@
 import argparse
+import asyncio
+import sys
 from sqlalchemy import select
 from app.db.session import SessionLocal
 from app.models import User
@@ -12,7 +14,25 @@ def main(argv=None):
     provision.add_argument('--username', required=True)
     commands.add_parser('provision-all-user-namespaces')
     commands.add_parser('reconcile-instances')
+    commands.add_parser('migrate-checkpoints')
+    commands.add_parser('recover-agent-runs')
     args = parser.parse_args(argv)
+    if args.command == 'recover-agent-runs':
+        from app.agent.recovery import recover_agent_runs
+        try:
+            asyncio.run(recover_agent_runs())
+            return 0
+        except Exception as error:
+            print(f'Agent 恢复失败：{type(error).__name__}')
+            return 1
+    if args.command == 'migrate-checkpoints':
+        from app.agent.checkpoints import migrate_checkpoints
+        try:
+            asyncio.run(migrate_checkpoints())
+            return 0
+        except Exception as error:
+            print(f'Checkpoint 迁移失败：{type(error).__name__}')
+            return 1
     if args.command == 'reconcile-instances':
         from app.services.instance_reconciler import reconcile_instances
         try:
@@ -52,4 +72,7 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
+    # Psycopg async connections need a selector event loop on Windows.
+    if sys.platform == 'win32':
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     raise SystemExit(main())

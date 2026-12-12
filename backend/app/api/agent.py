@@ -2,17 +2,18 @@ from uuid import UUID, uuid4
 import asyncio
 import json
 import re
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 from app.api.auth_dependencies import authenticated_user
 from app.db.dependencies import get_db
 from app.db.session import SessionLocal
 from app.models import User
-from app.models.agent import AgentConversation, AgentMemory, AgentMessage, AgentRun
+from app.models.agent import AgentConversation, AgentMemory, AgentMessage, AgentRun, OperationAudit, AgentToolExecution
+from app.services.operation_service import operation_info
 from app.agent.runs import begin_run, ConversationNotFound, RunConflict, utcnow
 from app.core.config import settings
 
@@ -78,6 +79,8 @@ def update_conversation(conversation_id: str, body: ConversationUpdate, user: Us
     if body.status is not None:
         if body.status not in ('active', 'archived'):
             raise HTTPException(status_code=422, detail='对话状态无效')
+        if body.status == 'archived' and item.active_run_id:
+            raise HTTPException(status_code=409, detail='对话正在执行，请先取消')
         item.status = body.status
     db.commit()
     return _conversation_info(item)
@@ -130,7 +133,7 @@ def _prepare_run(user_id, conversation_id, request_id, message, version):
 
 
 @router.post('/conversations/{conversation_id}/chat')
-async def chat(conversation_id: str, body: ChatRequest, user: User = Depends(authenticated_user)):
+async def chat(conversation_id: str, body: ChatRequest, request: Request, user: User = Depends(authenticated_user)):
     user_id = user.id
     if not await run_in_threadpool(_conversation_owned, user_id, conversation_id):
         raise HTTPException(status_code=404, detail='对话不存在')
@@ -154,7 +157,7 @@ async def chat(conversation_id: str, body: ChatRequest, user: User = Depends(aut
     if not created:
         return JSONResponse({'run_id': run_id, 'status': run_status}, status_code=200)
     queue = asyncio.Queue()
-    start_chat(user_id, conversation_id, run_id, queue)
+    start_chat(user_id, conversation_id, run_id, queue, getattr(request.app.state, 'checkpointer', None))
     return StreamingResponse(event_stream(queue), media_type='text/event-stream', headers={
         'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no', 'Connection': 'keep-alive'})
 
@@ -172,14 +175,125 @@ def _owned_run(db, user, run_id, lock=False):
 @router.get('/runs/{run_id}')
 def get_run(run_id: str, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
     run = _owned_run(db, user, run_id)
+    operation = db.scalars(select(OperationAudit).where(OperationAudit.run_id == run_id,
+        OperationAudit.actor_user_id == user.id)).first()
     return {'id': run.id, 'conversation_id': run.conversation_id, 'status': run.status,
-            'error_code': run.error_code, 'started_at': run.started_at, 'finished_at': run.finished_at}
+            'error_code': run.error_code, 'started_at': run.started_at, 'finished_at': run.finished_at,
+            'operation': operation_info(operation) if operation else None}
+
+
+@router.get('/operation-audits')
+def operation_audits(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+                     action: str | None = Query(None, max_length=16),
+                     status: str | None = Query(None, max_length=24),
+                     user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+    query = select(OperationAudit).where(OperationAudit.actor_user_id == user.id)
+    if action:
+        query = query.where(OperationAudit.action_type == action)
+    if status:
+        query = query.where(OperationAudit.execution_status == status)
+    rows = db.scalars(query.order_by(OperationAudit.created_at.desc(), OperationAudit.id.desc())
+                      .offset((page - 1) * page_size).limit(page_size)).all()
+    return {'items': [operation_info(row) for row in rows], 'page': page, 'page_size': page_size}
+
+
+@router.get('/operations/{operation_id}')
+def get_operation(operation_id: str, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+    operation = db.scalars(select(OperationAudit).where(OperationAudit.operation_id == operation_id,
+        OperationAudit.actor_user_id == user.id)).first()
+    if operation is None:
+        raise HTTPException(status_code=404, detail='操作不存在')
+    return operation_info(operation)
+
+
+class OperationDecision(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    decision: str
+
+
+@router.post('/operations/{operation_id}/decision', status_code=202)
+async def decide(operation_id: str, body: OperationDecision, request: Request,
+                 user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+    from app.services.operation_service import decide_operation, OperationConflict, OperationNotFound
+    from app.agent.graph import build_graph
+    from app.agent.recovery import start_resume
+    user_id = user.id
+    operation = db.scalars(select(OperationAudit).where(OperationAudit.operation_id == operation_id,
+        OperationAudit.actor_user_id == user_id)).first()
+    if not operation:
+        raise HTTPException(status_code=404, detail='操作不存在')
+    run = db.get(AgentRun, operation.run_id)
+    if not run or run.graph_version != 'phase2-v1':
+        raise HTTPException(status_code=409, detail='审批版本不可恢复')
+    checkpoint_run_id = operation.run_id
+    approval_status = operation.approval_status
+    # End the MySQL read transaction before waiting on PostgreSQL.  The decision
+    # service subsequently reloads and locks all authoritative rows.
+    db.rollback()
+    saver = getattr(request.app.state, 'checkpointer', None)
+    if saver is None and approval_status == 'pending':
+        raise HTTPException(status_code=503, detail='审批服务暂不可用')
+    if body.decision not in ('approved', 'rejected'):
+        raise HTTPException(status_code=422, detail='审批决定无效')
+    try:
+        if approval_status == 'pending':
+            graph = build_graph(None, None, max_iterations=1, max_tool_calls=1, checkpointer=saver)
+            state = await graph.aget_state({'configurable': {'thread_id': checkpoint_run_id}})
+            interrupts = [entry.value for task in state.tasks for entry in task.interrupts]
+            if ((state.values or {}).get('operation_id') != operation_id or len(interrupts) != 1 or
+                    not isinstance(interrupts[0], dict) or interrupts[0].get('operation_id') != operation_id):
+                raise HTTPException(status_code=409, detail='审批状态不可恢复')
+        op = decide_operation(db, user_id, operation_id, body.decision)
+        run_id = op.run_id
+        from app.agent.recovery import stop_approval_wait
+        locked_run = db.get(AgentRun, run_id)
+        if not locked_run:
+            raise OperationConflict('run unavailable')
+        stop_approval_wait(locked_run)
+        run_status = locked_run.status
+        db.commit()
+    except OperationNotFound:
+        db.rollback()
+        raise HTTPException(status_code=404, detail='操作不存在') from None
+    except OperationConflict:
+        db.rollback()
+        raise HTTPException(status_code=409, detail='审批状态已变化或已过期') from None
+    except HTTPException:
+        raise
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=503, detail='审批服务暂不可用') from None
+    if run_status == 'resume_pending' and saver is not None:
+        start_resume(run_id, saver)
+    return {'run_id': run_id, 'operation_id': operation_id, 'status': run_status}
 
 
 @router.post('/runs/{run_id}/cancel')
 def cancel_run(run_id: str, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+    locator = _owned_run(db, user, run_id)
+    conversation = _owned(db, user, locator.conversation_id, lock=True) if locator.conversation_id else None
     run = _owned_run(db, user, run_id, lock=True)
-    if run.status in ('queued', 'running') and run.cancel_requested_at is None:
+    if run.status in ('preparing_approval', 'awaiting_approval', 'resume_pending'):
+        operation = db.scalars(select(OperationAudit).where(OperationAudit.run_id == run_id).with_for_update()).first()
+        if operation and operation.intent_committed_at:
+            raise HTTPException(status_code=409, detail='操作已受理，无法取消')
+        if run.lease_until and run.lease_until > utcnow():
+            raise HTTPException(status_code=409, detail='操作正在恢复，请稍后查询状态')
+        if conversation and conversation.active_run_id == run_id:
+            if operation:
+                operation.approval_status = 'cancelled'
+                operation.execution_status = 'cancelled'
+                operation.finished_at = utcnow()
+                db.execute(update(AgentToolExecution).where(AgentToolExecution.operation_id == operation.operation_id)
+                           .values(execution_status='cancelled', finished_at=utcnow()))
+            from app.agent.recovery import stop_approval_wait
+            stop_approval_wait(run)
+            run.cancel_requested_at = utcnow()
+            run.status = 'cancelled'
+            run.finished_at = utcnow()
+            conversation.active_run_id = None
+            db.commit()
+    elif run.status in ('queued', 'running') and run.cancel_requested_at is None:
         run.cancel_requested_at = utcnow()
         db.commit()
     return {'id': run.id, 'status': run.status, 'cancel_requested': run.cancel_requested_at is not None}

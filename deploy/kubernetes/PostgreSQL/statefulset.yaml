@@ -1,0 +1,50 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: postgresql, namespace: niu-service}
+spec:
+  serviceName: postgresql-headless
+  replicas: 1
+  selector: {matchLabels: {app: postgresql}}
+  template:
+    metadata: {labels: {app: postgresql}}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: postgresql
+          image: postgres:17.12
+          args: ['-c', 'shared_buffers=64MB', '-c', 'max_connections=20', '-c', 'work_mem=4MB']
+          ports: [{name: postgres, containerPort: 5432}]
+          env:
+            - {name: POSTGRES_DB, value: mini_paas_checkpoint}
+            - {name: POSTGRES_USER, value: postgres}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: postgresql-init-secret, key: POSTGRES_PASSWORD}}
+            - name: CHECKPOINT_DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: backend-checkpoint-secret, key: CHECKPOINT_DB_PASSWORD}}
+          volumeMounts:
+            - {name: postgresql-data, mountPath: /var/lib/postgresql/data}
+            - {name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true}
+          startupProbe:
+            exec: {command: ['pg_isready', '-h', '127.0.0.1', '-U', 'mini_paas_checkpoint_app', '-d', 'mini_paas_checkpoint']}
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec: {command: ['pg_isready', '-h', '127.0.0.1', '-U', 'mini_paas_checkpoint_app', '-d', 'mini_paas_checkpoint']}
+            periodSeconds: 10
+          livenessProbe:
+            exec: {command: ['pg_isready', '-h', '127.0.0.1', '-U', 'mini_paas_checkpoint_app', '-d', 'mini_paas_checkpoint']}
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+      volumes:
+        - name: init
+          configMap: {name: postgresql-init, defaultMode: 365}
+  volumeClaimTemplates:
+    - metadata: {name: postgresql-data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path
+        resources: {requests: {storage: 5Gi}}

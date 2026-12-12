@@ -109,3 +109,98 @@ class ReconcilerTests(unittest.TestCase):
         old.metadata.annotations = {'mini-paas.io/restarted-at': stamp}
         reconcile_one(self.db, self.user, self.instance, self.core, self.apps, self.now)
         self.assertEqual(self.instance.operation_status, 'idle')
+
+    @patch('app.services.instance_reconciler._deployment')
+    @patch('app.services.instance_reconciler.instance_pods', return_value=[])
+    def test_timed_out_audited_start_remains_unknown_until_reconciled(self, pods, deployment):
+        self.instance.creation_status = 'created'
+        self.instance.desired_state = 'running'
+        self.instance.operation_status = 'starting'
+        self.instance.operation_started_at = self.now - timedelta(seconds=601)
+        self.instance.active_operation_id = 'op-1'
+        deployment.return_value = Obj(spec=Obj(replicas=1))
+        audit = Obj(execution_status='accepted', error_code=None)
+        self.db.scalars.return_value.first.return_value = audit
+        reconcile_one(self.db, self.user, self.instance, self.core, self.apps, self.now)
+        self.assertEqual(audit.execution_status, 'unknown')
+        self.assertEqual(audit.error_code, 'operation_timeout')
+        self.assertEqual(self.instance.operation_status, 'starting')
+        self.assertEqual(self.instance.active_operation_id, 'op-1')
+        pods.return_value = [Obj(status=Obj(conditions=[Obj(type='Ready', status='True')]))]
+        reconcile_one(self.db, self.user, self.instance, self.core, self.apps, self.now)
+        self.assertEqual(audit.execution_status, 'succeeded')
+        self.assertIsNone(audit.error_code)
+        self.assertIsNone(self.instance.active_operation_id)
+        self.assertTrue(self.db.execute.called)
+
+    @patch('app.services.instance_reconciler.cleanup_instance', return_value=True)
+    def test_cleanup_releases_the_already_failed_audit_binding(self, cleanup):
+        self.instance.creation_status = 'failed'
+        self.instance.operation_status = 'cleanup_pending'
+        self.instance.cleanup_action = 'creation_failure'
+        self.instance.failure_code = 'quota_exceeded'
+        self.instance.active_operation_id = 'op-1'
+        audit = Obj(execution_status='failed', error_code='quota_exceeded', finished_at=self.now)
+        self.db.scalars.return_value.first.return_value = audit
+        reconcile_one(self.db, self.user, self.instance, self.core, self.apps, self.now)
+        self.assertEqual(audit.execution_status, 'failed')
+        self.assertEqual(audit.error_code, 'quota_exceeded')
+        self.assertIsNone(self.instance.active_operation_id)
+        self.assertEqual(self.instance.operation_status, 'idle')
+        self.release.assert_called_once()
+
+    @patch('app.services.instance_reconciler.instance_pods', return_value=[])
+    def test_creation_timeout_retains_failed_audit_until_cleanup(self, pods):
+        self.instance.provisioning_started_at = self.now - timedelta(seconds=601)
+        self.instance.active_operation_id = 'op-1'
+        audit = Obj(execution_status='accepted', error_code=None, finished_at=None)
+        self.db.scalars.return_value.first.return_value = audit
+        reconcile_one(self.db, self.user, self.instance, self.core, self.apps, self.now)
+        self.assertEqual(audit.execution_status, 'failed')
+        self.assertEqual(audit.error_code, 'provisioning_timeout')
+        self.assertEqual(self.instance.operation_status, 'cleanup_pending')
+        self.assertEqual(self.instance.active_operation_id, 'op-1')
+
+
+class ReconcilerLockOrderTests(unittest.TestCase):
+    def _run(self, selected_status, current_status):
+        from app.services.instance_reconciler import reconcile_instances
+        scan, worker = MagicMock(), MagicMock()
+        scan.execute.return_value.all.return_value = [(5, 1, selected_status)]
+        instance = Obj(id=5, user_id=1, operation_status=current_status)
+        quota = Obj(user_id=1)
+        if selected_status in ('deleting', 'cleanup_pending'):
+            worker.scalars.side_effect = [Obj(first=lambda: quota), Obj(first=lambda: instance)]
+        else:
+            worker.scalars.return_value.first.return_value = instance
+        worker.get.return_value = Obj(id=1)
+        worker.deleted = []
+        sessions = MagicMock()
+        sessions.side_effect = [MagicMock(__enter__=MagicMock(return_value=scan), __exit__=MagicMock(return_value=False)),
+                                MagicMock(__enter__=MagicMock(return_value=worker), __exit__=MagicMock(return_value=False))]
+        with patch('app.services.instance_reconciler.SessionLocal', sessions), \
+             patch('app.services.instance_reconciler.make_instance_clients', return_value=(MagicMock(), MagicMock())), \
+             patch('app.services.instance_reconciler.reconcile_resource_quotas'), \
+             patch('app.services.instance_reconciler.audit_resource_quotas'), \
+             patch('app.services.instance_reconciler.reconcile_one') as reconcile:
+            reconcile_instances()
+        return worker, reconcile
+
+    def test_regular_reconciliation_does_not_lock_quota(self):
+        worker, reconcile = self._run('starting', 'starting')
+        self.assertEqual(worker.scalars.call_count, 1)
+        self.assertIn('FROM instances', str(worker.scalars.call_args_list[0].args[0]))
+        reconcile.assert_called_once()
+
+    def test_cleanup_locks_quota_before_instance(self):
+        worker, reconcile = self._run('cleanup_pending', 'cleanup_pending')
+        self.assertEqual(worker.scalars.call_count, 2)
+        self.assertIn('user_resource_quotas', str(worker.scalars.call_args_list[0].args[0]))
+        self.assertIn('FROM instances', str(worker.scalars.call_args_list[1].args[0]))
+        reconcile.assert_called_once()
+
+    def test_racing_cleanup_releases_instance_without_locking_quota(self):
+        worker, reconcile = self._run('starting', 'deleting')
+        self.assertEqual(worker.scalars.call_count, 1)
+        worker.rollback.assert_called_once()
+        reconcile.assert_not_called()

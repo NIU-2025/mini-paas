@@ -13,6 +13,18 @@ class Settings(BaseSettings):
     db_password: str
     db_pool_size: int = 5
     db_max_overflow: int = 5
+    checkpoint_db_host: str = '127.0.0.1'
+    checkpoint_db_port: int = 5432
+    checkpoint_db_name: str = 'mini_paas_checkpoint'
+    checkpoint_db_user: str = 'mini_paas_checkpoint_app'
+    checkpoint_db_password: str = ''
+    checkpoint_db_pool_min_size: int = Field(default=1, ge=1)
+    checkpoint_db_pool_max_size: int = Field(default=3, ge=1)
+    checkpoint_db_connect_timeout_seconds: int = Field(default=5, ge=1)
+    agent_approval_ttl_seconds: int = Field(default=900, ge=1)
+    agent_recovery_lease_seconds: int = Field(default=180, ge=1)
+    agent_recovery_batch_size: int = Field(default=20, ge=1)
+    agent_checkpoint_retention_days: int = Field(default=30, ge=1)
     jwt_secret_key: str = ''
     jwt_algorithm: str = 'HS256'
     access_token_expire_minutes: int = 30
@@ -37,9 +49,9 @@ class Settings(BaseSettings):
     default_user_quota_storage_gib: int = 20
     user_namespace_quota_pods: int = 3
     user_namespace_quota_pvcs: int = 3
-    instance_max_cpu_millicores: int = 1000
-    instance_max_memory_mib: int = 1024
-    instance_max_storage_gib: int = 10
+    instance_max_cpu_millicores: int = 2000
+    instance_max_memory_mib: int = 2048
+    instance_max_storage_gib: int = 20
     instance_provisioning_timeout_seconds: int = 600
     instance_reconcile_batch_size: int = 100
     instance_log_max_tail_lines: int = 500

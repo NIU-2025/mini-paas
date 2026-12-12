@@ -13,13 +13,14 @@ spec:
       imagePullSecrets: [{name: registry-credentials}]
       containers:
         - name: backend
-          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.2.0
+          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.2.1
           ports: [{containerPort: 8000}]
           envFrom:
             - configMapRef: {name: backend-config}
             - secretRef: {name: backend-db-secret}
             - secretRef: {name: backend-auth-secret}
             - secretRef: {name: backend-agent-secret, optional: true}
+            - secretRef: {name: backend-checkpoint-secret}
           startupProbe:
             httpGet: {path: /health/live, port: 8000}
             failureThreshold: 30

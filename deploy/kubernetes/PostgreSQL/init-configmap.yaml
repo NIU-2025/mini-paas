@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: postgresql-init, namespace: niu-service}
+data:
+  01-user.sh: |
+    #!/bin/sh
+    set -eu
+    test -n "$CHECKPOINT_DB_PASSWORD"
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<'SQL'
+    \getenv checkpoint_password CHECKPOINT_DB_PASSWORD
+    CREATE ROLE mini_paas_checkpoint_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD :'checkpoint_password';
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+    GRANT CONNECT ON DATABASE mini_paas_checkpoint TO mini_paas_checkpoint_app;
+    GRANT USAGE, CREATE ON SCHEMA public TO mini_paas_checkpoint_app;
+    SQL
