@@ -50,6 +50,16 @@ async def _agent_recovery_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from app.agent.checkpoints import checkpoint_pool
+    app.state.checkpointer = None
+    checkpoint_context = None
+    if settings.checkpoint_db_password:
+        try:
+            checkpoint_context = checkpoint_pool()
+            app.state.checkpointer = await checkpoint_context.__aenter__()
+        except Exception as error:
+            checkpoint_context = None
+            logger.warning('Checkpoint unavailable: %s', type(error).__name__)
     logger.info('正在检查 MySQL 连接：%s:%s/%s，用户=%s',
                 settings.db_host, settings.db_port, settings.db_name, settings.db_user)
     try:
@@ -66,6 +76,8 @@ async def lifespan(app: FastAPI):
         recovery.cancel()
         with suppress(asyncio.CancelledError):
             await recovery
+        if checkpoint_context:
+            await checkpoint_context.__aexit__(None, None, None)
 
 
 app = FastAPI(title='Mini-PaaS', lifespan=lifespan)

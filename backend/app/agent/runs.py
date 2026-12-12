@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
-from app.models.agent import AgentConversation, AgentMessage, AgentRun
+from app.models.agent import AgentConversation, AgentMessage, AgentRun, OperationAudit, AgentToolExecution
 
 
 class RunConflict(Exception):
@@ -32,7 +32,7 @@ def begin_run(db, user_id, conversation_id, request_id, message, model_name, pro
         raise RunConflict('conversation is busy or archived')
     now = utcnow()
     run = AgentRun(id=str(uuid4()), conversation_id=conversation_id, user_id=user_id, request_id=request_id,
-                   status='running', model_name=model_name, prompt_version=prompt_version, started_at=now, heartbeat_at=now)
+                   status='running', model_name=model_name, prompt_version=prompt_version, graph_version='phase2-v1', started_at=now, heartbeat_at=now)
     sequence = db.scalar(select(func.coalesce(func.max(AgentMessage.sequence_no), 0)).where(
         AgentMessage.conversation_id == conversation_id)) + 1
     db.add(run)
@@ -52,16 +52,30 @@ def begin_run(db, user_id, conversation_id, request_id, message, model_name, pro
     return run, True
 
 
-def finish_run(db, user_id, conversation_id, run_id, status, content=None, error_code=None, token_usage=None):
+def finish_run(db, user_id, conversation_id, run_id, status, content=None, error_code=None, token_usage=None,
+               *, lease_owner=None, execution_epoch=None):
     if status not in ('succeeded', 'failed', 'cancelled', 'interrupted'):
         raise ValueError('invalid terminal status')
     conversation = db.scalars(select(AgentConversation).where(AgentConversation.id == conversation_id,
         AgentConversation.user_id == user_id).with_for_update()).first()
     run = db.scalars(select(AgentRun).where(AgentRun.id == run_id, AgentRun.user_id == user_id).with_for_update()).first()
-    if run is None or conversation is None or conversation.active_run_id != run_id:
+    if (run is None or conversation is None or conversation.active_run_id != run_id or
+            (execution_epoch is None and run.status not in ('queued', 'running', 'preparing_approval')) or
+            (execution_epoch is not None and (run.execution_epoch != execution_epoch or
+             run.lease_owner != lease_owner or not run.lease_until or run.lease_until <= utcnow()))):
         db.rollback()
         return False
     now = utcnow()
+    if run.status == 'preparing_approval':
+        operation = db.scalars(select(OperationAudit).where(OperationAudit.run_id == run_id).with_for_update()).first()
+        if operation and operation.approval_status == 'pending' and not operation.intent_committed_at:
+            operation.approval_status = 'cancelled'
+            operation.execution_status = 'cancelled'
+            operation.finished_at = now
+            tool = db.scalars(select(AgentToolExecution).where(AgentToolExecution.operation_id == operation.operation_id)).first()
+            if tool:
+                tool.execution_status = 'cancelled'
+                tool.finished_at = now
     if content:
         sequence = db.scalar(select(func.coalesce(func.max(AgentMessage.sequence_no), 0)).where(
             AgentMessage.conversation_id == conversation_id)) + 1
@@ -71,9 +85,10 @@ def finish_run(db, user_id, conversation_id, run_id, status, content=None, error
         conversation.last_message_at = now
     run.status = status
     run.error_code = error_code
-    run.token_usage = token_usage
+    if token_usage is not None:
+        run.token_usage = token_usage
     run.finished_at = now
-    run.duration_ms = max(0, int((now - run.started_at).total_seconds() * 1000)) if run.started_at else None
+    run.duration_ms = max(0, int((now - run.started_at).total_seconds() * 1000) - (run.approval_wait_ms or 0)) if run.started_at else None
     conversation.active_run_id = None
     db.commit()
     return True
@@ -84,14 +99,16 @@ def recover_stale_runs(db, timeout_seconds):
     stale = or_(AgentRun.heartbeat_at < cutoff,
                 and_(AgentRun.heartbeat_at.is_(None), AgentRun.created_at < cutoff))
     rows = db.execute(select(AgentRun.id, AgentRun.conversation_id, AgentRun.user_id).where(
-        AgentRun.status.in_(['queued', 'running']), stale).limit(100)).all()
+        AgentRun.status.in_(['queued', 'running']), stale,
+        or_(AgentRun.lease_until.is_(None), AgentRun.lease_until < utcnow())).limit(100)).all()
     db.rollback()
     recovered = 0
     for run_id, conversation_id, user_id in rows:
         conversation = db.scalars(select(AgentConversation).where(AgentConversation.id == conversation_id,
             AgentConversation.user_id == user_id).with_for_update()).first() if conversation_id else None
         run = db.scalars(select(AgentRun).where(AgentRun.id == run_id).with_for_update()).first()
-        if run and run.status in ('queued', 'running') and (run.heartbeat_at or run.created_at) < cutoff:
+        if (run and run.status in ('queued', 'running') and (run.heartbeat_at or run.created_at) < cutoff and
+                (run.lease_until is None or run.lease_until < utcnow())):
             run.status = 'interrupted'
             run.error_code = 'RUN_INTERRUPTED'
             run.finished_at = utcnow()

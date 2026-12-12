@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from threading import Event
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
+from fastapi.encoders import jsonable_encoder
 from sqlalchemy import select, update
 from sqlalchemy.orm import selectinload
 from app.agent.graph import build_graph, visible_text
@@ -18,7 +19,8 @@ from app.agent.tools.platform import build_registry
 from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models import User
-from app.models.agent import AgentConversation, AgentMessage, AgentRun, AgentToolExecution
+from app.models.agent import AgentConversation, AgentMessage, AgentRun, AgentToolExecution, OperationAudit
+from app.services.operation_service import operation_info
 
 _tasks = set()
 
@@ -37,7 +39,7 @@ def build_permission_context(registry, roles, visible_tools=None):
     else:
         role_label = '其他或未知角色'
     lines = ['【当前请求的服务端权限上下文】', f'当前账号角色：{role_label}。',
-             '本次实际可用的查询工具及说明：']
+             '本次实际可用的工具及说明：']
     if available:
         lines.extend(f'- {tool.name}：{tool.description}' for tool in available)
     else:
@@ -47,6 +49,8 @@ def build_permission_context(registry, roles, visible_tools=None):
     if restricted:
         lines.append('以下已启用的受限范围查询工具未授权给当前角色：')
         lines.extend(f'- {tool.description}' for tool in restricted)
+    if any(tool.risk_level == 'write' for tool in available):
+        lines.append('写操作只能操作本人实例，必须由用户在确认卡片中批准；每次请求最多一项写操作。')
     lines.append('只能使用本次实际提供的工具；不得绕过权限或用个人资源数据代替集群级查询。'
                  '当前请求未提供某项工具，不代表平台整体不存在该功能。')
     return '\n'.join(lines)
@@ -122,6 +126,20 @@ def _finish(user_id, conversation_id, run_id, status, content, error_code, token
         return finish_run(db, user_id, conversation_id, run_id, status, content, error_code, token_usage)
 
 
+def _already_cancelled(user_id, run_id):
+    with SessionLocal() as db:
+        run = db.get(AgentRun, run_id)
+        return bool(run and run.user_id == user_id and run.status == 'cancelled')
+
+
+def _set_prompt_version(run_id, version):
+    with SessionLocal() as db:
+        run = db.get(AgentRun, run_id)
+        if run and run.status == 'running':
+            run.prompt_version = version
+            db.commit()
+
+
 def _set_trace(run_id, trace_id):
     with SessionLocal() as db:
         run = db.get(AgentRun, run_id)
@@ -130,14 +148,38 @@ def _set_trace(run_id, trace_id):
             db.commit()
 
 
-def start_chat(user_id, conversation_id, run_id, queue):
-    task = asyncio.create_task(_run(user_id, conversation_id, run_id, queue))
+def _pause_for_approval(user_id, conversation_id, run_id, operation_id, usage):
+    """Publish an approval only after the matching interrupt is durably saved."""
+    with SessionLocal() as db:
+        conversation = db.scalars(select(AgentConversation).where(
+            AgentConversation.id == conversation_id, AgentConversation.user_id == user_id).with_for_update()).first()
+        run = db.scalars(select(AgentRun).where(AgentRun.id == run_id, AgentRun.user_id == user_id)
+                         .with_for_update().execution_options(populate_existing=True)).first()
+        operation = db.scalars(select(OperationAudit).where(OperationAudit.operation_id == operation_id,
+            OperationAudit.run_id == run_id, OperationAudit.actor_user_id == user_id)
+            .with_for_update().execution_options(populate_existing=True)).first()
+        if (not conversation or conversation.active_run_id != run_id or not run or
+                run.status != 'preparing_approval' or run.cancel_requested_at or not operation or
+                operation.approval_status != 'pending' or operation.expires_at <= utcnow()):
+            db.rollback()
+            return None
+        run.status = 'awaiting_approval'
+        run.approval_wait_started_at = utcnow()
+        if usage:
+            run.token_usage = usage
+        result = operation_info(operation)
+        db.commit()
+        return result
+
+
+def start_chat(user_id, conversation_id, run_id, queue, checkpointer=None):
+    task = asyncio.create_task(_run(user_id, conversation_id, run_id, queue, checkpointer))
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
     return task
 
 
-async def _run(user_id, conversation_id, run_id, queue):
+async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
     trace = None
     remaining_tool_bytes = max(0, settings.agent_tool_result_token_budget)
     usage = {'input_tokens': 0, 'output_tokens': 0, 'total_tokens': 0}
@@ -191,7 +233,17 @@ async def _run(user_id, conversation_id, run_id, queue):
     try:
         async with asyncio.timeout(settings.agent_run_timeout_seconds):
             await emit('status', {'stage': 'loading_context', 'message': '正在整理对话上下文'})
-            prompt, prompt_version = load_prompt()
+            writes_enabled = checkpointer is not None
+            if writes_enabled:
+                try:
+                    prompt, prompt_version = load_prompt(include_write=True)
+                except (OSError, ValueError):
+                    writes_enabled = False
+                    prompt, prompt_version = load_prompt()
+            else:
+                prompt, prompt_version = load_prompt()
+            if writes_enabled:
+                await asyncio.to_thread(_set_prompt_version, run_id, prompt_version)
             trace = await asyncio.to_thread(create_trace, run_id, conversation_id, user_id, prompt_version)
             if trace:
                 try:
@@ -204,7 +256,7 @@ async def _run(user_id, conversation_id, run_id, queue):
             finally:
                 if context_span:
                     _safe(context_span.end)
-            registry = build_registry()
+            registry = build_registry(enable_writes=writes_enabled)
             visible_tools = registry.visible(roles)
             schemas = []
             for tool in visible_tools:
@@ -261,9 +313,24 @@ async def _run(user_id, conversation_id, run_id, queue):
                 current_stream += text
                 await emit('message_delta', {'content': text})
 
+            from app.agent.operation_workflow import prepare_agent_operation
+            async def prepare_write(call):
+                await emit('status', {'stage': 'prechecking', 'message': '正在检查操作条件'})
+                return await asyncio.to_thread(prepare_agent_operation, user_id, conversation_id, run_id, call)
+
+            async def never_execute_in_initial_segment(operation_id):
+                raise RuntimeError('write execution requires a separately claimed recovery segment')
+
             graph = build_graph(ObservedModel(model, trace, settings.llm_model), tool_call, max_iterations=settings.agent_max_iterations,
-                                max_tool_calls=settings.agent_max_tool_calls, check_cancel=check_cancel, on_token=on_token)
-            async for data in graph.astream({'messages': messages, 'iterations': 0, 'tool_count': 0}, stream_mode='updates'):
+                max_tool_calls=settings.agent_max_tool_calls, check_cancel=check_cancel, on_token=on_token,
+                write_tools={tool.name for tool in visible_tools if tool.risk_level == 'write'},
+                prepare_operation=prepare_write if writes_enabled else None,
+                execute_approved=never_execute_in_initial_segment if writes_enabled else None,
+                checkpointer=checkpointer if writes_enabled else None)
+            config = {'configurable': {'thread_id': run_id}} if writes_enabled else None
+            stream_options = {'config': config, 'durability': 'sync'} if writes_enabled else {}
+            async for data in graph.astream({'messages': messages, 'iterations': 0, 'tool_count': 0},
+                                            stream_mode='updates', **stream_options):
                 for update in data.values():
                     if isinstance(update, dict) and update.get('messages'):
                         last = update['messages'][-1]
@@ -276,9 +343,27 @@ async def _run(user_id, conversation_id, run_id, queue):
                             if final and not current_stream:
                                 await emit('message_delta', {'content': final})
                         current_stream = ''
-            await check_cancel()
-            content = final if final is not None else content
-            status, error_code = 'succeeded', None
+            if writes_enabled:
+                snapshot = await graph.aget_state(config)
+                interrupts = [item.value for task in snapshot.tasks for item in task.interrupts]
+                if interrupts:
+                    operation_id = snapshot.values.get('operation_id')
+                    if (len(interrupts) != 1 or not isinstance(interrupts[0], dict) or
+                            interrupts[0].get('operation_id') != operation_id):
+                        raise RuntimeError('checkpoint interrupt does not match operation')
+                    operation = await asyncio.to_thread(_pause_for_approval, user_id, conversation_id, run_id,
+                                                        operation_id, usage if usage_recorded else None)
+                    if operation is None:
+                        raise RunCancelled()
+                    await emit('approval_required', operation)
+                    status, error_code = 'awaiting_approval', None
+                else:
+                    await check_cancel()
+            else:
+                await check_cancel()
+            if status != 'awaiting_approval':
+                content = final if final is not None else content
+                status, error_code = 'succeeded', None
     except RunCancelled:
         status, error_code = 'cancelled', None
     except TimeoutError:
@@ -286,9 +371,11 @@ async def _run(user_id, conversation_id, run_id, queue):
     except Exception:
         error_code = 'AGENT_ERROR'
     try:
-        if not await asyncio.to_thread(_finish, user_id, conversation_id, run_id, status, content, error_code,
-                                       usage if usage_recorded else None):
-            raise RuntimeError('run could not be finalized')
+        if status != 'awaiting_approval':
+            finished = await asyncio.to_thread(_finish, user_id, conversation_id, run_id, status, content, error_code,
+                                               usage if usage_recorded else None)
+            if not finished and not (status == 'cancelled' and await asyncio.to_thread(_already_cancelled, user_id, run_id)):
+                raise RuntimeError('run could not be finalized')
     except Exception:
         status, error_code = 'failed', 'PERSISTENCE_ERROR'
     finally:
@@ -297,7 +384,9 @@ async def _run(user_id, conversation_id, run_id, queue):
             await heartbeat_task
         if trace:
             _safe(trace.end)
-        if status == 'succeeded':
+        if status == 'awaiting_approval':
+            pass
+        elif status == 'succeeded':
             await emit('run_completed', {'run_id': run_id, 'status': status})
         elif status == 'cancelled':
             await emit('run_cancelled', {'run_id': run_id, 'status': status})
@@ -316,4 +405,4 @@ async def event_stream(queue):
         if item is None:
             break
         event, data = item
-        yield f'event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n'
+        yield f'event: {event}\ndata: {json.dumps(jsonable_encoder(data), ensure_ascii=False)}\n\n'

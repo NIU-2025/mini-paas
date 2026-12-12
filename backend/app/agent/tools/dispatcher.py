@@ -24,7 +24,8 @@ def dispatch(registry, db, user, run_id, conversation_id, tool_call_id, name, ar
     tool = registry.get(name)
     # Values are omitted until a tool-specific redaction policy explicitly permits them.
     audit = AgentToolExecution(run_id=run_id, conversation_id=conversation_id, user_id=user.id,
-        tool_call_id=tool_call_id, tool_name=tool.name if tool else 'unknown', arguments={}, risk_level='readonly',
+        tool_call_id=tool_call_id, tool_name=tool.name if tool else 'unknown', arguments={},
+        risk_level=tool.risk_level if tool else 'readonly',
         authorization_status='denied', execution_status='denied', started_at=_now())
     db.add(audit)
     executing = False

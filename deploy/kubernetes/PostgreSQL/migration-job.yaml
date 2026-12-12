@@ -1,0 +1,19 @@
+apiVersion: batch/v1
+kind: Job
+metadata: {name: checkpoint-migration, namespace: niu-service}
+spec:
+  backoffLimit: 1
+  template:
+    metadata: {labels: {app: checkpoint-migration}}
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      imagePullSecrets: [{name: registry-credentials}]
+      containers:
+        - name: migrate
+          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.2.1
+          command: ['python', '-m', 'app.cli', 'migrate-checkpoints']
+          envFrom:
+            - configMapRef: {name: backend-config}
+            - secretRef: {name: backend-db-secret}
+            - secretRef: {name: backend-checkpoint-secret}

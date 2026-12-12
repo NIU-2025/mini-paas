@@ -1,4 +1,6 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from dataclasses import replace
 from app.agent.chat import build_permission_context
 from app.agent.prompts.manager import load_prompt
@@ -7,6 +9,19 @@ from app.agent.tools.registry import ToolRegistry
 
 
 class PromptTests(unittest.TestCase):
+    def test_write_template_is_loaded_only_when_requested_and_changes_version(self):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for name in ('system.md', 'kubernetes_readonly.md', 'kubernetes_write.md', 'response_format.md'):
+                (directory / name).write_text(name, encoding='utf-8')
+            readonly, readonly_version = load_prompt(directory=directory)
+            write, write_version = load_prompt(directory=directory, include_write=True)
+            self.assertNotIn('kubernetes_write.md', readonly)
+            self.assertIn('kubernetes_write.md', write)
+            self.assertNotEqual(readonly_version, write_version)
+            (directory / 'kubernetes_write.md').write_text('', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                load_prompt(directory=directory, include_write=True)
     def test_prompt_is_versioned_and_marks_external_content_untrusted(self):
         prompt, version = load_prompt()
         self.assertTrue(version)

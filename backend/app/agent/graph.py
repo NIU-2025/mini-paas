@@ -5,6 +5,7 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.messages.utils import message_chunk_to_message
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
+from langgraph.types import interrupt
 
 
 class AgentState(TypedDict):
@@ -13,6 +14,9 @@ class AgentState(TypedDict):
     tool_count: int
     limit_reached: bool
     stop_reason: str
+    operation_id: str
+    pending_tool_call_id: str
+    operation_result: dict
 
 
 def visible_text(content):
@@ -25,7 +29,8 @@ def visible_text(content):
     return ''
 
 
-def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: int, check_cancel=None, on_token=None):
+def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: int, check_cancel=None, on_token=None,
+                write_tools=(), prepare_operation=None, execute_approved=None, checkpointer=None):
     async def call_model(state: AgentState):
         if check_cancel:
             await check_cancel()
@@ -47,6 +52,10 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
             return END
         if state['iterations'] >= max_iterations or state.get('tool_count', 0) + len(calls) > max_tool_calls:
             return 'limit'
+        if any(call['name'] in write_tools for call in calls):
+            if len(calls) != 1 or not prepare_operation or not execute_approved or not checkpointer:
+                return 'reject_mixed'
+            return 'prepare_operation'
         return 'tools'
 
     async def tools(state: AgentState):
@@ -73,15 +82,60 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
         return {'messages': [*results, AIMessage(content='本次查询已达到执行上限，请缩小问题范围后重试。')],
                 'limit_reached': True}
 
+    async def reject_mixed(state: AgentState):
+        calls = state['messages'][-1].tool_calls
+        results = [ToolMessage(content='写操作需单独请求，或当前不可用。', tool_call_id=call['id']) for call in calls]
+        return {'messages': [*results, AIMessage(content='请将写操作拆分为单独请求，或稍后重试。')]}
+
+    async def prepare_write(state: AgentState):
+        call = state['messages'][-1].tool_calls[0]
+        result = await prepare_operation(call)
+        if not result.get('operation_id'):
+            return {'operation_result': result, 'pending_tool_call_id': call['id']}
+        return {'operation_id': result['operation_id'], 'pending_tool_call_id': call['id']}
+
+    def route_prepared(state: AgentState):
+        return 'wait_approval' if state.get('operation_id') else 'finalize'
+
+    async def wait_approval(state: AgentState):
+        interrupt({'operation_id': state['operation_id']})
+        return {}
+
+    async def execute_write(state: AgentState):
+        # The callback must load and authorize the immutable MySQL snapshot itself.
+        return {'operation_result': await execute_approved(state['operation_id'])}
+
+    async def finalize(state: AgentState):
+        result = state.get('operation_result') or {'ok': False, 'message': '操作未执行'}
+        text = result.get('message') or ('操作已受理，实际状态请查看操作记录。' if result.get('ok') else '操作未执行。')
+        if result.get('code') == 'RESOURCE_QUOTA_INSUFFICIENT' and isinstance(result.get('details'), list):
+            parts = [f"{item.get('resource')}：需要 {item.get('requested')}{item.get('unit', '')}，剩余 {item.get('available')}{item.get('unit', '')}"
+                     for item in result['details'] if isinstance(item, dict)]
+            if parts:
+                text += '：' + '；'.join(parts)
+        return {'messages': [ToolMessage(content=json.dumps(result, ensure_ascii=False, default=str),
+                                        tool_call_id=state['pending_tool_call_id']), AIMessage(content=text)]}
+
     builder = StateGraph(AgentState)
     builder.add_node('model', call_model)
     builder.add_node('tools', tools)
     builder.add_node('limit', limit)
     builder.add_node('blocked', blocked)
+    builder.add_node('reject_mixed', reject_mixed)
+    builder.add_node('prepare_operation', prepare_write)
+    builder.add_node('wait_approval', wait_approval)
+    builder.add_node('execute_approved', execute_write)
+    builder.add_node('finalize', finalize)
     builder.add_edge(START, 'model')
-    builder.add_conditional_edges('model', route, {'tools': 'tools', 'limit': 'limit', END: END})
+    builder.add_conditional_edges('model', route, {'tools': 'tools', 'limit': 'limit',
+        'reject_mixed': 'reject_mixed', 'prepare_operation': 'prepare_operation', END: END})
     builder.add_conditional_edges('tools', lambda state: 'blocked' if state.get('stop_reason') else 'model',
                                   {'blocked': 'blocked', 'model': 'model'})
     builder.add_edge('blocked', END)
     builder.add_edge('limit', END)
-    return builder.compile()
+    builder.add_edge('reject_mixed', END)
+    builder.add_conditional_edges('prepare_operation', route_prepared, {'wait_approval': 'wait_approval', 'finalize': 'finalize'})
+    builder.add_edge('wait_approval', 'execute_approved')
+    builder.add_edge('execute_approved', 'finalize')
+    builder.add_edge('finalize', END)
+    return builder.compile(checkpointer=checkpointer)

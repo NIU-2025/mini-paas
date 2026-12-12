@@ -2,6 +2,8 @@ import unittest
 from unittest.mock import AsyncMock
 from langchain_core.messages import AIMessageChunk, HumanMessage
 from app.agent.graph import build_graph
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 
 
 class FakeModel:
@@ -16,6 +18,22 @@ class FakeModel:
 
 
 class AgentGraphTests(unittest.IsolatedAsyncioTestCase):
+    async def test_write_interrupt_resumes_with_same_operation_id(self):
+        call = AIMessageChunk(content='', tool_calls=[{'name': 'start_instance', 'args': {'instance_id': 1}, 'id': 'id-1'}])
+        prepare = AsyncMock(return_value={'operation_id': 'operation-1'})
+        execute = AsyncMock(return_value={'ok': True, 'message': 'accepted'})
+        graph = build_graph(FakeModel([call]), AsyncMock(), max_iterations=3, max_tool_calls=3,
+            write_tools={'start_instance'}, prepare_operation=prepare, execute_approved=execute,
+            checkpointer=InMemorySaver())
+        config = {'configurable': {'thread_id': 'run-1'}}
+        initial = {'messages': [HumanMessage(content='start')], 'iterations': 0, 'tool_count': 0}
+        _ = [event async for event in graph.astream(initial, config, stream_mode='updates', durability='sync')]
+        state = await graph.aget_state(config)
+        self.assertEqual(state.tasks[0].interrupts[0].value['operation_id'], 'operation-1')
+        execute.assert_not_awaited()
+        _ = [event async for event in graph.astream(Command(resume='operation-1'), config,
+                                                    stream_mode='updates', durability='sync')]
+        execute.assert_awaited_once_with('operation-1')
     async def run_graph(self, model, dispatcher, **kwargs):
         graph = build_graph(model, dispatcher, max_iterations=kwargs.get('max_iterations', 3),
                             max_tool_calls=kwargs.get('max_tool_calls', 3), on_token=kwargs.get('on_token'))

@@ -1,0 +1,12 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: postgresql-ingress, namespace: niu-service}
+spec:
+  podSelector: {matchLabels: {app: postgresql}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {app: backend}}
+        - podSelector: {matchLabels: {app: checkpoint-migration}}
+        - podSelector: {matchLabels: {app: agent-recovery}}
+      ports: [{protocol: TCP, port: 5432}]
