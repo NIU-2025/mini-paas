@@ -28,6 +28,14 @@ class Phase4SchemaTests(unittest.TestCase):
         instance = InstanceCreate(name='app', image_id=1, cpu_millicores=750, memory_mib=768, storage_gib=3)
         self.assertEqual((instance.cpu_millicores, instance.memory_mib, instance.storage_gib), (750, 768, 3))
 
+    def test_custom_values_up_to_new_configured_bounds(self):
+        with patch('app.schemas.instance.settings.instance_max_cpu_millicores', 2000), \
+             patch('app.schemas.instance.settings.instance_max_memory_mib', 2048), \
+             patch('app.schemas.instance.settings.instance_max_storage_gib', 20):
+            instance = InstanceCreate(name='app', image_id=1, cpu_millicores=700, memory_mib=1700, storage_gib=5)
+            self.assertEqual((instance.cpu_millicores, instance.memory_mib, instance.storage_gib), (700, 1700, 5))
+            self.assertEqual(InstanceCreate(name='app', image_id=1, cpu_millicores=2000, memory_mib=2048, storage_gib=20).storage_gib, 20)
+
     def test_spec_bounds_and_fractional_inputs_rejected(self):
         values = dict(name='app', image_id=1, cpu_millicores=500, memory_mib=512, storage_gib=5)
         for field, value in [('cpu_millicores', 249), ('memory_mib', 255), ('storage_gib', 0),

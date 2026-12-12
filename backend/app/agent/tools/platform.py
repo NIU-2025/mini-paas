@@ -140,11 +140,12 @@ def list_available_images(db, user, args):
 
 def get_instance_options(db, user, args):
     bounds = resource_bounds(settings)
-    return {'cpu_millicores': [v for v in CPU_OPTIONS_MILLICORES if v <= settings.instance_max_cpu_millicores],
-            'memory_mib': [v for v in MEMORY_OPTIONS_MIB if v <= settings.instance_max_memory_mib],
-            'storage_gib': [v for v in STORAGE_OPTIONS_GIB if v <= settings.instance_max_storage_gib],
-            'minimums': {key: value[0] for key, value in bounds.items()},
-            'limits': {key: value[1] for key, value in bounds.items()},
+    return {'presets_description': '预设规格仅供快捷选择，允许在 resource_ranges 范围内使用任意整数。',
+            'presets': {'cpu_millicores': [v for v in CPU_OPTIONS_MILLICORES if v <= settings.instance_max_cpu_millicores],
+                        'memory_mib': [v for v in MEMORY_OPTIONS_MIB if v <= settings.instance_max_memory_mib],
+                        'storage_gib': [v for v in STORAGE_OPTIONS_GIB if v <= settings.instance_max_storage_gib]},
+            'resource_ranges': {key: {'min': bounds[key][0], 'max': bounds[key][1], 'unit': unit}
+                                for key, unit in [('cpu_millicores', 'm'), ('memory_mib', 'MiB'), ('storage_gib', 'GiB')]},
             'namespace_quota': {'pods': settings.user_namespace_quota_pods,
                                 'persistentvolumeclaims': settings.user_namespace_quota_pvcs}}
 

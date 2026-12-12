@@ -3,6 +3,7 @@ from types import SimpleNamespace as Obj
 from unittest.mock import MagicMock, patch
 from kubernetes.client.exceptions import ApiException
 from app.services.instance_service import create_resources, instance_runtime, ensure_protection, CreationError
+from app.core.config import settings
 
 
 class InstanceServiceTests(unittest.TestCase):
@@ -75,6 +76,28 @@ class InstanceServiceTests(unittest.TestCase):
                 'requests.storage': '20Gi', 'pods': '3', 'persistentvolumeclaims': '3'}
         self.core.read_namespaced_resource_quota.return_value = Obj(spec=Obj(hard=hard))
         self.core.read_namespaced_limit_range.return_value = Obj(spec=Obj(limits=[
-            Obj(type='Container', min={'cpu': '250m', 'memory': '256Mi'}, max={'cpu': '1', 'memory': '1Gi'}),
-            Obj(type='PersistentVolumeClaim', min={'storage': '1Gi'}, max={'storage': '10Gi'})]))
+            Obj(type='Container', min={'cpu': '0.25', 'memory': '268435456'},
+                max={'cpu': f'{settings.instance_max_cpu_millicores}m', 'memory': f'{settings.instance_max_memory_mib}Mi'}),
+            Obj(type='PersistentVolumeClaim', min={'storage': '1073741824'}, max={'storage': f'{settings.instance_max_storage_gib}Gi'})]))
         ensure_protection(self.core, 'alice', self.quota)
+
+    def test_different_minimums_and_maximums_are_rejected(self):
+        hard = {'requests.cpu': '2', 'limits.cpu': '2', 'requests.memory': '2Gi', 'limits.memory': '2Gi',
+                'requests.storage': '20Gi', 'pods': '3', 'persistentvolumeclaims': '3'}
+        self.core.read_namespaced_resource_quota.return_value = Obj(spec=Obj(hard=hard))
+        for kind, bound, key, value in [
+            ('Container', 'min', 'cpu', '251m'), ('Container', 'min', 'memory', '255Mi'),
+            ('PersistentVolumeClaim', 'min', 'storage', '2Gi'),
+            ('Container', 'max', 'cpu', f'{settings.instance_max_cpu_millicores - 1}m'),
+            ('Container', 'max', 'memory', f'{settings.instance_max_memory_mib - 1}Mi'),
+            ('PersistentVolumeClaim', 'max', 'storage', f'{settings.instance_max_storage_gib - 1}Gi'),
+        ]:
+            with self.subTest(kind=kind, bound=bound, resource=key):
+                container = Obj(type='Container', min={'cpu': '250m', 'memory': '256Mi'},
+                    max={'cpu': f'{settings.instance_max_cpu_millicores}m', 'memory': f'{settings.instance_max_memory_mib}Mi'})
+                pvc = Obj(type='PersistentVolumeClaim', min={'storage': '1Gi'}, max={'storage': f'{settings.instance_max_storage_gib}Gi'})
+                getattr(container if kind == 'Container' else pvc, bound)[key] = value
+                self.core.read_namespaced_limit_range.return_value = Obj(spec=Obj(limits=[container, pvc]))
+                with self.assertRaises(CreationError) as error:
+                    ensure_protection(self.core, 'alice', self.quota)
+                self.assertEqual(error.exception.code, 'resource_quota_mismatch')

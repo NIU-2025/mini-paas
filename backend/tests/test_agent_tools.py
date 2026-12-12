@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 from pydantic import BaseModel, ConfigDict
 from app.agent.tools.registry import Tool, ToolRegistry
 from app.agent.tools.dispatcher import bounded_result, dispatch
-from app.agent.tools.platform import InstanceInput, NamespaceInput, _redact, build_registry, get_instance_detail, get_namespace_detail, list_available_images
+from app.agent.tools.platform import InstanceInput, NamespaceInput, _redact, build_registry, get_instance_detail, get_namespace_detail, list_available_images, get_instance_options
 
 
 class EmptyInput(BaseModel):
@@ -55,6 +55,17 @@ class AgentToolTests(unittest.TestCase):
     def test_visible_tools_follow_roles(self):
         self.assertEqual(self.registry.visible({'user'}), [])
         self.assertEqual([tool.name for tool in self.registry.visible({'admin'})], ['admin_only'])
+
+    def test_instance_options_distinguish_presets_from_dynamic_ranges(self):
+        with patch('app.agent.tools.platform.settings.instance_max_cpu_millicores', 1800), \
+             patch('app.agent.tools.platform.settings.instance_max_memory_mib', 1700), \
+             patch('app.agent.tools.platform.settings.instance_max_storage_gib', 15):
+            result = get_instance_options(self.db, self.user, EmptyInput())
+        self.assertEqual(result['presets']['cpu_millicores'], [250, 500, 1000])
+        self.assertEqual(result['resource_ranges']['cpu_millicores'], {'min': 250, 'max': 1800, 'unit': 'm'})
+        self.assertEqual(result['resource_ranges']['memory_mib'], {'min': 256, 'max': 1700, 'unit': 'MiB'})
+        self.assertEqual(result['resource_ranges']['storage_gib'], {'min': 1, 'max': 15, 'unit': 'GiB'})
+        self.assertIn('namespace_quota', result)
 
     def test_images_query_filters_workload_prefix_and_exposes_ssh(self):
         self.db.scalars.return_value.all.return_value = [SimpleNamespace(id=1, display_name='image',

@@ -18,6 +18,19 @@ class QuotaServiceTests(unittest.TestCase):
         self.assertEqual((q.cpu_allocated_millicores, q.memory_allocated_mib, q.storage_allocated_gib), (500, 768, 3))
         self.assertEqual(db.add.call_args.args[0].instance_id, 4)
 
+    def test_custom_reservation_keeps_exact_requested_amounts(self):
+        db = MagicMock(); q = quota(); instance = Obj(id=4, user_id=1)
+        reserve_instance_resources(db, q, instance, 700, 1700, 5)
+        allocation = db.add.call_args.args[0]
+        self.assertEqual((allocation.cpu_millicores, allocation.memory_mib, allocation.storage_gib), (700, 1700, 5))
+        self.assertEqual((q.cpu_allocated_millicores, q.memory_allocated_mib, q.storage_allocated_gib), (700, 1700, 5))
+
+    def test_lower_custom_quota_still_limits_allocation(self):
+        db = MagicMock(); q = quota(memory_quota_mib=1024)
+        with self.assertRaises(QuotaError):
+            reserve_instance_resources(db, q, Obj(id=4, user_id=1), 700, 1700, 5)
+        db.add.assert_not_called()
+
     def test_exceeded_quota_does_not_change_counters(self):
         db = MagicMock(); q = quota(cpu_allocated_millicores=1800)
         with self.assertRaises(QuotaError) as error:

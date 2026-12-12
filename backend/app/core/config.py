@@ -49,9 +49,9 @@ class Settings(BaseSettings):
     default_user_quota_storage_gib: int = 20
     user_namespace_quota_pods: int = 3
     user_namespace_quota_pvcs: int = 3
-    instance_max_cpu_millicores: int = 1000
-    instance_max_memory_mib: int = 1024
-    instance_max_storage_gib: int = 10
+    instance_max_cpu_millicores: int = 2000
+    instance_max_memory_mib: int = 2048
+    instance_max_storage_gib: int = 20
     instance_provisioning_timeout_seconds: int = 600
     instance_reconcile_batch_size: int = 100
     instance_log_max_tail_lines: int = 500

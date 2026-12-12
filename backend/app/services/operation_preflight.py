@@ -6,8 +6,8 @@ from app.core.config import settings
 from app.core.validation import RESERVED_USERNAMES, validate_username
 from app.models import ContainerImage, Instance
 from app.schemas.instance import InstanceCreate
-from app.services.instance_service import ensure_protection, make_instance_clients
-from app.services.resource_quota_service import check_synced, get_user_quota_snapshot
+from app.services.instance_service import CreationError, ensure_protection, make_instance_clients
+from app.services.resource_quota_service import check_synced, get_user_quota_snapshot, lock_user_quota
 from app.services.ssh_service import allowed_cidrs
 from app.services.operation_service import payload_hash
 
@@ -59,10 +59,20 @@ def check_operation(db, user, action, arguments):
             'image_pull_policy': image.image_pull_policy, 'startup_command': image.startup_command, 'startup_args': image.startup_args})
         image_preview = {'image_id': image.id, 'image_ref': image.image_ref,
                          'display_name': image.display_name, 'ssh_supported': bool(image.ssh_supported)}
-        namespace = user.namespace_name
+        namespace, user_id = user.namespace_name, user.id
         db.rollback()
         core, _ = make_instance_clients()
-        ensure_protection(core, namespace, quota)
+        try:
+            ensure_protection(core, namespace, quota)
+        except CreationError as error:
+            if error.code in ('resource_quota_mismatch', 'namespace_protection_missing'):
+                current = lock_user_quota(db, user_id)
+                if current.quota_version == quota.quota_version:
+                    current.k8s_sync_status = 'pending'
+                    current.k8s_sync_error_code = 'k8s_quota_mismatch'
+                db.commit()
+                raise PreflightError('resource_quota_sync_pending', '资源配额或实例限制正在同步') from None
+            raise PreflightError(error.code, '工作空间资源保护暂不可用') from None
         return {'arguments': body.model_dump(), 'image_hash': image_hash, 'quota_version': quota.quota_version,
                 'image_preview': image_preview,
                 'resource_name': body.name, 'namespace': namespace}
