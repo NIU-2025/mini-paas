@@ -252,8 +252,9 @@ def workspace_history(db, user, time_range, instance_id=None):
     resource = {'type': 'instance', 'name': str(instance_id)} if instance_id is not None else {
         'type': 'workspace', 'name': user.namespace_name}
     if not instances:
-        return {**result('workspace', user.namespace_name, None, source='prometheus', warnings=['暂无实例']),
-                'time_range': time_range, 'point_count': 0}
+        return {**result('workspace', user.namespace_name, None, source='prometheus',
+                         warnings=['当前工作空间暂无实例，创建并启动实例后可查看资源趋势']),
+                'status': 'no_data', 'time_range': time_range, 'point_count': 0}
     queries = promql_catalog.workload_queries(user.namespace_name, deployments=[i.deployment_name for i in instances])
     return prom.history(queries, time_range, resource)
 

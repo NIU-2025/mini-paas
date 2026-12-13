@@ -97,19 +97,41 @@ def history(queries, time_range, resource):
                 raise TimeoutError()
             samples, warned = task.result()
         except Exception:
-            samples, warned = {}, True
+            points = [None] * len(times)
+            series[name] = {'unit': queries[name][0], 'values': points, 'status': 'unavailable'}
+            continue
         points = [samples.get(t) for t in times]
-        valid = [v for v in points if v is not None]
-        count += len(valid)
-        status = 'unavailable' if not valid else 'partial' if warned or len(valid) != len(points) else 'available'
+        valid = sum(v is not None for v in points)
+        count += valid
+        if not valid and not warned:
+            status = 'no_data'
+        elif warned or valid < len(points):
+            status = 'partial'
+        else:
+            status = 'available'
         series[name] = {'unit': queries[name][0], 'values': points, 'status': status}
-    if count == 0:
-        warnings.append('Prometheus 暂不可用或该范围暂无数据')
-    elif any(item['status'] != 'available' for item in series.values()):
+    statuses = {item['status'] for item in series.values()}
+    if statuses == {'unavailable'}:
+        status = 'unavailable'
+        warnings.append('Prometheus 指标查询失败，请稍后重试或检查服务连接')
+    elif not statuses or statuses == {'no_data'}:
+        status = 'no_data'
+        if resource.get('type') in ('workspace', 'instance'):
+            warnings.append('当前时间范围内暂无实例资源使用记录，请启动实例或选择更长的时间范围')
+        else:
+            warnings.append('当前时间范围内暂无监控数据，请尝试其他时间范围')
+    elif 'unavailable' in statuses:
+        status = 'partial'
+        warnings.append('部分 Prometheus 指标查询失败，其余指标暂无数据' if not count else
+                        '部分 Prometheus 指标查询失败，仅展示已取得的数据')
+    elif 'partial' in statuses or 'no_data' in statuses:
+        status = 'partial'
         warnings.append('部分指标或时间段暂无数据，统计仅包含有效采样点')
-    if time_range == '7d':
+    else:
+        status = 'available'
+    if time_range == '7d' and count:
+        status = 'partial'
         warnings.append('保留时间和容量限制可能导致 7 天边界数据不完整')
-    status = 'unavailable' if not count else 'partial' if warnings else 'available'
     return {'resource': resource, 'time_range': time_range, 'step': step, 'source': 'prometheus',
             'collected_at': datetime.fromtimestamp(end, timezone.utc), 'status': status,
             'point_count': count, 'warnings': warnings, 'data': {'timestamps': times, 'series': series}}

@@ -12,7 +12,7 @@ export const listMemories = () => api.get('/agent/memories').then(r => r.data)
 export const updateMemory = (id, memory_value) => api.patch(`/agent/memories/${id}`, { memory_value }).then(r => r.data)
 export const deleteMemory = id => api.delete(`/agent/memories/${id}`)
 export const cancelRun = id => api.post(`/agent/runs/${id}/cancel`).then(r => r.data)
-export const getRun = id => api.get(`/agent/runs/${id}`).then(r => r.data)
+export const getRun = (id, signal) => api.get(`/agent/runs/${id}`, { signal }).then(r => r.data)
 export const decideOperation = (id, decision) => api.post(`/agent/operations/${id}/decision`, { decision }).then(r => r.data)
 export const operationAudits = params => api.get('/agent/operation-audits', { params }).then(r => r.data)
 export const adminOperationAudits = params => api.get('/admin/agent/operation-audits', { params }).then(r => r.data)
@@ -22,10 +22,11 @@ export const agentTrace = (id, cursor) => api.get(`/admin/agent/runs/${id}/trace
 export const agentTools = () => api.get('/admin/agent/tools').then(r => r.data)
 export const agentExecutions = params => api.get('/admin/agent/tool-executions', { params }).then(r => r.data)
 
-export async function chat(id, payload, onEvent) {
+export async function chat(id, payload, onEvent, signal) {
   const token = sessionStorage.getItem('mini-paas-token')
   const response = await fetch(`/api/agent/conversations/${encodeURIComponent(id)}/chat`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    signal,
     body: JSON.stringify(payload),
   })
   if (response.status === 401) {

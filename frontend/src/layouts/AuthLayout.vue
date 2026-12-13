@@ -64,7 +64,7 @@ const capabilities = [
   flex-direction: column;
   min-width: 0;
   padding: 40px clamp(36px, 6vw, 100px);
-  background: #f1f5fc;
+  background: var(--app-bg);
   border-right: 1px solid var(--border);
 }
 .auth-brand-top, .mobile-brand {
@@ -102,7 +102,7 @@ const capabilities = [
   display: flex;
   align-items: center;
   gap: 12px;
-  color: #42516a;
+  color: var(--el-text-color-regular);
   font-size: 14px;
 }
 .capability-icon {
@@ -110,10 +110,10 @@ const capabilities = [
   place-items: center;
   width: 36px;
   height: 36px;
-  border: 1px solid #d9e4f7;
-  border-radius: 9px;
-  background: #fff;
-  color: #4068b4;
+  border: 1px solid var(--border);
+  border-radius: var(--el-border-radius-base);
+  background: var(--surface);
+  color: var(--primary);
 }
 .capability-icon svg {
   width: 19px;

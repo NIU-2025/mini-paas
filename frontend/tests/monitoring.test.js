@@ -2,7 +2,34 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { effectScope, nextTick, ref } from 'vue'
 import { useSelection } from '../src/composables/useMonitoring.js'
-import { formatCpu, formatMemory, formatPercent, chartValue, sourceStatus, combinedStatus, latestSample, runningByNode, usageLabel } from '../src/utils/monitoring.js'
+import { formatCpu, formatMemory, formatPercent, chartValue, sourceStatus, trendSourceStatus, combinedStatus, latestSample, runningByNode, usageLabel } from '../src/utils/monitoring.js'
+
+test('empty trends distinguish a healthy query from an unqueried workspace and errors', () => {
+  const empty = { status: 'no_data', data: { series: {} } }
+  assert.equal(sourceStatus(trendSourceStatus(empty, false)), '正常')
+  assert.equal(trendSourceStatus({ status: 'no_data', data: null }, false), undefined)
+  assert.equal(trendSourceStatus(empty, true), 'unavailable')
+  assert.equal(trendSourceStatus({ status: 'unavailable' }, false), 'unavailable')
+  assert.equal(trendSourceStatus({ status: 'partial' }, false), 'partial')
+})
+
+test('trend refresh keeps samples on failure but clears them on a successful empty query', async () => {
+  const scope = effectScope()
+  let response = { status: 'available', point_count: 1 }
+  const selection = scope.run(() => useSelection(() => '1h', async () => ({ data: response }), { retain: true }))
+  await nextTick()
+  response = { status: 'unavailable', point_count: 0 }
+  selection.refresh()
+  await nextTick()
+  assert.equal(selection.failed.value, true)
+  assert.equal(selection.result.value.point_count, 1)
+  response = { status: 'no_data', point_count: 0 }
+  selection.refresh()
+  await nextTick()
+  assert.equal(selection.failed.value, false)
+  assert.equal(selection.result.value.point_count, 0)
+  scope.stop()
+})
 
 test('gauges keep zero, timestamps and gaps separate', () => {
   assert.deepEqual(latestSample([100, 160, 220], [25, 0, null]), { time: 160, value: 0, delayed: true })

@@ -104,11 +104,11 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
           </el-dropdown>
         </div>
       </header>
-      <div class="content-scroll">
+      <div class="content-scroll" :class="{ 'viewport-layout': route.meta.viewportLayout }">
         <div class="content-inner">
           <slot />
         </div>
-        <footer class="console-footer">
+        <footer v-if="!route.meta.viewportLayout" class="console-footer">
           <span>Mini-PaaS</span>
           <span>云工作空间管理平台</span>
         </footer>
@@ -334,6 +334,14 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
   margin: auto;
   padding: 24px clamp(20px,2.4vw,36px);
   min-height: calc(100% - 58px);
+}
+.viewport-layout {
+  overflow: hidden;
+}
+.viewport-layout .content-inner {
+  height: 100%;
+  min-height: 0;
+  padding-block: clamp(12px, 2.5dvh, 24px);
 }
 .console-footer {
   max-width: 1600px;

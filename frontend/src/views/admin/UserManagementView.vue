@@ -118,9 +118,3 @@ onMounted(load)
     </el-dialog>
   </main>
 </template>
-<style scoped>
-.table-pagination {
-  padding: 18px 24px;
-  overflow: auto;
-}
-</style>

@@ -75,14 +75,14 @@ const syncText = computed(() => props.quota.k8s_sync_status === 'synced' && prop
 .quota-track {
   height: 6px;
   border-radius: 8px;
-  background: #edf1f7;
+  background: var(--track);
   overflow: hidden;
   margin: 10px 0 7px;
 }
 .quota-track span {
   display: block;
   height: 100%;
-  background: #4b7ee5;
+  background: var(--primary);
   border-radius: 8px;
 }
 .quota-meta {

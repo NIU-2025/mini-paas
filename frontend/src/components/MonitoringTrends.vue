@@ -2,7 +2,7 @@
 import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { getTrend } from '../api/monitoring'
 import { useSelection } from '../composables/useMonitoring'
-import { chartValue, collectedAt, formatPercent, latestSample, sampleTime, sourceStatus } from '../utils/monitoring'
+import { chartValue, collectedAt, formatPercent, latestSample, sampleTime, sourceStatus, trendSourceStatus } from '../utils/monitoring'
 
 const MonitoringChart = defineAsyncComponent(() => import('./MonitoringChart.vue'))
 const props = defineProps({ scope: { type: String, required: true }, name: String })
@@ -16,7 +16,19 @@ const { result, loading, failed, refresh } = useSelection(
   { retain: true, interval: host.value ? 60000 : 0 }
 )
 defineExpose({ refresh, loading })
-watch([result, failed], () => emit('status', failed.value ? 'unavailable' : result.value?.status), { immediate: true })
+const status = computed(() => trendSourceStatus(result.value, failed.value))
+watch(status, value => emit('status', value), { immediate: true })
+const statusLabel = computed(() => {
+  if (failed.value) return '查询失败'
+  if (loading.value && !result.value) return '正在查询'
+  if (!status.value && result.value?.status === 'no_data') return '暂无实例'
+  return sourceStatus(status.value)
+})
+function emptyLabel(lines) {
+  if (status.value === 'unavailable' || lines.some(line => line.status === 'unavailable')) return '指标查询失败'
+  if (!status.value && result.value?.status === 'no_data') return '暂无实例'
+  return '当前时间范围内暂无数据'
+}
 
 const titles = { cpu: 'CPU', memory: '内存', disk: '根分区', read: '读取', write: '写入', receive: '接收', transmit: '发送', throttling: 'CPU 限流', restarts: '累计重启' }
 const colors = { cpu: '--primary', memory: '--chart-teal', disk: '--chart-purple', write: '--chart-teal', transmit: '--chart-teal' }
@@ -44,7 +56,7 @@ const cards = computed(() => {
       <slot name="controls">
         <div>
           <h2 class="section-title">资源趋势</h2>
-          <span class="monitor-note">Prometheus · {{ sourceStatus(result?.status) }} · {{ collectedAt(result?.collected_at) }}</span>
+          <span class="monitor-note">Prometheus · {{ statusLabel }}<template v-if="result?.collected_at"> · {{ collectedAt(result.collected_at) }}</template></span>
         </div>
       </slot>
       <div class="controls">
@@ -54,12 +66,13 @@ const cards = computed(() => {
         <el-button v-if="!host" text size="small" :loading="loading" @click="refresh">刷新趋势</el-button>
       </div>
     </header>
-    <el-alert v-if="failed" type="warning" :title="result ? '刷新失败，保留上次成功的趋势与采样值' : '趋势查询失败，请稍后重试'" :closable="false" />
-    <el-alert v-else-if="result?.warnings?.length" type="warning" :title="result.warnings.join('。')" :closable="false" />
+    <el-alert v-if="failed" type="warning" :title="result?.point_count ? '刷新失败，保留上次成功的趋势与采样值' : '趋势查询失败，请稍后重试'" :closable="false" />
+    <el-alert v-else-if="result?.warnings?.length" :type="result.status === 'no_data' ? 'info' : 'warning'"
+              :title="result.warnings.join('。')" :closable="false" />
     <slot name="summary" :samples="samples" :loading="loading && !result" />
     <div v-if="host" class="monitor-header">
       <h2 class="section-title">资源趋势</h2>
-      <span class="monitor-note">Prometheus · {{ name || '整个集群' }} · {{ result ? '查询截至 ' + collectedAt(result.collected_at) : loading ? '正在查询' : '暂无指标' }}</span>
+      <span class="monitor-note">Prometheus · {{ name || '整个集群' }} · {{ statusLabel }}<template v-if="result?.collected_at"> · 查询截至 {{ collectedAt(result.collected_at) }}</template></span>
     </div>
     <div class="trend-grid" :class="{ host }" :aria-busy="loading">
       <article v-for="(card, i) in cards" :key="card.title" class="monitor-panel" :class="{ main: i < 2 }">
@@ -67,16 +80,16 @@ const cards = computed(() => {
           <strong>{{ card.title }}</strong>
           <div v-if="card.available" class="legend">
             <span v-for="line in card.lines" :key="line.title" :style="{ '--line': 'var(' + line.color + ')' }"
-                  :title="sampleTime(line.sample)">
+                  :title="line.sample ? sampleTime(line.sample) : emptyLabel([line])">
               {{ card.lines.length > 1 ? line.title : '' }}
               <b v-if="line.sample">{{ host && line.unit === '%' ? formatPercent(line.sample.value) : chartValue(line.sample.value, line.unit) }}</b>
-              <b v-else>暂无指标</b>
+              <b v-else>{{ emptyLabel([line]) }}</b>
               <small v-if="line.sample?.delayed">延迟</small>
             </span>
           </div>
         </header>
         <MonitoringChart v-if="card.available" :times="result.data.timestamps" :lines="card.lines" :unit="card.unit" />
-        <div v-else class="missing"><el-skeleton v-if="loading" :rows="3" animated /><span v-else>暂无指标</span></div>
+        <div v-else class="missing"><el-skeleton v-if="loading" :rows="3" animated /><span v-else>{{ emptyLabel(card.lines) }}</span></div>
       </article>
     </div>
   </section>

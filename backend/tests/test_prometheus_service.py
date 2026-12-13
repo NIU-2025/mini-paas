@@ -25,6 +25,37 @@ class PrometheusTests(unittest.TestCase):
         self.assertNotIn('cpu="total"', pods['memory'][1])
 
     @patch.object(prom, '_range')
+    def test_empty_matrix_is_not_a_prometheus_failure(self, query):
+        query.return_value = ({}, False)
+        result = prom.history({'cpu': ('m', 'cpu')}, '1h', {'type': 'workspace'})
+        self.assertEqual(result['status'], 'no_data')
+        self.assertEqual(result['point_count'], 0)
+        self.assertEqual(result['data']['series']['cpu']['status'], 'no_data')
+        self.assertIn('暂无实例资源使用记录', result['warnings'][0])
+
+    @patch.object(prom, '_range', side_effect=TimeoutError)
+    def test_failed_query_is_not_empty_data(self, query):
+        result = prom.history({'cpu': ('%', 'cpu')}, '1h', {'type': 'cluster'})
+        self.assertEqual(result['status'], 'unavailable')
+        self.assertEqual(result['data']['series']['cpu']['status'], 'unavailable')
+        self.assertIn('查询失败', result['warnings'][0])
+
+    @patch.object(prom, '_range')
+    def test_empty_series_does_not_hide_another_query_failure(self, query):
+        query.side_effect = [({}, False), TimeoutError()]
+        result = prom.history({'cpu': ('m', 'cpu'), 'memory': ('MiB', 'memory')}, '1h', {})
+        self.assertEqual(result['point_count'], 0)
+        self.assertEqual(result['status'], 'partial')
+        self.assertIn('查询失败', result['warnings'][0])
+
+    @patch.object(prom, '_range')
+    def test_real_zeroes_are_samples(self, query):
+        query.side_effect = lambda expr, start, end, step: (dict.fromkeys(range(start, end + 1, step), 0), False)
+        result = prom.history({'cpu': ('m', 'cpu')}, '1h', {})
+        self.assertEqual(result['status'], 'available')
+        self.assertEqual(result['point_count'], 61)
+
+    @patch.object(prom, '_range')
     def test_missing_points_and_independent_failures(self, query):
         def sample(expr, start, end, step):
             if expr == 'fail':

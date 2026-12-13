@@ -3,6 +3,14 @@ export const formatCpu = value => missing(value) ? '暂无指标' : value >= 100
 export const formatMemory = value => missing(value) ? '暂无指标' : value >= 1024 ** 3 ? `${(value / 1024 ** 3).toFixed(2)} GiB` : `${(value / 1024 ** 2).toFixed(2)} MiB`
 export const formatPercent = value => missing(value) ? '--' : `${value.toFixed(1)}%`
 export const sourceStatus = status => ({ available: '正常', partial: '部分可用', unavailable: '不可用' }[status] || '暂无数据')
+
+// An empty matrix is a successful query. An empty workspace skips Prometheus entirely.
+export function trendSourceStatus(result, failed) {
+  if (failed) return 'unavailable'
+  if (result?.status === 'no_data') return result.data ? 'available' : undefined
+  return result?.status
+}
+
 export const collectedAt = value => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '暂无数据'
 export const chartValue = (value, unit) => {
   if (missing(value)) return '暂无数据'

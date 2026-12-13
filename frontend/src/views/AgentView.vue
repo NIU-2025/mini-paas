@@ -1,8 +1,10 @@
 <script setup>
-import { onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
+import ConversationList from '../components/ConversationList.vue'
+import { useMobileViewport } from '../composables/useMobileViewport'
 import * as agent from '../api/agent'
 
 const conversations = ref([]), current = ref(null), messages = ref([]), input = ref('')
@@ -11,7 +13,35 @@ const busy = ref(false), runId = ref(null), stage = ref(''), memories = ref([]),
 const pendingRequest = ref(null)
 const operationOpen = ref(false), operations = ref([]), operationPage = ref(1)
 const operationAction = ref(''), operationStatus = ref(''), approval = ref(null), deciding = ref(false), now = ref(Date.now())
-let timer, statusRequest = 0, checking = false
+const compact = useMobileViewport(1024)
+const historyOpen = ref(false)
+const creating = ref(false), loading = ref(false), loadingOlder = ref(false)
+const locked = computed(() => busy.value || creating.value || deciding.value)
+const composerDisabled = computed(() => locked.value || loading.value || !!runId.value)
+const messageList = ref(null), messageStack = ref(null)
+const lifetime = new AbortController()
+let timer, observer, statusController, selection = 0
+let followLatest = true
+
+watch(compact, () => { historyOpen.value = false })
+
+function trackScroll() {
+  const list = messageList.value
+  followLatest = list.scrollHeight - list.scrollTop - list.clientHeight < 48
+}
+
+function scrollToLatest() {
+  const list = messageList.value
+  if (list && followLatest) list.scrollTop = list.scrollHeight
+}
+
+function handleComposerKeydown(event) {
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  if (event.repeat || composerDisabled.value || !input.value.trim()) return
+  send(false)
+}
+
 const runLabels = { queued: '排队中', running: '执行中', preparing_approval: '准备确认', awaiting_approval: '等待确认', resume_pending: '等待恢复', succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' }
 const actionLabel = { create: '创建', start: '启动', stop: '停止', restart: '重启', delete: '删除' }
 const previewLabel = { instance_id: '实例 ID', name: '名称', image_id: '镜像 ID', image_ref: '镜像', cpu_millicores: 'CPU (m)', memory_mib: '内存 (MiB)', storage_gib: '磁盘 (GiB)', ssh_enabled: '启用 SSH' }
@@ -21,35 +51,82 @@ async function loadOperations() {
   try { operations.value = (await agent.operationAudits({ page: operationPage.value, page_size: 20, action: operationAction.value || undefined, status: operationStatus.value || undefined })).items; operationOpen.value = true }
   catch { ElMessage.error('无法加载操作记录') }
 }
+const messageKey = (message, index) => message.sequence_no ?? 'pending-' + index
 const html = text => DOMPurify.sanitize(marked.parse(text || '', { breaks: true }))
 async function refresh() { conversations.value = await agent.listConversations() }
-async function select(item) {
-  if (busy.value) return
-  statusRequest++
+function resetConversation(item) {
+  selection++
+  cancelStatusCheck()
+  historyOpen.value = false
+  loadingOlder.value = false
+  loading.value = false
   pendingRequest.value = null
   approval.value = null
-  runId.value = item.active_run_id || null
+  runId.value = item?.active_run_id || null
   stage.value = ''
   current.value = item
-  const loaded = await agent.listMessages(item.id)
-  if (current.value?.id !== item.id) return
-  messages.value = loaded
-  hasOlder.value = messages.value.length === 100
-  if (runId.value) await checkRun()
+  messages.value = []
+  hasOlder.value = false
+  followLatest = true
 }
+
+async function select(item) {
+  if (locked.value) return
+  resetConversation(item)
+  const request = selection
+  loading.value = true
+  try {
+    const loaded = await agent.listMessages(item.id)
+    if (request !== selection) return
+    messages.value = loaded
+    hasOlder.value = loaded.length === 100
+    await nextTick()
+    scrollToLatest()
+    if (runId.value) await checkRun()
+  } catch {
+    if (request === selection) ElMessage.error('无法加载对话，请重试')
+  } finally {
+    if (request === selection) loading.value = false
+  }
+}
+
 async function loadOlder() {
   const before = messages.value[0]?.sequence_no
-  if (!before || !current.value) return
-  const conversationId = current.value.id
-  const older = await agent.listMessages(conversationId, before)
-  if (current.value?.id !== conversationId) return
-  messages.value = [...older, ...messages.value]
-  hasOlder.value = older.length === 100
+  if (!before || !current.value || loadingOlder.value) return
+  const request = selection
+  loadingOlder.value = true
+  try {
+    const older = await agent.listMessages(current.value.id, before)
+    if (request !== selection || messages.value[0]?.sequence_no !== before) return
+    // Anchor the first visible batch even when the load button disappears.
+    const list = messageList.value
+    const first = messageStack.value.firstElementChild
+    const top = first.getBoundingClientRect().top
+    followLatest = false
+    messages.value = [...older, ...messages.value]
+    hasOlder.value = older.length === 100
+    await nextTick()
+    if (request !== selection) return
+    list.scrollTop += messageStack.value.children[older.length].getBoundingClientRect().top - top
+    trackScroll()
+  } catch {
+    if (request === selection) ElMessage.error('无法加载更早消息')
+  } finally {
+    if (request === selection) loadingOlder.value = false
+  }
 }
+
 async function create() {
-  if (busy.value) return
-  const item = await agent.createConversation('新对话')
-  await refresh(); await select(item)
+  if (locked.value) return
+  creating.value = true
+  try {
+    const item = await agent.createConversation('新对话')
+    if (lifetime.signal.aborted) return
+    resetConversation(item)
+    await refresh()
+  } finally {
+    creating.value = false
+  }
 }
 async function rename(item) {
   const { value } = await ElMessageBox.prompt('输入新标题', '修改标题', { inputValue: item.title, inputValidator: v => !!v?.trim() })
@@ -59,7 +136,7 @@ async function rename(item) {
 async function remove(item) {
   await ElMessageBox.confirm('删除后聊天记录将被清除。', '删除对话', { type: 'warning' })
   await agent.deleteConversation(item.id)
-  if (current.value?.id === item.id) { current.value = null; messages.value = []; hasOlder.value = false; runId.value = null; approval.value = null; stage.value = '' }
+  if (current.value?.id === item.id) resetConversation(null)
   await refresh()
 }
 function requestId() {
@@ -70,11 +147,14 @@ function requestId() {
 }
 async function send(retry = false) {
   const text = retry ? pendingRequest.value?.message : input.value.trim()
-  if (!text || busy.value) return
+  if (!text || composerDisabled.value) return
   try {
     if (!current.value) await create()
+    if (lifetime.signal.aborted || composerDisabled.value) return
+    followLatest = true
     const id = current.value.id
     if (!retry) messages.value.push({ role: 'user', content: text }, { role: 'assistant', content: '' })
+    nextTick(scrollToLatest)
     const answer = messages.value[messages.value.length - 1]
     if (retry) answer.content = ''
     input.value = ''; busy.value = true; runId.value = null; stage.value = '正在连接'
@@ -92,44 +172,66 @@ async function send(retry = false) {
       if (event === 'error') { terminalEvent = true; stage.value = data.message; runId.value = null; pendingRequest.value = null; ElMessage.error(data.message) }
       if (event === 'approval_required') { terminalEvent = true; approval.value = data; runId.value = data.run_id; pendingRequest.value = null; stage.value = '等待确认' }
       if (event === 'existing_run') { existingRun = true; runId.value = data.run_id; stage.value = `任务状态：${data.status}` }
-    })
+    }, lifetime.signal)
+    if (lifetime.signal.aborted) return
     if (existingRun) await checkRun()
     else if (!terminalEvent) stage.value = '连接已中断，任务可能仍在执行，请查询状态或重试请求'
     await refresh()
-  } catch (error) { stage.value = '连接中断，任务可能仍在执行，请刷新对话或查询状态'; ElMessage.error(error.message || '请求失败') }
+  } catch (error) {
+    if (lifetime.signal.aborted) return
+    stage.value = '连接中断，任务可能仍在执行，请刷新对话或查询状态'
+    ElMessage.error(error.message || '请求失败')
+  }
   finally { busy.value = false }
 }
 async function stop() {
   if (!runId.value) return
-  await agent.cancelRun(runId.value); stage.value = '已请求停止，正在等待当前操作结束'
+  const id = runId.value
+  await agent.cancelRun(id)
+  if (runId.value === id) stage.value = '已请求停止，正在等待当前操作结束'
 }
+
+function cancelStatusCheck() {
+  statusController?.abort()
+  statusController = null
+}
+
 async function checkRun() {
-  if (!runId.value || !current.value || checking) return
-  checking = true
+  if (!runId.value || !current.value || statusController || lifetime.signal.aborted) return
+  const controller = new AbortController()
+  statusController = controller
+  const id = runId.value, conversationId = current.value.id
   try {
-  const id = runId.value, conversationId = current.value.id, request = statusRequest
-  const run = await agent.getRun(id)
-  if (request !== statusRequest || runId.value !== id || current.value?.id !== conversationId) return
-  stage.value = `任务状态：${runLabels[run.status] || run.status}`
-  approval.value = run.status === 'awaiting_approval' && run.operation?.approval_status === 'pending' ? run.operation : null
-  if (!['queued', 'running', 'preparing_approval', 'awaiting_approval', 'resume_pending'].includes(run.status)) {
-    runId.value = null; pendingRequest.value = null; approval.value = null
-    const loaded = await agent.listMessages(conversationId)
-    if (current.value?.id !== conversationId) return
-    messages.value = loaded
-    hasOlder.value = messages.value.length === 100
-    await refresh()
+    const run = await agent.getRun(id, controller.signal)
+    if (controller.signal.aborted || runId.value !== id) return
+    stage.value = `任务状态：${runLabels[run.status] || run.status}`
+    approval.value = run.status === 'awaiting_approval' && run.operation?.approval_status === 'pending' ? run.operation : null
+    if (!['queued', 'running', 'preparing_approval', 'awaiting_approval', 'resume_pending'].includes(run.status)) {
+      const loaded = await agent.listMessages(conversationId)
+      if (controller.signal.aborted || runId.value !== id) return
+      runId.value = null
+      pendingRequest.value = null
+      // Keep any pages the user opened while this task was running.
+      const previous = loaded.length === 100
+        ? messages.value.filter(message => message.sequence_no < loaded[0].sequence_no)
+        : []
+      messages.value = [...previous, ...loaded]
+      if (!previous.length) hasOlder.value = loaded.length === 100
+      await refresh()
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) throw error
+  } finally {
+    if (statusController === controller) statusController = null
   }
-  } finally { checking = false }
 }
 async function decide(decision) {
   if (!approval.value || deciding.value || remaining(approval.value.expires_at) <= 0) return
   deciding.value = true
-  statusRequest++
+  cancelStatusCheck()
   const operationId = approval.value.operation_id, conversationId = current.value?.id
   try {
     await agent.decideOperation(operationId, decision)
-    statusRequest++
     if (current.value?.id !== conversationId) return
     approval.value = null; stage.value = '决定已提交，正在恢复任务'
     await checkRun()
@@ -147,51 +249,102 @@ async function removeMemory(item) {
   await ElMessageBox.confirm('删除后该记忆不会再次用于对话。', '删除记忆', { type: 'warning' })
   await agent.deleteMemory(item.id); memories.value = await agent.listMemories()
 }
-onMounted(async () => { try { await refresh() } catch { ElMessage.error('无法加载对话') }; timer = setInterval(() => { now.value = Date.now(); if (!busy.value && runId.value) checkRun().catch(() => {}) }, 3000) })
-onUnmounted(() => clearInterval(timer))
+onMounted(() => {
+  observer = new ResizeObserver(scrollToLatest)
+  observer.observe(messageStack.value)
+  observer.observe(messageList.value)
+  refresh().catch(() => ElMessage.error('无法加载对话'))
+  timer = setInterval(() => {
+    now.value = Date.now()
+    if (!locked.value && !loading.value && runId.value) checkRun().catch(() => {})
+  }, 3000)
+})
+onUnmounted(() => {
+  selection++
+  clearInterval(timer)
+  observer.disconnect()
+  cancelStatusCheck()
+  lifetime.abort()
+})
 </script>
 <template>
-  <main>
-    <div class="page-heading"><div><h1>AI 助手</h1><p>通过自然语言查询工作空间和平台状态。</p></div><div><el-button @click="operationPage=1; loadOperations()">操作记录</el-button><el-button @click="openMemories">管理记忆</el-button></div></div>
+  <main class="agent-page">
+    <div class="page-heading">
+      <div>
+        <h1>AI 助手</h1>
+        <p>通过自然语言查询工作空间和平台状态。</p>
+      </div>
+      <div class="page-actions">
+        <el-button v-if="compact" plain type="primary" @click="historyOpen = true">会话列表</el-button>
+        <el-button @click="operationPage = 1; loadOperations()">操作记录</el-button>
+        <el-button @click="openMemories">管理记忆</el-button>
+      </div>
+    </div>
     <div class="agent-layout">
-      <aside class="panel conversations">
-        <el-button type="primary" :disabled="busy" @click="create">新建对话</el-button>
-        <div v-for="item in conversations" :key="item.id" class="conversation" :class="{selected: current?.id === item.id}">
-          <button class="conversation-title" :disabled="busy" @click="select(item)">{{ item.title }}</button>
-          <el-dropdown trigger="click" :disabled="busy"><button class="more" aria-label="对话操作">⋯</button><template #dropdown><el-dropdown-menu>
-            <el-dropdown-item @click="rename(item)">重命名</el-dropdown-item><el-dropdown-item @click="remove(item)">删除</el-dropdown-item>
-          </el-dropdown-menu></template></el-dropdown>
-        </div>
+      <el-drawer v-if="compact" v-model="historyOpen" title="会话列表" direction="ltr" size="320px" append-to-body>
+        <ConversationList :conversations="conversations" :selected-id="current?.id" :disabled="locked"
+                          @create="create" @select="select" @rename="rename" @remove="remove" />
+      </el-drawer>
+      <aside v-else class="surface-panel history" aria-label="会话列表">
+        <ConversationList :conversations="conversations" :selected-id="current?.id" :disabled="locked"
+                          @create="create" @select="select" @rename="rename" @remove="remove" />
       </aside>
-      <section class="panel chat" aria-label="助手对话">
-        <div class="message-list" aria-live="polite">
-          <el-button v-if="hasOlder" text @click="loadOlder">加载更早消息</el-button>
-          <div v-if="!messages.length" class="empty">询问实例、资源配额或集群状态。</div>
-          <article v-for="(message, index) in messages" :key="index" class="message" :class="message.role">
-            <strong>{{ message.role === 'user' ? '我' : 'AI 助手' }}</strong>
-            <div class="message-content" v-html="html(message.content)"></div>
-          </article>
+
+      <section class="surface-panel chat" aria-label="助手对话">
+        <div ref="messageList" class="message-list" aria-live="polite" @scroll="trackScroll">
+          <el-button v-if="hasOlder" class="load-older" text :loading="loadingOlder" @click="loadOlder">加载更早消息</el-button>
+          <div v-if="!messages.length" class="empty">
+            <span v-if="loading">正在加载对话…</span>
+            <template v-else>
+              <strong>有什么可以帮你？</strong>
+              <span>询问实例、资源配额或集群状态。</span>
+            </template>
+          </div>
+          <div ref="messageStack" class="message-stack">
+            <article v-for="(message, index) in messages" :key="messageKey(message, index)"
+                     v-memo="[message.role, message.content]" class="message" :class="message.role">
+              <strong>{{ message.role === 'user' ? '我' : 'AI 助手' }}</strong>
+              <div class="message-content" v-html="html(message.content)"></div>
+            </article>
+          </div>
         </div>
+
         <div v-if="approval" class="approval-card" role="region" aria-label="操作确认">
-          <strong>请确认操作：{{ actionLabel[approval.action_type] || approval.action_type }}</strong>
-          <p>实例：{{ approval.resource_name }}　工作空间：{{ approval.namespace }}</p>
-          <dl v-if="approval.preview"><template v-for="(value, key) in approval.preview" :key="key"><template v-if="previewLabel[key]"><dt>{{ previewLabel[key] }}</dt><dd>{{ typeof value === 'boolean' ? (value ? '是' : '否') : value }}</dd></template></template></dl>
-          <p v-if="approval.preview?.image">镜像：{{ approval.preview.image.display_name || approval.preview.image.image_id }}（{{ approval.preview.image.image_ref }}）；支持 SSH：{{ approval.preview.image.ssh_supported ? '是' : '否' }}</p>
-          <p v-if="approval.action_type === 'delete'">删除将清理实例工作空间及持久化数据。</p>
-          <p v-if="remaining(approval.expires_at) > 0">有效期剩余：{{ remaining(approval.expires_at) }} 秒</p><p v-else>该申请已到期，正在等待状态更新。</p>
-          <el-button type="primary" :loading="deciding" :disabled="remaining(approval.expires_at) <= 0" @click="decide('approved')">确认</el-button>
-          <el-button :disabled="deciding || remaining(approval.expires_at) <= 0" @click="decide('rejected')">拒绝</el-button>
+          <div class="approval-details">
+            <strong>请确认操作：{{ actionLabel[approval.action_type] || approval.action_type }}</strong>
+            <p>实例：{{ approval.resource_name }}　工作空间：{{ approval.namespace }}</p>
+            <dl v-if="approval.preview"><template v-for="(value, key) in approval.preview" :key="key"><template v-if="previewLabel[key]"><dt>{{ previewLabel[key] }}</dt><dd>{{ typeof value === 'boolean' ? (value ? '是' : '否') : value }}</dd></template></template></dl>
+            <p v-if="approval.preview?.image">镜像：{{ approval.preview.image.display_name || approval.preview.image.image_id }}（{{ approval.preview.image.image_ref }}）；支持 SSH：{{ approval.preview.image.ssh_supported ? '是' : '否' }}</p>
+            <p v-if="approval.action_type === 'delete'">删除将清理实例工作空间及持久化数据。</p>
+          </div>
+          <div class="approval-actions">
+            <span v-if="remaining(approval.expires_at) > 0">剩余 {{ remaining(approval.expires_at) }} 秒</span>
+            <span v-else>申请已到期，等待更新</span>
+            <el-button type="primary" :loading="deciding" :disabled="remaining(approval.expires_at) <= 0" @click="decide('approved')">确认</el-button>
+            <el-button :disabled="deciding || remaining(approval.expires_at) <= 0" @click="decide('rejected')">拒绝</el-button>
+          </div>
         </div>
-        <div class="chat-input"><div v-if="stage" class="stage">{{ stage }}</div>
-          <el-input v-model="input" type="textarea" :rows="3" maxlength="16000" placeholder="输入问题" :disabled="busy || !!runId" @keydown.ctrl.enter.prevent="send(false)" />
-          <div class="actions"><span>Ctrl + Enter 发送</span><div><el-button v-if="!busy && runId" @click="checkRun">查询状态</el-button><el-button v-if="busy || runId" :disabled="!runId" @click="stop">停止生成</el-button><el-button v-if="!busy && pendingRequest && !runId" @click="send(true)">重试请求</el-button><el-button v-if="!busy" type="primary" :disabled="!!runId || !input.trim()" @click="send(false)">发送</el-button></div></div>
+
+        <div class="chat-input">
+          <div v-if="stage" class="stage" role="status" :title="stage">{{ stage }}</div>
+          <el-input v-model="input" type="textarea" :rows="2" resize="none" maxlength="16000" placeholder="输入问题"
+                    :disabled="composerDisabled" @keydown="handleComposerKeydown" />
+          <div class="actions">
+            <span>Enter 发送 · Shift + Enter 换行</span>
+            <div class="page-actions">
+              <el-button v-if="!busy && runId" :disabled="deciding" @click="checkRun">查询状态</el-button>
+              <el-button v-if="busy || runId" :disabled="!runId || deciding" @click="stop">停止生成</el-button>
+              <el-button v-if="!busy && pendingRequest && !runId" @click="send(true)">重试请求</el-button>
+              <el-button v-if="!busy" type="primary" :disabled="composerDisabled || !input.trim()" @click="send(false)">发送</el-button>
+            </div>
+          </div>
         </div>
       </section>
     </div>
     <el-dialog v-model="operationOpen" title="我的操作记录" width="min(900px, 92vw)">
       <div class="operation-filters"><el-input v-model="operationAction" placeholder="操作类型" clearable/><el-input v-model="operationStatus" placeholder="执行状态" clearable/><el-button @click="operationPage=1; loadOperations()">筛选</el-button></div>
       <el-table :data="operations" empty-text="暂无操作"><el-table-column prop="action_type" label="操作"/><el-table-column prop="resource_name" label="实例"/><el-table-column prop="source" label="来源"/><el-table-column prop="approval_status" label="审批"/><el-table-column prop="execution_status" label="执行状态"/><el-table-column prop="created_at" label="时间" min-width="160"/></el-table>
-      <el-button :disabled="operationPage <= 1" @click="operationPage--; loadOperations()">上一页</el-button><span> 第 {{ operationPage }} 页 </span><el-button :disabled="operations.length < 20" @click="operationPage++; loadOperations()">下一页</el-button>
+      <template #footer><el-button :disabled="operationPage <= 1" @click="operationPage--; loadOperations()">上一页</el-button><span> 第 {{ operationPage }} 页 </span><el-button :disabled="operations.length < 20" @click="operationPage++; loadOperations()">下一页</el-button></template>
     </el-dialog>
     <el-dialog v-model="memoryOpen" title="我的记忆" width="min(700px, 92vw)">
       <p>记忆只用于改善回答，不决定访问权限。</p>
@@ -200,5 +353,157 @@ onUnmounted(() => clearInterval(timer))
   </main>
 </template>
 <style scoped>
-.approval-card{margin:0 24px 16px;padding:16px;border:1px solid #e6a23c;border-radius:8px;background:#fdf6ec}.approval-card dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 12px}.approval-card dd{margin:0;overflow-wrap:anywhere}.operation-filters{display:flex;gap:10px;margin-bottom:16px}.agent-layout{display:grid;grid-template-columns:230px minmax(0,1fr);gap:16px;min-height:600px}.panel{background:white;border:1px solid var(--border);border-radius:10px}.conversations{padding:16px}.conversations>.el-button{width:100%;margin-bottom:15px}.conversation{display:flex;align-items:center;border-radius:7px}.conversation.selected{background:#edf3ff}.conversation-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;text-align:left;border:0;background:none;padding:12px;cursor:pointer;color:var(--text-primary)}.more{border:0;background:none;padding:8px;cursor:pointer}.chat{display:flex;flex-direction:column;min-width:0}.message-list{flex:1;min-height:400px;max-height:65vh;overflow:auto;padding:24px}.empty{color:var(--text-secondary);text-align:center;margin:100px 0}.message{padding:12px 16px;margin:12px 0;border-radius:9px;background:#f6f8fb;overflow-wrap:anywhere}.message.user{background:#edf3ff}.message strong{font-size:12px}.message-content{font-size:14px;line-height:1.7}.message-content :deep(pre){overflow:auto;padding:12px;background:#edf0f5;border-radius:5px}.chat-input{border-top:1px solid var(--border);padding:16px}.actions{display:flex;align-items:center;justify-content:space-between;margin-top:10px;color:var(--text-secondary);font-size:12px}.stage{font-size:12px;color:var(--text-secondary);margin-bottom:8px}@media(max-width:767px){.approval-card{margin:0 24px 16px;padding:16px;border:1px solid #e6a23c;border-radius:8px;background:#fdf6ec}.approval-card dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 12px}.approval-card dd{margin:0;overflow-wrap:anywhere}.operation-filters{display:flex;gap:10px;margin-bottom:16px}.agent-layout{grid-template-columns:1fr}.conversations{max-height:180px;overflow:auto}.message-list{min-height:300px}}
+.agent-page, .chat {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.agent-page { height: 100%; }
+.page-heading { flex: none; }
+.agent-layout {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: clamp(220px, 18vw, 280px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: var(--panel-gap);
+}
+.history { padding: var(--panel-gap); min-height: 0; }
+.message-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  padding: var(--panel-padding);
+}
+.load-older { display: flex; margin: 0 auto var(--panel-gap); }
+.empty {
+  display: grid;
+  align-content: center;
+  text-align: center;
+  gap: 8px;
+  height: 100%;
+  color: var(--text-secondary);
+}
+.empty strong { font-size: 18px; color: var(--text-primary); }
+.message-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--panel-gap);
+}
+.message {
+  align-self: flex-start;
+  max-width: 94%;
+  padding: 12px 16px;
+  border-radius: var(--panel-radius);
+  background: var(--surface-muted);
+  overflow-wrap: anywhere;
+}
+.message.user { align-self: flex-end; max-width: 85%; background: var(--primary-soft); }
+.message > strong { font-size: 12px; color: var(--primary); }
+.user > strong { color: var(--text-secondary); }
+.message-content { margin-top: 5px; line-height: 1.75; }
+.message-content :deep(:first-child) { margin-top: 0; }
+.message-content :deep(:last-child) { margin-bottom: 0; }
+.message-content :deep(:is(h1,h2,h3,h4,h5,h6)) { margin: 1em 0 .5em; font-size: 1.1em; line-height: 1.5; }
+.message-content :deep(h1) { font-size: 1.3em; }
+.message-content :deep(:is(ul,ol)) { padding-inline-start: 1.6em; }
+.message-content :deep(p) { margin: .6em 0; }
+.message-content :deep(img) { max-width: 100%; height: auto; }
+.message-content :deep(pre), .message-content :deep(table) {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  font-size: 13px;
+}
+.message-content :deep(pre) {
+  padding: 12px;
+  background: var(--track);
+  border-radius: var(--el-border-radius-base);
+}
+.message-content :deep(table) { border-collapse: collapse; }
+.message-content :deep(:is(th,td)) {
+  border: 1px solid var(--border);
+  text-align: left;
+  padding: 6px 10px;
+  min-width: 6em;
+}
+.message-content :deep(th) { background: var(--track); }
+.approval-card {
+  display: flex;
+  flex-direction: column;
+  max-height: 36%;
+  min-height: 0;
+  margin: 0 var(--panel-gap) var(--panel-gap);
+  padding: 12px;
+  background: var(--warning-soft);
+  border: 1px solid var(--el-color-warning-light-7);
+  border-radius: var(--panel-radius);
+  font-size: 13px;
+}
+.approval-details { overflow: auto; overflow-wrap: anywhere; line-height: 1.6; }
+.approval-details p, .approval-details dl { margin: 6px 0 0; }
+.approval-details dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; }
+.approval-details dt { color: var(--text-secondary); }
+.approval-details dd { margin: 0; }
+.approval-actions, .actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.approval-actions span, .actions span { margin-right: auto; }
+.approval-actions .el-button + .el-button { margin-left: 0; }
+.chat-input {
+  flex: none;
+  padding: var(--panel-gap) var(--panel-padding);
+  border-top: 1px solid var(--border);
+}
+.stage {
+  width: fit-content;
+  max-width: 100%;
+  border-radius: 6px;
+  color: var(--primary);
+  background: var(--primary-soft);
+  padding: 4px 9px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.chat-input :deep(.el-textarea__inner) { padding: 10px 12px; }
+.actions { flex-wrap: wrap; }
+.actions .page-actions { margin-left: auto; justify-content: flex-end; }
+.operation-filters { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: var(--panel-gap); }
+.operation-filters .el-input { flex: 1 1 120px; }
+@media (max-width: 1024px) {
+  .agent-layout { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 767px), (max-height: 600px) {
+  .page-heading { gap: 10px; margin-bottom: 12px; }
+  .page-heading p { display: none; }
+  .page-actions .el-button:not(.is-link,.is-text), .approval-actions .el-button {
+    padding-inline: 10px;
+    min-height: 32px;
+    font-size: 13px;
+  }
+  .message { max-width: 100%; padding: 10px 12px; }
+  .approval-card { margin: 0 8px 8px; padding: 8px; }
+  .chat-input { padding: 10px; }
+}
+@media (max-height: 540px) {
+  .page-heading { flex-direction: row; align-items: center; flex-wrap: wrap; }
+  .page-heading h1 { font-size: 18px; }
+  .chat-input { padding-block: 5px; }
+  .chat-input :deep(.el-textarea__inner) { height: 34px; padding-block: 5px; }
+  .actions, .approval-actions { margin-top: 4px; }
+  .stage { margin-bottom: 4px; }
+  .approval-card { max-height: 48%; }
+}
 </style>

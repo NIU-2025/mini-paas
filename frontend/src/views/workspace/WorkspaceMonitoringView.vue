@@ -125,7 +125,7 @@ const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspac
   display: inline-block;
   width: 6px;
   height: 6px;
-  background: #79a08d;
+  background: var(--success);
   border-radius: 50%;
   margin-right: 7px;
 }
@@ -137,9 +137,9 @@ const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspac
 
 .monitor-grid {
   display: grid;
-  grid-template-columns: 1.4fr 1fr;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
   gap: var(--panel-gap);
-  margin-top: 16px;
+  margin-top: var(--panel-gap);
 }
 .panel-heading h2 {
   font-size: 16px;
@@ -156,7 +156,7 @@ const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspac
   gap: 10px;
   align-items: center;
   padding: 20px 0;
-  border-bottom: 1px solid #edf1f5;
+  border-bottom: 1px solid var(--border);
 }
 .metrics-row:last-of-type {
   border-bottom: 0;
@@ -176,7 +176,7 @@ const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspac
   margin-top: 7px;
 }
 .estimate {
-  color: #9b782c;
+  color: var(--warning);
   font-size: 12px;
 }
 dl {
@@ -199,14 +199,14 @@ dd {
 }
 .panel-link {
   display: block;
-  border-top: 1px solid #edf1f5;
+  border-top: 1px solid var(--border);
   padding-top: 15px;
   text-decoration: none;
   font-size: 12px;
   font-weight: 600;
 }
 .pods-panel {
-  margin-top: 16px;
+  margin-top: var(--panel-gap);
 }
 @media(max-width:1000px) {
   .monitor-stats {

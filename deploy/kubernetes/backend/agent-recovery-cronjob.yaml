@@ -2,7 +2,7 @@ apiVersion: batch/v1
 kind: CronJob
 metadata: {name: mini-paas-agent-recovery, namespace: niu-service}
 spec:
-  schedule: '* * * * *'
+  schedule: '*/30 * * * *'
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 60
   successfulJobsHistoryLimit: 1

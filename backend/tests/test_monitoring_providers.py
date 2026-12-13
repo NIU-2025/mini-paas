@@ -45,6 +45,16 @@ class ProviderTests(unittest.TestCase):
             service.workspace_pod(db, Obj(id=1, namespace_name='alice'), 'mp-1', 'logs')
         core.read_namespaced_pod_log.assert_not_called()
 
+    @patch.object(service.prom, 'history')
+    def test_empty_workspace_skips_prometheus(self, history):
+        db = MagicMock()
+        db.scalars.return_value.all.return_value = []
+        result = service.workspace_history(db, Obj(id=1, namespace_name='alice'), '1h')
+        self.assertEqual(result['status'], 'no_data')
+        self.assertIsNone(result['data'])
+        self.assertEqual(result['point_count'], 0)
+        history.assert_not_called()
+
     @patch.object(service.prom, 'targets', side_effect=TimeoutError)
     def test_prometheus_failure_not_zero(self, targets):
         result = service.targets_health()
