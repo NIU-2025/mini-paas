@@ -4,7 +4,7 @@ from pathlib import Path
 
 def load_prompt(*, include_write=False, directory=None):
     directory = Path(directory) if directory else Path(__file__).parent / 'templates'
-    names = ['system.md', 'kubernetes_readonly.md']
+    names = ['system.md', 'kubernetes_readonly.md', 'monitoring_diagnosis.md']
     if include_write:
         names.append('kubernetes_write.md')
     names.append('response_format.md')

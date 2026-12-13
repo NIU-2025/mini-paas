@@ -1,5 +1,5 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field
+from pydantic import AnyHttpUrl, Field
 from sqlalchemy import URL
 
 
@@ -70,6 +70,12 @@ class Settings(BaseSettings):
     langfuse_project_id: str = ''
     usd_to_cny_rate: float = Field(default=6.67, gt=0, allow_inf_nan=False)
     agent_max_tool_calls: int = 10
+    agent_max_parallel_read_tools: int = Field(default=3, ge=1, le=3)
+    prometheus_base_url: AnyHttpUrl = 'http://monitoring-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090'
+    prometheus_timeout_seconds: int = Field(default=5, ge=1, le=30)
+    prometheus_query_cache_ttl_seconds: int = Field(default=20, ge=0, le=300)
+    prometheus_max_range_days: int = Field(default=7, ge=1, le=7)
+    prometheus_max_points: int = Field(default=600, ge=2, le=600)
     agent_max_iterations: int = 8
     agent_run_timeout_seconds: int = 120
     agent_tool_timeout_seconds: int = 15

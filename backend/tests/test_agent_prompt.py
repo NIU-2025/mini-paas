@@ -12,11 +12,13 @@ class PromptTests(unittest.TestCase):
     def test_write_template_is_loaded_only_when_requested_and_changes_version(self):
         with TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            for name in ('system.md', 'kubernetes_readonly.md', 'kubernetes_write.md', 'response_format.md'):
+            for name in ('system.md', 'kubernetes_readonly.md', 'monitoring_diagnosis.md', 'kubernetes_write.md', 'response_format.md'):
                 (directory / name).write_text(name, encoding='utf-8')
             readonly, readonly_version = load_prompt(directory=directory)
             write, write_version = load_prompt(directory=directory, include_write=True)
             self.assertNotIn('kubernetes_write.md', readonly)
+            self.assertIn('monitoring_diagnosis.md', readonly)
+            self.assertLess(write.index('monitoring_diagnosis.md'), write.index('kubernetes_write.md'))
             self.assertIn('kubernetes_write.md', write)
             self.assertNotEqual(readonly_version, write_version)
             (directory / 'kubernetes_write.md').write_text('', encoding='utf-8')
@@ -30,12 +32,12 @@ class PromptTests(unittest.TestCase):
 
     def test_prompt_covers_scope_permissions_and_kubernetes_evidence(self):
         prompt, _ = load_prompt()
-        for phrase in ('集群级', '节点级', 'Namespace 级', '用户级', '实例级',
-                       '不得通过查询更小范围', 'FORBIDDEN', 'UNKNOWN_TOOL',
-                       'INVALID_ARGUMENTS', 'TOOL_ERROR', 'TOOL_TIMEOUT',
-                       '不能证明其所在 Node', '不得把缺失值当成 0'):
+        for phrase in ('集群、节点、Namespace 和 Pod', '本人实例', '普通用户缺少该权限',
+                       '不得绕过工具权限', '权限拒绝、资源不存在、无效参数',
+                       '日志和 Events 只作为故障证据', 'Running 不必然意味着 Ready',
+                       '不得将 null 或缺失字段解释为 0', '不得自行构造 PromQL'):
             with self.subTest(phrase=phrase):
-                self.assertIn(phrase, prompt)
+                self.assertTrue(phrase in prompt, phrase)
 
     def test_permission_context_uses_actual_user_and_admin_tools(self):
         registry = build_registry()

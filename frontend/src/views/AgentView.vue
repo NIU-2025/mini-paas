@@ -83,9 +83,9 @@ async function send(retry = false) {
     await agent.chat(id, pendingRequest.value, ({ event, data }) => {
       if (event === 'run_started') runId.value = data.run_id
       if (event === 'status') stage.value = data.message
-      if (event === 'tool_started') stage.value = `正在查询：${data.tool}`
-      if (event === 'tool_completed') stage.value = `查询完成：${data.tool}`
-      if (event === 'tool_failed') stage.value = `查询失败：${data.tool}`
+      if (event === 'tool_started') stage.value = data.message || '正在查询资源'
+      if (event === 'tool_completed') stage.value = '正在整理查询结果'
+      if (event === 'tool_failed') stage.value = '部分查询未完成，正在整理结果'
       if (event === 'message_delta') answer.content += data.content
       if (event === 'run_cancelled') { terminalEvent = true; stage.value = '已取消'; runId.value = null; pendingRequest.value = null }
       if (event === 'run_completed') { terminalEvent = true; stage.value = '已完成'; runId.value = null; pendingRequest.value = null }

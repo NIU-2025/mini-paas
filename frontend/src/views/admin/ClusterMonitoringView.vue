@@ -1,12 +1,26 @@
 <script setup>
 import { onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { getAdminMonitoringOverview, getAdminNodeDetail, getAdminNamespacePods } from '../../api/monitoring'
+import MonitoringTrends from '../../components/MonitoringTrends.vue'
+import MonitoringEvidence from '../../components/MonitoringEvidence.vue'
+import MonitoringIssues from '../../components/MonitoringIssues.vue'
+import { getDisks, getComponents, getTargets, getAdminMonitoringOverview, getAdminNodeDetail, getAdminNamespacePods } from '../../api/monitoring'
 import { useMonitoring } from '../../composables/useMonitoring'
-import { formatCpu, formatMemory, formatPercent } from '../../utils/monitoring'
+import { formatCpu, formatMemory, formatPercent, collectedAt, sourceStatus } from '../../utils/monitoring'
 import MonitoringPods from '../../components/MonitoringPods.vue'
 import { checkLive, checkReady } from '../../api/health'
 const { data, loading, error, lastSuccess, refresh } = useMonitoring(getAdminMonitoringOverview)
+const trends = ref(null)
+const { data: targets, error: targetsFailed, refresh: loadTargets } = useMonitoring(getTargets)
+const { data: components, error: componentsFailed, refresh: loadComponents } = useMonitoring(getComponents)
+const { data: disks, error: disksFailed, refresh: loadDisks } = useMonitoring(getDisks)
+function refreshAll() {
+  refresh()
+  loadTargets()
+  loadComponents()
+  loadDisks()
+  trends.value?.refresh()
+}
 const drawer = ref(false), detail = ref(null), detailTitle = ref(''), detailLoading = ref(false)
 const backendHealth = ref('检查中'), databaseHealth = ref('检查中'), apiHealth = ref('检查中'), healthLoading = ref(false)
 async function loadHealth() {
@@ -43,10 +57,13 @@ async function showDetail(kind, name) {
         <p>查看集群节点、资源请求和实际使用情况。</p>
       </div>
       <div class="page-actions">
-        <el-button :loading="loading" @click="refresh">刷新数据</el-button>
+        <el-button :loading="loading" @click="refreshAll">刷新数据</el-button>
       </div>
     </div>
-    <p class="update-note">每 30 秒刷新 · 最后成功采集：{{ lastSuccess || '尚无' }}</p>
+    <p class="update-note">每 30 秒刷新 · 最后成功采集：{{ collectedAt(lastSuccess) }}
+      · Kubernetes {{ sourceStatus(data?.sources?.kubernetes?.status) }}
+      · Metrics Server {{ sourceStatus(data?.sources?.metrics_server?.status) }}
+      · 采集目标接口 {{ sourceStatus(targetsFailed ? 'unavailable' : targets?.status) }}</p>
     <el-card class="health-card">
       <div class="health-heading">
         <h2>服务状态</h2>
@@ -59,17 +76,21 @@ async function showDetail(kind, name) {
         <span>API 健康检查：{{ apiHealth }}</span>
       </div>
     </el-card>
-    <el-alert v-if="error" title="刷新失败，当前展示上一次成功数据" type="error" :closable="false" />
+    <el-alert v-if="error" title="当前状态刷新失败，已有数据可能过期" type="error" :closable="false" />
     <el-skeleton v-if="loading && !data" :rows="6" animated />
     <template v-if="data">
-      <el-alert v-if="!data.metrics_available" title="Metrics Server 暂时不可用，部分实际使用量不可获取" type="warning" :closable="false" />
+      <el-alert v-for="message in data.warnings" :key="message" :title="message" type="warning" :closable="false" />
       <div class="cluster-stats">
-        <div v-for="item in [{label:'节点总数',value:data.cluster.node_count},{label:'Ready 节点',value:data.cluster.ready_node_count},{label:'NotReady 节点',value:data.cluster.not_ready_node_count},{label:'活跃 Pod',value:data.cluster.active_pod_count}]" :key="item.label" class="stat-card">
+        <div v-for="item in [{label:'节点总数',value:data.cluster.node_count},{label:'Ready 节点',value:data.cluster.ready_node_count},{label:'NotReady 节点',value:data.cluster.not_ready_node_count},{label:'异常 Pod',value:data.cluster.abnormal_pod_count},{label:'采集目标 DOWN',value:targetsFailed ? '未知' : (targets?.data?.down ?? '暂无数据')}]" :key="item.label" class="stat-card">
           <span>{{ item.label }}</span>
           <strong>{{ item.value }}</strong>
           <small>集群概况</small>
         </div>
       </div>
+    </template>
+    <MonitoringTrends ref="trends" scope="cluster" />
+    <el-alert v-if="componentsFailed || disksFailed || targetsFailed" title="部分组件、磁盘或采集目标状态刷新失败" type="warning" :closable="false" />
+    <template v-if="data">
       <el-card>
         <div class="section-intro">
           <h2>集群资源概览</h2>
@@ -120,6 +141,9 @@ async function showDetail(kind, name) {
             <template #default="{row}">{{ row.unschedulable ? '已 cordon' : '可调度' }}</template>
           </el-table-column>
           <el-table-column prop="pod_count" label="Pod" width="70" />
+          <el-table-column label="根分区使用率" width="122">
+            <template #default="{row}">{{ disksFailed || disks?.data?.[row.name] == null ? '暂无数据' : formatPercent(disks.data[row.name]) }}</template>
+          </el-table-column>
           <el-table-column label="CPU Usage / %" min-width="150">
             <template #default="{row}">{{ formatCpu(row.cpu_usage_millicores) }} / {{ formatPercent(row.cpu_usage_percent) }}</template>
           </el-table-column>
@@ -168,7 +192,8 @@ async function showDetail(kind, name) {
         </el-table>
       </el-card>
     </template>
-    <el-drawer v-model="drawer" :title="detailTitle" size="85%">
+    <MonitoringIssues :overview="data" :components="componentsFailed ? null : components" :targets="targetsFailed ? null : targets" @node="name => showDetail('node', name)" />
+    <el-drawer destroy-on-close v-model="drawer" :title="detailTitle" size="85%">
       <div v-loading="detailLoading">
         <template v-if="detail">
           <template v-if="detail.node">
@@ -176,8 +201,16 @@ async function showDetail(kind, name) {
             <p>Allocatable：{{ formatCpu(detail.node.cpu_allocatable_millicores) }} / {{ formatMemory(detail.node.memory_allocatable_bytes) }}</p>
             <p>Requests{{ detail.node.requests_estimated ? '（估算）' : '' }}：{{ formatCpu(detail.node.cpu_requests_millicores) }} / {{ formatMemory(detail.node.memory_requests_bytes) }}</p>
             <p>Usage：{{ formatCpu(detail.node.cpu_usage_millicores) }} / {{ formatMemory(detail.node.memory_usage_bytes) }}</p>
+            <el-table :data="detail.node.conditions" size="small">
+              <el-table-column prop="type" label="节点条件" min-width="150" />
+              <el-table-column prop="status" label="状态" width="90" />
+              <el-table-column prop="reason" label="原因" min-width="160" />
+              <el-table-column prop="message" label="说明" min-width="220" />
+            </el-table>
+            <MonitoringTrends scope="node" :name="detail.node.name" />
+            <MonitoringEvidence :target="{ node: detail.node.name }" />
           </template>
-          <MonitoringPods :pods="detail.pods" />
+          <MonitoringPods admin :pods="detail.pods" />
         </template>
       </div>
     </el-drawer>
@@ -194,7 +227,7 @@ async function showDetail(kind, name) {
 }
 .cluster-stats {
   display: grid;
-  grid-template-columns: repeat(4,minmax(0,1fr));
+  grid-template-columns: repeat(5,minmax(0,1fr));
   gap: 16px;
   margin-top: 16px;
 }

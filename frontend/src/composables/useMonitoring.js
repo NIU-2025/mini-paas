@@ -1,4 +1,26 @@
-import { onMounted, onUnmounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
+
+// Only a changed selection or explicit refresh reloads history and diagnostics.
+export function useSelection(source, request) {
+  const result = ref(null), loading = ref(false), failed = ref(false), revision = ref(0)
+  watch([source, revision], async ([selection], _, cleanup) => {
+    const controller = new AbortController()
+    cleanup(() => controller.abort())
+    result.value = null
+    failed.value = false
+    loading.value = Boolean(selection)
+    if (!selection) return
+    try {
+      const response = await request(selection, controller.signal)
+      if (!controller.signal.aborted) result.value = response.data
+    } catch {
+      if (!controller.signal.aborted) failed.value = true
+    } finally {
+      if (!controller.signal.aborted) loading.value = false
+    }
+  }, { immediate: true })
+  return { result, loading, failed, refresh: () => revision.value++ }
+}
 
 export function useMonitoring(fetcher) {
   const data = ref(null), loading = ref(false), error = ref(false), lastSuccess = ref(null)

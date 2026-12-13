@@ -1,6 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { formatCpu, formatMemory, formatPercent } from '../src/utils/monitoring.js'
+import { formatCpu, formatMemory, formatPercent, chartValue, sourceStatus } from '../src/utils/monitoring.js'
+
+test('trend values distinguish missing samples, real zeroes and rates', () => {
+  assert.equal(chartValue(null, 'm'), '暂无数据')
+  assert.equal(chartValue(0, 'm'), '0 m')
+  assert.equal(chartValue(1048576, 'B/s'), '1.00 MiB/s')
+  assert.equal(sourceStatus('partial'), '部分可用')
+})
 
 test('missing metrics are not displayed as zero', () => {
   for (const value of [null, undefined, '']) {
