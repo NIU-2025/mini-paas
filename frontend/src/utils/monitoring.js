@@ -10,3 +10,52 @@ export const chartValue = (value, unit) => {
   if (unit === 'B/s' && value >= 1024) return (value / 1024).toFixed(2) + ' KiB/s'
   return Number(value.toFixed(2)) + ' ' + unit
 }
+
+export function latestSample(times, values) {
+  if (!times || !values) return null
+  for (let i = Math.min(times.length, values.length) - 1; i >= 0; i--) {
+    if (Number.isFinite(values[i]) && Number.isFinite(times[i])) {
+      return { value: values[i], time: times[i], delayed: i < times.length - 1 }
+    }
+  }
+  return null
+}
+
+export function sampleTime(sample) {
+  if (!sample) return '暂无指标'
+  const now = Date.now()
+  const date = new Date(sample.time * 1000)
+  const delayed = sample.delayed || now - date.getTime() > 120000
+  return delayed ? '采样延迟 · ' + collectedAt(date) : '采样 ' + date.toLocaleTimeString('zh-CN', { hour12: false })
+}
+
+export function combinedStatus(statuses) {
+  const known = statuses.filter(Boolean)
+  if (!known.length) return undefined
+  if (known.every(v => v === 'unavailable')) return 'unavailable'
+  return known.every(v => v === 'available') ? 'available' : 'partial'
+}
+
+export function usageLabel(percent, capacity, divisor, unit) {
+  if (!Number.isFinite(capacity) || capacity <= 0) return '容量暂无指标'
+  const total = capacity / divisor
+  const label = Number(total.toFixed(2)) + ' ' + unit
+  if (!Number.isFinite(percent)) return '容量 ' + label
+  return '约 ' + (total * percent / 100).toFixed(2) + ' / ' + label
+}
+
+// node.pod_count excludes terminal Pods but includes Pending and Unknown.
+// The overview returns every non-running active Pod in abnormal_pods.
+export function runningByNode(overview) {
+  const counts = new Map()
+  if (!Array.isArray(overview?.abnormal_pods)) return counts
+  for (const node of overview.nodes) {
+    if (Number.isInteger(node.pod_count)) counts.set(node.name, node.pod_count)
+  }
+  for (const pod of overview.abnormal_pods) {
+    if (counts.has(pod.node_name) && !['Running', 'Failed', 'Succeeded'].includes(pod.phase)) {
+      counts.set(pod.node_name, counts.get(pod.node_name) - 1)
+    }
+  }
+  return counts
+}

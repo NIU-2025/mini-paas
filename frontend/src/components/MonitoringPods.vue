@@ -18,10 +18,10 @@ const current = computed(() => rows.value.find(p => p.name === selected.value?.n
     <el-table-column v-if="admin" prop="namespace" label="Namespace" min-width="130" />
     <el-table-column label="状态" min-width="145">
       <template #default="{ row }">
-        <el-tag :type="row.abnormal ? 'warning' : 'success'" size="small">{{ row.reason || row.phase }}</el-tag>
+        <el-tag :type="!row.abnormal ? 'success' : row.phase === 'Pending' && !row.reason ? 'warning' : 'danger'" size="small">{{ row.reason || row.phase }}</el-tag>
       </template>
     </el-table-column>
-    <el-table-column label="Ready" width="76"><template #default="{row}">{{ row.ready ? '是' : '否' }}</template></el-table-column>
+    <el-table-column label="就绪" width="76"><template #default="{row}">{{ row.ready ? '是' : '否' }}</template></el-table-column>
     <el-table-column label="CPU 使用" min-width="108"><template #default="{row}">{{ formatCpu(row.cpu_usage_millicores) }}</template></el-table-column>
     <el-table-column label="内存使用" min-width="120"><template #default="{row}">{{ formatMemory(row.memory_usage_bytes) }}</template></el-table-column>
     <el-table-column prop="restart_count" label="重启" width="70" />
@@ -37,7 +37,7 @@ const current = computed(() => rows.value.find(p => p.name === selected.value?.n
       <el-table :data="current.containers" size="small">
         <el-table-column prop="name" label="容器" />
         <el-table-column prop="state" label="状态" />
-        <el-table-column label="Ready"><template #default="{row}">{{ row.ready ? '是' : '否' }}</template></el-table-column>
+        <el-table-column label="就绪"><template #default="{row}">{{ row.ready ? '是' : '否' }}</template></el-table-column>
         <el-table-column prop="reason" label="当前原因" />
         <el-table-column prop="last_reason" label="上次终止原因" />
         <el-table-column prop="restarts" label="重启" />
@@ -49,6 +49,7 @@ const current = computed(() => rows.value.find(p => p.name === selected.value?.n
   </el-drawer>
 </template>
 <style scoped>
+:deep(.el-tag) { max-width: 100%; height: auto; white-space: normal; line-height: 1.5; padding-block: 3px; }
 :deep(.el-table__row) { cursor: pointer; }
 .el-button { white-space: normal; word-break: break-all; text-align: left; }
 </style>

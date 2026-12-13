@@ -1,41 +1,43 @@
-import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 
-// Only a changed selection or explicit refresh reloads history and diagnostics.
-export function useSelection(source, request) {
+// The selection is cached independently of the refresh counter. Never carry data
+// across scopes, including when an old request finishes after a node switch.
+export function useSelection(source, request, { retain = false, interval = 0 } = {}) {
   const result = ref(null), loading = ref(false), failed = ref(false), revision = ref(0)
-  watch([source, revision], async ([selection], _, cleanup) => {
+  const selection = computed(source)
+  watch([selection, revision], async ([current], [previous], cleanup) => {
     const controller = new AbortController()
     cleanup(() => controller.abort())
-    result.value = null
+    if (!retain || current !== previous) result.value = null
     failed.value = false
-    loading.value = Boolean(selection)
-    if (!selection) return
+    loading.value = Boolean(current)
+    if (!current) return
     try {
-      const response = await request(selection, controller.signal)
-      if (!controller.signal.aborted) result.value = response.data
+      const response = await request(current, controller.signal)
+      if (controller.signal.aborted) return
+      if (retain && result.value && response.data.status === 'unavailable') failed.value = true
+      else result.value = response.data
     } catch {
       if (!controller.signal.aborted) failed.value = true
     } finally {
       if (!controller.signal.aborted) loading.value = false
     }
   }, { immediate: true })
-  return { result, loading, failed, refresh: () => revision.value++ }
+  function refresh() {
+    if (!loading.value) revision.value++
+  }
+  if (interval) {
+    let timer
+    onMounted(() => { timer = setInterval(refresh, interval) })
+    onUnmounted(() => clearInterval(timer))
+  }
+  return { result, loading, failed, refresh }
 }
 
 export function useMonitoring(fetcher) {
-  const data = ref(null), loading = ref(false), error = ref(false), lastSuccess = ref(null)
-  let timer, controller, disposed = false
-  async function refresh() {
-    if (loading.value || disposed) return
-    loading.value = true
-    controller = new AbortController()
-    try {
-      const response = await fetcher({ signal: controller.signal })
-      if (!disposed) { data.value = response.data; error.value = false; lastSuccess.value = response.data.collected_at || new Date().toISOString() }
-    } catch { if (!disposed) error.value = true }
-    finally { if (!disposed) loading.value = false }
-  }
-  onMounted(() => { refresh(); timer = setInterval(refresh, 30000) })
-  onUnmounted(() => { disposed = true; clearInterval(timer); controller?.abort() })
+  const { result: data, loading, failed: error, refresh } = useSelection(
+    () => true, (_, signal) => fetcher({ signal }), { retain: true, interval: 30000 }
+  )
+  const lastSuccess = computed(() => data.value?.collected_at)
   return { data, loading, error, lastSuccess, refresh }
 }

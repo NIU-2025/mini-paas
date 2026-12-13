@@ -43,7 +43,7 @@ const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspac
             <div class="panel-heading">
               <div>
                 <h2>资源使用情况</h2>
-                <p>Requests 为 Pod 资源请求，Usage 为实际使用量。</p>
+                <p>Pod 申请量来自 Kubernetes，实际使用量来自 Metrics Server。</p>
               </div>
             </div>
             <div class="metrics-row">
@@ -52,11 +52,11 @@ const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspac
                 <small>计算资源</small>
               </div>
               <div>
-                <span>Requests</span>
+                <span>已申请</span>
                 <b>{{ formatCpu(data.cpu_requests_millicores) }}</b>
               </div>
               <div>
-                <span>Usage</span>
+                <span>实际使用</span>
                 <b>{{ formatCpu(data.cpu_usage_millicores) }}</b>
               </div>
             </div>
@@ -66,11 +66,11 @@ const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspac
                 <small>Memory</small>
               </div>
               <div>
-                <span>Requests</span>
+                <span>已申请</span>
                 <b>{{ formatMemory(data.memory_requests_bytes) }}</b>
               </div>
               <div>
-                <span>Usage</span>
+                <span>实际使用</span>
                 <b>{{ formatMemory(data.memory_usage_bytes) }}</b>
               </div>
             </div>
@@ -132,22 +132,17 @@ const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspac
 .monitor-stats {
   display: grid;
   grid-template-columns: repeat(5,minmax(0,1fr));
-  gap: 16px;
+  gap: var(--panel-gap);
 }
-.monitor-panel {
-  background: #fff;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 22px;
-}
+
 .monitor-grid {
   display: grid;
   grid-template-columns: 1.4fr 1fr;
-  gap: 16px;
+  gap: var(--panel-gap);
   margin-top: 16px;
 }
 .panel-heading h2 {
-  font-size: 15px;
+  font-size: 16px;
   margin: 8px 0 0;
 }
 .panel-heading p {
@@ -222,14 +217,13 @@ dd {
   .monitor-grid {
     grid-template-columns: 1fr;
   }
-  .monitor-panel {
-    padding: 18px;
-  }
+
   .stat-card strong {
     font-size: 23px;
   }
   .metrics-row {
     grid-template-columns: 1fr 1fr 1fr;
   }
+  .monitor-panel { overflow-wrap: anywhere; }
 }
 </style>

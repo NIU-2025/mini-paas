@@ -1,19 +1,34 @@
 <script setup>
-import { onMounted, onUnmounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { computed, ref, watch } from 'vue'
 import MonitoringTrends from '../../components/MonitoringTrends.vue'
+import MonitoringGauges from '../../components/MonitoringGauges.vue'
+import MonitoringAllocation from '../../components/MonitoringAllocation.vue'
 import MonitoringEvidence from '../../components/MonitoringEvidence.vue'
 import MonitoringIssues from '../../components/MonitoringIssues.vue'
-import { getDisks, getComponents, getTargets, getAdminMonitoringOverview, getAdminNodeDetail, getAdminNamespacePods } from '../../api/monitoring'
-import { useMonitoring } from '../../composables/useMonitoring'
-import { formatCpu, formatMemory, formatPercent, collectedAt, sourceStatus } from '../../utils/monitoring'
 import MonitoringPods from '../../components/MonitoringPods.vue'
-import { checkLive, checkReady } from '../../api/health'
+import NavIcon from '../../components/NavIcon.vue'
+import { getDisks, getComponents, getTargets, getAdminMonitoringOverview, getAdminNodeDetail, getAdminNamespacePods } from '../../api/monitoring'
+import { useMonitoring, useSelection } from '../../composables/useMonitoring'
+import { formatCpu, formatMemory, formatPercent, collectedAt, sourceStatus, combinedStatus, runningByNode } from '../../utils/monitoring'
+
 const { data, loading, error, lastSuccess, refresh } = useMonitoring(getAdminMonitoringOverview)
-const trends = ref(null)
 const { data: targets, error: targetsFailed, refresh: loadTargets } = useMonitoring(getTargets)
 const { data: components, error: componentsFailed, refresh: loadComponents } = useMonitoring(getComponents)
 const { data: disks, error: disksFailed, refresh: loadDisks } = useMonitoring(getDisks)
+const trends = ref(null)
+const trendStatus = ref()
+const selected = ref('')
+const scope = ref(null)
+const nodes = computed(() => data.value?.nodes || [])
+const resource = computed(() => selected.value ? nodes.value.find(n => n.name === selected.value) : data.value?.cluster)
+const running = computed(() => runningByNode(data.value))
+watch(nodes, list => {
+  if (selected.value && !list.some(n => n.name === selected.value)) selected.value = ''
+})
+function choose(name) {
+  selected.value = name
+  scope.value?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+}
 function refreshAll() {
   refresh()
   loadTargets()
@@ -21,287 +36,233 @@ function refreshAll() {
   loadDisks()
   trends.value?.refresh()
 }
-const drawer = ref(false), detail = ref(null), detailTitle = ref(''), detailLoading = ref(false)
-const backendHealth = ref('检查中'), databaseHealth = ref('检查中'), apiHealth = ref('检查中'), healthLoading = ref(false)
-async function loadHealth() {
-  if (healthLoading.value) return
-  healthLoading.value = true
-  try {
-    try { await checkLive(); backendHealth.value = '正常' } catch { backendHealth.value = '不可用' }
-    try { await checkReady(); databaseHealth.value = '已连接'; apiHealth.value = '成功' }
-    catch { databaseHealth.value = '不可用或无法确认'; apiHealth.value = '失败' }
-  } finally {
-    healthLoading.value = false
+
+const sources = computed(() => {
+  const overview = data.value?.sources
+  return {
+    Kubernetes: combinedStatus([error.value ? 'unavailable' : overview?.kubernetes?.status ?? (data.value ? 'available' : undefined),
+      componentsFailed.value ? 'unavailable' : components.value?.status]),
+    'Metrics Server': error.value ? 'unavailable' : overview?.metrics_server?.status ??
+      (data.value ? (data.value.metrics_available ? 'available' : 'unavailable') : undefined),
+    Prometheus: combinedStatus([targetsFailed.value ? 'unavailable' : targets.value?.status,
+      disksFailed.value ? 'unavailable' : disks.value?.status, trendStatus.value])
   }
+})
+const health = computed(() => {
+  const cluster = data.value?.cluster
+  const target = targets.value?.data
+  const counts = data.value?.pod_phase_counts
+  const cards = [
+    { label: '节点健康', icon: 'cluster', value: cluster?.ready_node_count, total: cluster?.node_count, bad: cluster?.not_ready_node_count > 0 },
+    { label: '运行 Pod', icon: 'images', value: counts ? (counts.Running ?? 0) : null, total: cluster?.pod_count },
+    { label: '异常 Pod', icon: 'warning', value: cluster?.abnormal_pod_count, bad: cluster?.abnormal_pod_count > 0 },
+    { label: 'Prometheus DOWN', icon: 'target', value: target?.down, bad: target?.down > 0 }
+  ]
+  return cards
+})
+function abnormal(ns) {
+  return !ns.namespace_exists || ns.namespace_status !== 'ready' || ns.abnormal_pod_count > 0
 }
-onMounted(loadHealth)
-let controller
-onUnmounted(() => controller?.abort())
-async function showDetail(kind, name) {
-  controller?.abort(); controller = new AbortController()
-  const current = controller
-  drawer.value = true; detail.value = null; detailLoading.value = true; detailTitle.value = `${kind === 'node' ? 'Node' : 'Namespace'}：${name}`
-  try {
-    const url = kind === 'node' ? getAdminNodeDetail : getAdminNamespacePods
-    const response = await url(name, { signal: current.signal })
-    if (controller === current) detail.value = response.data
-  } catch (e) { if (e.code !== 'ERR_CANCELED') ElMessage.error('详情加载失败') }
-  finally { if (controller === current) detailLoading.value = false }
+const namespaces = computed(() => [...(data.value?.namespaces || [])].sort((a, b) => Number(abnormal(b)) - Number(abnormal(a))))
+const detailTarget = ref(null)
+const { result: detail, loading: detailLoading, failed: detailFailed, refresh: retry } = useSelection(
+  () => detailTarget.value,
+  ({ kind, name }, signal) => (kind === 'node' ? getAdminNodeDetail : getAdminNamespacePods)(name, { signal })
+)
+const eventTarget = computed(() => detail.value?.node ? { node: detail.value.node.name } : null)
+function showDetail(kind, name) {
+  detailTarget.value = { kind, name }
 }
 </script>
+
 <template>
-  <main>
-    <div class="page-heading">
+  <main class="cluster">
+    <header class="page-heading">
       <div>
         <h1>集群监控</h1>
-        <p>查看集群节点、资源请求和实际使用情况。</p>
+        <p>集群资源运行状态与节点健康情况。</p>
       </div>
       <div class="page-actions">
-        <el-button :loading="loading" @click="refreshAll">刷新数据</el-button>
+        <span class="monitor-note">最后更新 {{ collectedAt(lastSuccess) }}</span>
+        <el-button type="primary" :loading="loading || trends?.loading" @click="refreshAll">
+          <NavIcon v-if="!loading && !trends?.loading" name="refresh" />刷新数据
+        </el-button>
       </div>
+    </header>
+    <div class="sources">
+      <span v-for="(status, label) in sources" :key="label" :class="status">
+        {{ label }}<b>{{ status ? sourceStatus(status) : '检测中' }}</b>
+      </span>
+      <small class="monitor-note">概览每 30 秒刷新 · 趋势每分钟刷新</small>
     </div>
-    <p class="update-note">每 30 秒刷新 · 最后成功采集：{{ collectedAt(lastSuccess) }}
-      · Kubernetes {{ sourceStatus(data?.sources?.kubernetes?.status) }}
-      · Metrics Server {{ sourceStatus(data?.sources?.metrics_server?.status) }}
-      · 采集目标接口 {{ sourceStatus(targetsFailed ? 'unavailable' : targets?.status) }}</p>
-    <el-card class="health-card">
-      <div class="health-heading">
-        <h2>服务状态</h2>
-        <el-button text :loading="healthLoading" @click="loadHealth">刷新</el-button>
-      </div>
-      <div class="health-items">
-        <span>前端服务：正常</span>
-        <span>后端服务：{{ backendHealth }}</span>
-        <span>数据库：{{ databaseHealth }}</span>
-        <span>API 健康检查：{{ apiHealth }}</span>
-      </div>
-    </el-card>
-    <el-alert v-if="error" title="当前状态刷新失败，已有数据可能过期" type="error" :closable="false" />
-    <el-skeleton v-if="loading && !data" :rows="6" animated />
-    <template v-if="data">
-      <el-alert v-for="message in data.warnings" :key="message" :title="message" type="warning" :closable="false" />
-      <div class="cluster-stats">
-        <div v-for="item in [{label:'节点总数',value:data.cluster.node_count},{label:'Ready 节点',value:data.cluster.ready_node_count},{label:'NotReady 节点',value:data.cluster.not_ready_node_count},{label:'异常 Pod',value:data.cluster.abnormal_pod_count},{label:'采集目标 DOWN',value:targetsFailed ? '未知' : (targets?.data?.down ?? '暂无数据')}]" :key="item.label" class="stat-card">
+    <el-alert v-if="error" :title="data ? '集群概览刷新失败，展示上次成功的数据' : '集群概览加载失败，请刷新重试'" type="error" :closable="false" />
+    <el-alert v-for="message in data?.warnings" :key="message" :title="message" type="warning" :closable="false" />
+    <el-alert v-if="componentsFailed || disksFailed || targetsFailed" title="组件、根分区或采集目标刷新失败，已有数据可能过期" type="warning" :closable="false" />
+    <div class="health" aria-label="集群健康概览">
+      <article v-for="item in health" :key="item.label" class="monitor-panel"
+               :class="{ bad: item.bad, unknown: item.value == null }">
+        <div>
           <span>{{ item.label }}</span>
-          <strong>{{ item.value }}</strong>
-          <small>集群概况</small>
-        </div>
-      </div>
-    </template>
-    <MonitoringTrends ref="trends" scope="cluster" />
-    <el-alert v-if="componentsFailed || disksFailed || targetsFailed" title="部分组件、磁盘或采集目标状态刷新失败" type="warning" :closable="false" />
-    <template v-if="data">
-      <el-card>
-        <div class="section-intro">
-          <h2>集群资源概览</h2>
-          <p>Requests 为资源请求，Usage 为实际使用量。</p>
-        </div>
-        <p>集群 Pod 状态：<span v-for="(count, phase) in data.pod_phase_counts" :key="phase">{{ phase }}：{{ count }}　</span>
-        </p>
-        <div class="resource-grid">
-          <div>
-            <h3>CPU</h3>
-            <p>Capacity <b>{{ formatCpu(data.cluster.cpu_capacity_millicores) }}</b>
-            </p>
-            <p>Allocatable <b>{{ formatCpu(data.cluster.cpu_allocatable_millicores) }}</b>
-            </p>
-            <p>Requests <b>{{ formatCpu(data.cluster.cpu_requests_millicores) }}（{{ formatPercent(data.cluster.cpu_requests_percent) }}）</b>
-            </p>
-            <p>Usage <b>{{ formatCpu(data.cluster.cpu_usage_millicores) }}（{{ formatPercent(data.cluster.cpu_usage_percent) }}）</b>
-            </p>
+          <div v-if="item.value != null" class="count">
+            <strong>{{ item.value }}</strong><span v-if="item.total != null"> / {{ item.total }}</span>
           </div>
-          <div>
-            <h3>Memory</h3>
-            <p>Capacity <b>{{ formatMemory(data.cluster.memory_capacity_bytes) }}</b>
-            </p>
-            <p>Allocatable <b>{{ formatMemory(data.cluster.memory_allocatable_bytes) }}</b>
-            </p>
-            <p>Requests <b>{{ formatMemory(data.cluster.memory_requests_bytes) }}（{{ formatPercent(data.cluster.memory_requests_percent) }}）</b>
-            </p>
-            <p>Usage <b>{{ formatMemory(data.cluster.memory_usage_bytes) }}（{{ formatPercent(data.cluster.memory_usage_percent) }}）</b>
-            </p>
+          <div v-else class="missing">{{ loading ? '加载中' : '暂无指标' }}</div>
+        </div>
+        <NavIcon :name="item.icon" />
+      </article>
+    </div>
+
+    <div ref="scope" class="scope">
+      <MonitoringTrends ref="trends" :scope="selected ? 'node' : 'cluster'" :name="selected" @status="trendStatus = $event">
+        <template #controls>
+          <div class="selector">
+            <h2 class="section-title">资源使用</h2>
+            <el-select v-model="selected" aria-label="监控对象" :empty-values="[null, undefined]" placeholder="整个集群">
+              <el-option value="" label="整个集群" />
+              <el-option v-for="node in nodes" :key="node.name" :value="node.name" :label="node.name" />
+            </el-select>
           </div>
-        </div>
-        <p class="metric-note">Usage 表示实际使用量，相对 Capacity；Requests 是 Pod 声明的请求，相对 Allocatable。{{ data.cluster.requests_estimated ? '部分 Requests 为估算。' : '' }}</p>
-      </el-card>
-      <el-card>
-        <div class="section-intro">
-          <h2>节点列表</h2>
-          <p>节点状态与资源指标</p>
-        </div>
-        <el-table :data="data.nodes">
-          <el-table-column prop="name" label="Node" min-width="140" />
-          <el-table-column prop="internal_ip" label="内部 IP" min-width="130" />
-          <el-table-column label="状态" width="110">
-            <template #default="{row}">
-              <el-tag :type="row.ready ? 'success' : 'danger'" size="small" effect="light">{{ row.ready ? 'Ready' : 'NotReady' }}</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="调度" width="100">
-            <template #default="{row}">{{ row.unschedulable ? '已 cordon' : '可调度' }}</template>
-          </el-table-column>
-          <el-table-column prop="pod_count" label="Pod" width="70" />
-          <el-table-column label="根分区使用率" width="122">
-            <template #default="{row}">{{ disksFailed || disks?.data?.[row.name] == null ? '暂无数据' : formatPercent(disks.data[row.name]) }}</template>
-          </el-table-column>
-          <el-table-column label="CPU Usage / %" min-width="150">
-            <template #default="{row}">{{ formatCpu(row.cpu_usage_millicores) }} / {{ formatPercent(row.cpu_usage_percent) }}</template>
-          </el-table-column>
-          <el-table-column label="CPU Requests / %" min-width="160">
-            <template #default="{row}">{{ formatCpu(row.cpu_requests_millicores) }}{{ row.requests_estimated ? '（估算）' : '' }} / {{ formatPercent(row.cpu_requests_percent) }}</template>
-          </el-table-column>
-          <el-table-column label="Memory Usage / %" min-width="170">
-            <template #default="{row}">{{ formatMemory(row.memory_usage_bytes) }} / {{ formatPercent(row.memory_usage_percent) }}</template>
-          </el-table-column>
-          <el-table-column label="Memory Requests / %" min-width="180">
-            <template #default="{row}">{{ formatMemory(row.memory_requests_bytes) }}{{ row.requests_estimated ? '（估算）' : '' }} / {{ formatPercent(row.memory_requests_percent) }}</template>
-          </el-table-column>
-          <el-table-column label="详情" width="75">
-            <template #default="{row}">
-              <el-button link @click="showDetail('node', row.name)">查看</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
-      </el-card>
-      <el-card>
-        <div class="section-intro">
-          <h2>用户工作空间</h2>
-          <p>Namespace 状态及资源请求与使用情况</p>
-        </div>
-        <el-table :data="data.namespaces">
-          <el-table-column prop="username" label="用户" min-width="110" />
-          <el-table-column prop="namespace_name" label="Namespace" min-width="130" />
-          <el-table-column prop="namespace_status" label="初始化" width="100" />
-          <el-table-column label="存在" width="70">
-            <template #default="{row}">{{ row.namespace_exists ? '是' : '否' }}</template>
-          </el-table-column>
-          <el-table-column label="Pod / R / P / F" min-width="150">
-            <template #default="{row}">{{ row.pod_count }} / {{ row.running_pod_count }} / {{ row.pending_pod_count }} / {{ row.failed_pod_count }}</template>
-          </el-table-column>
-          <el-table-column label="CPU Requests / Usage" min-width="180">
-            <template #default="{row}">{{ formatCpu(row.cpu_requests_millicores) }}{{ row.requests_estimated ? '（估算）' : '' }} / {{ formatCpu(row.cpu_usage_millicores) }}</template>
-          </el-table-column>
-          <el-table-column label="Memory Requests / Usage" min-width="210">
-            <template #default="{row}">{{ formatMemory(row.memory_requests_bytes) }}{{ row.requests_estimated ? '（估算）' : '' }} / {{ formatMemory(row.memory_usage_bytes) }}</template>
-          </el-table-column>
-          <el-table-column label="详情" width="75">
-            <template #default="{row}">
-              <el-button link :disabled="!row.namespace_exists" @click="showDetail('namespace', row.namespace_name)">查看</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
-      </el-card>
-    </template>
-    <MonitoringIssues :overview="data" :components="componentsFailed ? null : components" :targets="targetsFailed ? null : targets" @node="name => showDetail('node', name)" />
-    <el-drawer destroy-on-close v-model="drawer" :title="detailTitle" size="85%">
-      <div v-loading="detailLoading">
-        <template v-if="detail">
-          <template v-if="detail.node">
-            <p>Capacity：{{ formatCpu(detail.node.cpu_capacity_millicores) }} / {{ formatMemory(detail.node.memory_capacity_bytes) }}</p>
-            <p>Allocatable：{{ formatCpu(detail.node.cpu_allocatable_millicores) }} / {{ formatMemory(detail.node.memory_allocatable_bytes) }}</p>
-            <p>Requests{{ detail.node.requests_estimated ? '（估算）' : '' }}：{{ formatCpu(detail.node.cpu_requests_millicores) }} / {{ formatMemory(detail.node.memory_requests_bytes) }}</p>
-            <p>Usage：{{ formatCpu(detail.node.cpu_usage_millicores) }} / {{ formatMemory(detail.node.memory_usage_bytes) }}</p>
-            <el-table :data="detail.node.conditions" size="small">
-              <el-table-column prop="type" label="节点条件" min-width="150" />
-              <el-table-column prop="status" label="状态" width="90" />
-              <el-table-column prop="reason" label="原因" min-width="160" />
-              <el-table-column prop="message" label="说明" min-width="220" />
-            </el-table>
-            <MonitoringTrends scope="node" :name="detail.node.name" />
-            <MonitoringEvidence :target="{ node: detail.node.name }" />
-          </template>
-          <MonitoringPods admin :pods="detail.pods" />
         </template>
+        <template #summary="{ samples, loading: pending }">
+          <MonitoringGauges :samples="samples" :capacity="resource" :name="selected" :loading="pending" />
+        </template>
+      </MonitoringTrends>
+    </div>
+    <MonitoringAllocation v-if="resource" :resource="resource" :name="selected" />
+    <section class="distribution">
+      <header class="monitor-header">
+        <h2 class="section-title">节点资源分布</h2>
+        <span class="monitor-note">CPU、内存取自 Metrics Server · 根分区取自 Prometheus</span>
+      </header>
+      <el-skeleton v-if="loading && !data" animated :rows="3" />
+      <div v-else-if="nodes.length" class="monitor-grid-cards">
+        <article v-for="node in nodes" :key="node.name" class="monitor-panel node-card" :class="{ chosen: selected === node.name }">
+          <header class="monitor-header">
+            <button class="node-button" :aria-pressed="selected === node.name" @click="choose(node.name)">{{ node.name }}</button>
+            <el-tag :type="node.ready ? 'success' : 'danger'" size="small">{{ node.ready ? 'Ready' : 'NotReady' }}</el-tag>
+          </header>
+          <p class="monitor-note">{{ node.internal_ip || '无内部 IP' }} · {{ node.unschedulable ? '已禁止调度' : '可调度' }}</p>
+          <dl>
+            <div><dt>CPU 使用</dt><dd>{{ formatCpu(node.cpu_usage_millicores) }}</dd></div>
+            <div><dt>内存使用</dt><dd>{{ formatMemory(node.memory_usage_bytes) }}</dd></div>
+            <div><dt>根分区</dt><dd>{{ disks?.data?.[node.name] == null ? '暂无指标' : formatPercent(disks.data[node.name]) }}</dd></div>
+          </dl>
+          <footer class="monitor-header">
+            <span class="monitor-note">运行 Pod <b>{{ running.get(node.name) ?? '未知' }}</b></span>
+            <el-button type="primary" link @click="showDetail('node', node.name)">节点详情 →</el-button>
+          </footer>
+        </article>
       </div>
+      <div v-else class="empty-hint">{{ error ? '节点数据暂不可用' : '暂无节点' }}</div>
+    </section>
+
+    <section v-if="data" class="table-surface">
+      <div class="table-heading">
+        <h2>用户工作空间</h2>
+        <span>异常优先 · {{ namespaces.length }} 个命名空间记录</span>
+      </div>
+      <el-table :data="namespaces" size="small" empty-text="暂无工作空间">
+        <el-table-column prop="username" label="用户" min-width="92" />
+        <el-table-column prop="namespace_name" label="命名空间" min-width="106" />
+        <el-table-column label="初始化 / 存在" min-width="126">
+          <template #default="{row}">
+            <el-tag :type="abnormal(row) ? 'warning' : 'success'" size="small">
+              {{ ({ready:'就绪', failed:'失败', pending:'等待中'})[row.namespace_status] || row.namespace_status }} / {{ row.namespace_exists ? '是' : '否' }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="Pod 总数 / 运行 / 等待 / 失败" min-width="184">
+          <template #default="{row}">{{ row.pod_count }} / {{ row.running_pod_count }} / {{ row.pending_pod_count }} / {{ row.failed_pod_count }}</template>
+        </el-table-column>
+        <el-table-column label="CPU 申请 / 使用" min-width="170">
+          <template #default="{row}">{{ row.requests_estimated ? '约 ' : '' }}{{ formatCpu(row.cpu_requests_millicores) }} / {{ formatCpu(row.cpu_usage_millicores) }}</template>
+        </el-table-column>
+        <el-table-column label="内存申请 / 使用" min-width="210">
+          <template #default="{row}">{{ row.requests_estimated ? '约 ' : '' }}{{ formatMemory(row.memory_requests_bytes) }} / {{ formatMemory(row.memory_usage_bytes) }}</template>
+        </el-table-column>
+        <el-table-column label="详情" width="72" fixed="right">
+          <template #default="{row}"><el-button link type="primary" :disabled="!row.namespace_exists" @click="showDetail('namespace', row.namespace_name)">查看</el-button></template>
+        </el-table-column>
+      </el-table>
+    </section>
+    <MonitoringIssues :overview="data" :components="components" :targets="targets" @node="name => showDetail('node', name)" />
+    <el-drawer append-to-body destroy-on-close :model-value="Boolean(detailTarget)" @close="detailTarget = null"
+               :title="(detailTarget?.kind === 'node' ? '节点 · ' : '命名空间 · ') + (detailTarget?.name || '')" size="min(92%, 1160px)">
+      <el-skeleton v-if="detailLoading" animated :rows="6" />
+      <el-empty v-else-if="detailFailed" description="详情加载失败"><el-button @click="retry">重新加载</el-button></el-empty>
+      <template v-else-if="detail">
+        <template v-if="detail.node">
+          <MonitoringAllocation :resource="detail.node" :name="detail.node.name" />
+          <p class="monitor-note">Metrics Server 使用量 · CPU {{ formatCpu(detail.node.cpu_usage_millicores) }} · 内存 {{ formatMemory(detail.node.memory_usage_bytes) }}</p>
+          <el-table :data="detail.node.conditions" size="small" empty-text="暂无节点条件">
+            <el-table-column prop="type" label="节点条件" min-width="150" />
+            <el-table-column prop="status" label="状态" width="90" />
+            <el-table-column prop="reason" label="原因" min-width="160" />
+            <el-table-column prop="message" label="说明" min-width="220" />
+          </el-table>
+          <MonitoringEvidence :target="eventTarget" />
+        </template>
+        <h2 class="section-title">Pod 列表</h2>
+        <MonitoringPods admin :pods="detail.pods" />
+      </template>
     </el-drawer>
   </main>
 </template>
+
 <style scoped>
-.update-note {
-  font-size: 12px;
-  color: var(--text-secondary);
-  margin: -8px 0 20px;
+.cluster { container-type: inline-size; font-variant-numeric: tabular-nums; }
+.page-heading { align-items: center; margin-bottom: 14px; }
+.page-actions { gap: 14px; }
+.page-actions svg { width: 16px; height: 16px; margin-right: 7px; }
+.sources, .sources span { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.sources { margin-bottom: 16px; }
+.sources span { background: var(--surface); border: 1px solid var(--border); padding: 5px 10px; border-radius: 20px; font-size: 12px; color: var(--text-secondary); }
+.sources span::before { content: ''; background: var(--tone, var(--info)); border-radius: 100%; width: 7px; height: 7px; }
+.sources b { color: var(--tone); font-weight: 550; }
+.sources small { margin-left: auto; }
+.available { --tone: var(--success); }
+.partial { --tone: var(--warning); }
+.unavailable { --tone: var(--danger); }
+.el-alert { margin-bottom: 12px; }
+.health { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: var(--panel-gap); }
+.health article { display: flex; justify-content: space-between; align-items: center; color: var(--text-secondary); font-size: 13px; --tone: #10825b; --tint: #ebf9f3; }
+.health article.bad { --tone: var(--danger); --tint: #fff0f0; }
+.health article.unknown { --tone: var(--text-disabled); --tint: var(--surface-muted); }
+.health svg { width: 40px; height: 40px; padding: 9px; border-radius: 12px; background: var(--tint); color: var(--tone); flex: none; }
+.count, .missing { margin-top: 7px; font-size: 16px; }
+.count strong { color: var(--tone); font-size: 30px; line-height: 1.12; letter-spacing: -.03em; }
+.scope { scroll-margin-top: 18px; }
+.selector { display: flex; align-items: center; gap: 14px; }
+.selector .el-select { width: 200px; }
+.distribution, .table-surface { margin-top: var(--section-gap); }
+.distribution > header { margin-bottom: 14px; }
+.node-card { position: relative; transition: border-color .18s, box-shadow .18s; }
+.node-card:hover { border-color: #a4bff7; }
+.node-card.chosen { border-color: var(--primary); box-shadow: 0 0 0 2px #2563eb15; }
+.node-card.chosen .node-button { color: var(--primary); }
+.node-button { max-width: 100%; background: transparent; color: var(--text-primary); cursor: pointer; border: 0; padding: 0; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; text-align: left; }
+.node-button::after { content: ''; position: absolute; inset: 0; border-radius: var(--panel-radius); }
+.node-card p { margin: 6px 0 16px; overflow-wrap: anywhere; }
+.node-card dl { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+.node-card dt { font-size: 12px; color: var(--text-secondary); }
+.node-card dd { margin: 6px 0 0; font-weight: 600; }
+.node-card footer { border-top: 1px solid var(--border); padding-top: 12px; }
+.node-card footer .el-button { position: relative; }
+@container (max-width: 960px) {
+  .health article { padding: 15px; }
+  .health svg { width: 32px; height: 32px; padding: 6px; }
 }
-.el-card,.el-alert {
-  margin-top: 16px;
+@container (max-width: 800px) {
+  .health { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .sources small { margin-left: 0; }
+  .page-heading { align-items: flex-start; }
+  .page-actions { gap: 8px; }
 }
-.cluster-stats {
-  display: grid;
-  grid-template-columns: repeat(5,minmax(0,1fr));
-  gap: 16px;
-  margin-top: 16px;
-}
-.section-intro h2 {
-  font-size: 15px;
-  margin: 8px 0 0;
-}
-.section-intro p {
-  font-size: 12px;
-  color: var(--text-secondary);
-  margin: 8px 0 20px;
-}
-.resource-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 16px;
-}
-.resource-grid>div {
-  background: var(--surface-muted);
-  border: 1px solid #eef1f6;
-  border-radius: 9px;
-  padding: 16px;
-}
-.resource-grid h3 {
-  font-size: 13px;
-  margin: 0 0 13px;
-}
-.resource-grid p {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-.resource-grid b {
-  font-weight: 600;
-  color: #42516a;
-  text-align: right;
-}
-.metric-note {
-  font-size: 12px;
-  color: var(--text-secondary);
-  line-height: 1.6;
-}
-.health-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-.health-heading h2 {
-  font-size: 15px;
-  margin: 0;
-}
-.health-items {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px 24px;
-  color: var(--text-secondary);
-  font-size: 12px;
-}
-@media(max-width:1000px) {
-  .cluster-stats {
-    grid-template-columns: repeat(2,1fr);
-  }
-}
-@media(max-width:767px) {
-  .stat-card {
-    padding: 18px;
-  }
-  .stat-card strong {
-    font-size: 23px;
-  }
-  .resource-grid {
-    grid-template-columns: 1fr;
-  }
+@container (max-width: 450px) {
+  .health svg { display: none; }
+  .health article { padding: 12px; }
+  .health article:last-child { font-size: 12px; }
+  .selector .el-select { width: 175px; }
+  .table-heading { padding: 14px; flex-wrap: wrap; }
 }
 </style>
