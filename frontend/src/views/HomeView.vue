@@ -63,13 +63,13 @@ onMounted(() => { loadQuota(); loadInstances() })
       <el-button text @click="loadInstances">重试</el-button>
     </el-alert>
     <div class="summary-grid">
-      <section v-for="item in [{ label: '实例总数', key: 'total' }, { label: '运行中', key: 'running' }, { label: '已停止', key: 'stopped' }, { label: '异常实例', key: 'error' }]" :key="item.key" class="summary-card">
+      <section v-for="item in [{ label: '实例总数', key: 'total' }, { label: '运行中', key: 'running' }, { label: '已停止', key: 'stopped' }, { label: '异常实例', key: 'error' }]" :key="item.key" class="stat-card">
         <span>{{ item.label }}</span>
         <el-skeleton v-if="instanceLoading && !instances" :rows="0" animated />
         <strong v-else>{{ statistics ? statistics[item.key] : '不可用' }}</strong>
       </section>
     </div>
-    <section class="panel quota-panel">
+    <section class="surface-panel panel quota-panel">
       <div class="panel-heading">
         <div><h2>我的资源配额</h2><p>已预留资源与剩余配额；预留量不等于实际使用量。</p></div>
         <el-button text :loading="quotaLoading" @click="loadQuota">刷新</el-button>
@@ -81,7 +81,7 @@ onMounted(() => { loadQuota(); loadInstances() })
       <el-skeleton v-if="quotaLoading && !quota" :rows="4" animated />
     </section>
     <div class="overview-grid">
-      <section class="panel">
+      <section class="surface-panel panel">
         <div class="panel-heading">
           <div><h2>最近实例</h2><p>按创建时间展示最近的实例</p></div>
           <router-link to="/instances">查看全部</router-link>
@@ -94,7 +94,7 @@ onMounted(() => { loadQuota(); loadInstances() })
           <InstanceStatus :row="row" />
         </div>
       </section>
-      <section class="panel">
+      <section class="surface-panel panel">
         <div class="panel-heading"><div><h2>工作空间信息</h2></div></div>
         <dl>
           <div><dt>用户名</dt><dd>{{ user.user?.username || '暂无' }}</dd></div>
@@ -110,32 +110,19 @@ onMounted(() => { loadQuota(); loadInstances() })
 </template>
 
 <style scoped>
-.notice {
-  margin-bottom: 16px;
-}
 .summary-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 16px;
+  gap: var(--panel-gap);
 }
-.summary-card, .panel {
-  min-width: 0;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 22px;
+.panel {
+  padding: var(--panel-padding);
 }
-.summary-card span {
-  color: var(--text-secondary);
-  font-size: 13px;
-}
-.summary-card strong {
-  display: block;
-  margin-top: 14px;
-  font-size: 24px;
+.stat-card strong {
+  margin-bottom: 0;
 }
 .quota-panel {
-  margin-top: 16px;
+  margin-top: var(--panel-gap);
 }
 .panel-heading {
   display: flex;
@@ -160,8 +147,8 @@ onMounted(() => { loadQuota(); loadInstances() })
 .overview-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
-  gap: 16px;
-  margin-top: 16px;
+  gap: var(--panel-gap);
+  margin-top: var(--panel-gap);
 }
 .recent-row, dl div {
   display: flex;
@@ -205,9 +192,6 @@ dd {
 @media (max-width: 767px) {
   .overview-grid {
     grid-template-columns: 1fr;
-  }
-  .summary-card, .panel {
-    padding: 18px;
   }
 }
 </style>

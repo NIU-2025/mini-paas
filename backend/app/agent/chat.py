@@ -8,7 +8,8 @@ from langchain_openai import ChatOpenAI
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import select, update
 from sqlalchemy.orm import selectinload
-from app.agent.graph import build_graph, visible_text
+from app.agent.graph import RunCancelled, build_graph, visible_text
+from time import monotonic
 from app.agent.context import clip_history, partition_history, summary_batch
 from app.agent.memory import relevant_memories
 from app.agent.observability import ObservedModel, _safe, create_trace
@@ -23,10 +24,6 @@ from app.models.agent import AgentConversation, AgentMessage, AgentRun, AgentToo
 from app.services.operation_service import operation_info
 
 _tasks = set()
-
-
-class RunCancelled(Exception):
-    pass
 
 
 def build_permission_context(registry, roles, visible_tools=None):
@@ -199,11 +196,12 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
                 return
 
     async def tool_call(call):
-        nonlocal remaining_tool_bytes
-        await check_cancel()
+        started = monotonic()
+        result = {}
         registered = registry.get(call['name'])
         display_name = registered.name if registered else 'unknown'
-        await emit('tool_started', {'tool': display_name})
+        message = '正在' + registered.description if registered else '正在检查工具权限'
+        await emit('tool_started', {'tool': display_name, 'message': message, 'tool_call_id': call['id']})
         span = _safe(trace.start_span, name='tool_dispatch', metadata={'tool': display_name}) if trace else None
         cancelled = Event()
         try:
@@ -220,12 +218,27 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
             raise
         finally:
             if span:
+                payload = result.get('data') if isinstance(result.get('data'), dict) else {}
+                metadata = {'tool': display_name, 'source': payload.get('source'), 'query_type': display_name,
+                            'time_range': payload.get('time_range'), 'point_count': payload.get('point_count'),
+                            'status': payload.get('status') or ('available' if result.get('ok') else 'unavailable'),
+                            'duration_ms': int((monotonic() - started) * 1000)}
+                _safe(span.update, metadata=metadata)
                 _safe(span.end)
         event = 'tool_completed' if result.get('ok') else 'tool_failed'
-        await emit(event, {'tool': display_name, 'duration_ms': result.get('duration_ms')})
-        result = bounded_result(result, remaining_tool_bytes)
-        remaining_tool_bytes = max(0, remaining_tool_bytes - len(json.dumps(result.get('data'), ensure_ascii=False, default=str).encode('utf-8')))
+        await emit(event, {'tool': display_name, 'tool_call_id': call['id'], 'duration_ms': result.get('duration_ms')})
         return result
+
+    def budget_results(results):
+        nonlocal remaining_tool_bytes
+        # Share the remaining context in call order, independently of completion order.
+        sizes = [len(json.dumps(r.get('data'), ensure_ascii=False, default=str).encode()) for r in results]
+        limited = list(results)
+        for i, idx in enumerate(sorted(range(len(results)), key=sizes.__getitem__)):
+            share = remaining_tool_bytes // (len(results) - i)
+            limited[idx] = bounded_result(results[idx], share)
+            remaining_tool_bytes -= min(share, sizes[idx])
+        return limited
 
     status, content, error_code = 'failed', '', 'AGENT_ERROR'
     heartbeat_task = asyncio.create_task(heartbeat())
@@ -322,8 +335,9 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
                 raise RuntimeError('write execution requires a separately claimed recovery segment')
 
             graph = build_graph(ObservedModel(model, trace, settings.llm_model), tool_call, max_iterations=settings.agent_max_iterations,
+                parallel_limit=settings.agent_max_parallel_read_tools, budget_results=budget_results,
                 max_tool_calls=settings.agent_max_tool_calls, check_cancel=check_cancel, on_token=on_token,
-                write_tools={tool.name for tool in visible_tools if tool.risk_level == 'write'},
+                write_tools={tool.name for tool in build_registry(enable_writes=True).enabled_tools() if tool.risk_level == 'write'},
                 prepare_operation=prepare_write if writes_enabled else None,
                 execute_approved=never_execute_in_initial_segment if writes_enabled else None,
                 checkpointer=checkpointer if writes_enabled else None)

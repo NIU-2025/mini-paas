@@ -104,11 +104,11 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
           </el-dropdown>
         </div>
       </header>
-      <div class="content-scroll">
+      <div class="content-scroll" :class="{ 'viewport-layout': route.meta.viewportLayout }">
         <div class="content-inner">
           <slot />
         </div>
-        <footer class="console-footer">
+        <footer v-if="!route.meta.viewportLayout" class="console-footer">
           <span>Mini-PaaS</span>
           <span>云工作空间管理平台</span>
         </footer>
@@ -129,13 +129,13 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
   flex: none;
   display: flex;
   flex-direction: column;
-  background: #fff;
+  background: var(--surface);
   border-right: 1px solid var(--border);
   transition: width .2s;
   z-index: 20;
 }
 .sidebar-brand {
-  height: 72px;
+  height: 64px;
   display: flex;
   align-items: center;
   gap: 11px;
@@ -145,7 +145,7 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
   font-size: 17px;
   font-weight: 700;
   letter-spacing: -.03em;
-  border-bottom: 1px solid #f0f3f7;
+  border-bottom: 1px solid var(--border);
   white-space: nowrap;
 }
 .brand-text small {
@@ -188,13 +188,14 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
   font-weight: 500;
   white-space: nowrap;
 }
+.nav-link .nav-icon { width: 19px; height: 19px; flex-shrink: 0; }
 .nav-link:hover {
   background: #f5f8fc;
   color: #355a96;
 }
 .nav-link.active {
-  background: #edf3ff;
-  color: #245cc5;
+  background: var(--primary-soft);
+  color: var(--primary);
   font-weight: 600;
 }
 .nav-current {
@@ -202,7 +203,7 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
   right: 12px;
   width: 5px;
   height: 5px;
-  background: #3972e6;
+  background: var(--primary);
   border-radius: 50%;
 }
 .sidebar-account {
@@ -252,7 +253,7 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
 .topbar {
   height: 64px;
   flex: none;
-  background: #fff;
+  background: var(--surface);
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
@@ -331,15 +332,23 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
 .content-inner {
   max-width: 1600px;
   margin: auto;
-  padding: 32px clamp(22px,3vw,42px);
+  padding: 24px clamp(20px,2.4vw,36px);
   min-height: calc(100% - 58px);
+}
+.viewport-layout {
+  overflow: hidden;
+}
+.viewport-layout .content-inner {
+  height: 100%;
+  min-height: 0;
+  padding-block: clamp(12px, 2.5dvh, 24px);
 }
 .console-footer {
   max-width: 1600px;
   margin: 0 auto;
   display: flex;
   justify-content: space-between;
-  padding: 16px clamp(22px,3vw,42px) 24px;
+  padding: 16px clamp(20px,2.4vw,36px) 24px;
   color: #a0acba;
   font-size: 11px;
   letter-spacing: .02em;
@@ -384,6 +393,7 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.workspace-label { padding: 5px 10px; border-radius: 6px; background: var(--surface-muted); }
 .workspace-label,.nav-caption,.account-copy small,.breadcrumb-parent,.breadcrumb-separator {
   color: var(--text-secondary);
 }

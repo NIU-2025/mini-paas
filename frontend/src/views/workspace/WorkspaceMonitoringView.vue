@@ -1,7 +1,10 @@
 <script setup>
+import { ref } from 'vue'
+import MonitoringTrends from '../../components/MonitoringTrends.vue'
+const trends = ref(null)
 import { getWorkspaceMonitoring } from '../../api/monitoring'
 import { useMonitoring } from '../../composables/useMonitoring'
-import { formatCpu, formatMemory } from '../../utils/monitoring'
+import { formatCpu, formatMemory, collectedAt, sourceStatus } from '../../utils/monitoring'
 import MonitoringPods from '../../components/MonitoringPods.vue'
 const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspaceMonitoring)
 </script>
@@ -13,30 +16,34 @@ const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspac
         <p>查看工作空间内的资源请求和实际使用情况。</p>
       </div>
       <div class="page-actions">
-        <el-button :loading="loading" @click="refresh">刷新数据</el-button>
+        <el-button :loading="loading" @click="refresh(); trends?.refresh()">刷新数据</el-button>
       </div>
     </div>
     <div class="update-note">
       <span class="update-dot">
-      </span>每 30 秒刷新 · 最后成功采集：{{ lastSuccess || '尚无' }}</div>
-      <el-alert v-if="error" title="刷新失败，当前展示上一次成功数据" type="error" :closable="false" class="notice" />
+      </span>每 30 秒刷新 · 最后成功采集：{{ collectedAt(lastSuccess) }}
+      <template v-if="data"> · Kubernetes {{ sourceStatus(data.sources?.kubernetes?.status) }} · Metrics Server {{ sourceStatus(data.sources?.metrics_server?.status) }}</template></div>
+      <el-alert v-if="error" title="当前状态刷新失败，已有数据可能过期" type="error" :closable="false" class="notice" />
       <el-skeleton v-if="loading && !data" :rows="6" animated />
       <template v-if="data">
         <el-alert v-if="!data.namespace_exists" title="工作空间尚不存在，请联系管理员" type="warning" :closable="false" class="notice" />
         <el-alert v-else-if="!data.metrics_available || !data.metrics_complete" title="部分实际使用量暂无指标" type="warning" :closable="false" class="notice" />
         <div class="monitor-stats">
-          <div v-for="item in [{label:'Pod 总数',value:data.pod_count},{label:'运行中',value:data.running_pod_count},{label:'等待中',value:data.pending_pod_count},{label:'失败',value:data.failed_pod_count}]" :key="item.label" class="stat-card">
+          <div v-for="item in [{label:'Pod 总数',value:data.pod_count},{label:'运行中',value:data.running_pod_count},{label:'等待中',value:data.pending_pod_count},{label:'异常 Pod',value:data.abnormal_pod_count},{label:'容器重启',value:data.restart_count}]" :key="item.label" class="stat-card">
             <span>{{ item.label }}</span>
             <strong>{{ item.value }}</strong>
             <small>工作空间 Pod</small>
           </div>
         </div>
+      </template>
+      <MonitoringTrends ref="trends" scope="workspace" />
+      <template v-if="data">
         <div class="monitor-grid">
           <section class="monitor-panel">
             <div class="panel-heading">
               <div>
                 <h2>资源使用情况</h2>
-                <p>Requests 为 Pod 资源请求，Usage 为实际使用量。</p>
+                <p>Pod 申请量来自 Kubernetes，实际使用量来自 Metrics Server。</p>
               </div>
             </div>
             <div class="metrics-row">
@@ -45,11 +52,11 @@ const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspac
                 <small>计算资源</small>
               </div>
               <div>
-                <span>Requests</span>
+                <span>已申请</span>
                 <b>{{ formatCpu(data.cpu_requests_millicores) }}</b>
               </div>
               <div>
-                <span>Usage</span>
+                <span>实际使用</span>
                 <b>{{ formatCpu(data.cpu_usage_millicores) }}</b>
               </div>
             </div>
@@ -59,11 +66,11 @@ const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspac
                 <small>Memory</small>
               </div>
               <div>
-                <span>Requests</span>
+                <span>已申请</span>
                 <b>{{ formatMemory(data.memory_requests_bytes) }}</b>
               </div>
               <div>
-                <span>Usage</span>
+                <span>实际使用</span>
                 <b>{{ formatMemory(data.memory_usage_bytes) }}</b>
               </div>
             </div>
@@ -88,6 +95,10 @@ const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspac
                 <dt>初始化状态</dt>
                 <dd>{{ data.namespace_status }}</dd>
               </div>
+              <div>
+                <dt>PVC 实际用量</dt>
+                <dd>{{ data.pvc_usage?.reason || '暂无数据' }}</dd>
+              </div>
             </dl>
             <router-link class="panel-link" to="/">查看我的资源配额 →</router-link>
           </section>
@@ -96,7 +107,7 @@ const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspac
           <div class="table-heading">
             <div>
               <h2>Pod 列表</h2>
-              <p>工作空间中的 Pod 及其资源指标</p>
+              <p>异常优先，点击 Pod 查看容器状态、趋势、事件与日志</p>
             </div>
           </div>
           <MonitoringPods :pods="data.pods" />
@@ -114,29 +125,24 @@ const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspac
   display: inline-block;
   width: 6px;
   height: 6px;
-  background: #79a08d;
+  background: var(--success);
   border-radius: 50%;
   margin-right: 7px;
 }
 .monitor-stats {
   display: grid;
-  grid-template-columns: repeat(4,minmax(0,1fr));
-  gap: 16px;
+  grid-template-columns: repeat(5,minmax(0,1fr));
+  gap: var(--panel-gap);
 }
-.monitor-panel {
-  background: #fff;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 22px;
-}
+
 .monitor-grid {
   display: grid;
-  grid-template-columns: 1.4fr 1fr;
-  gap: 16px;
-  margin-top: 16px;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  gap: var(--panel-gap);
+  margin-top: var(--panel-gap);
 }
 .panel-heading h2 {
-  font-size: 15px;
+  font-size: 16px;
   margin: 8px 0 0;
 }
 .panel-heading p {
@@ -150,7 +156,7 @@ const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspac
   gap: 10px;
   align-items: center;
   padding: 20px 0;
-  border-bottom: 1px solid #edf1f5;
+  border-bottom: 1px solid var(--border);
 }
 .metrics-row:last-of-type {
   border-bottom: 0;
@@ -170,7 +176,7 @@ const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspac
   margin-top: 7px;
 }
 .estimate {
-  color: #9b782c;
+  color: var(--warning);
   font-size: 12px;
 }
 dl {
@@ -193,14 +199,14 @@ dd {
 }
 .panel-link {
   display: block;
-  border-top: 1px solid #edf1f5;
+  border-top: 1px solid var(--border);
   padding-top: 15px;
   text-decoration: none;
   font-size: 12px;
   font-weight: 600;
 }
 .pods-panel {
-  margin-top: 16px;
+  margin-top: var(--panel-gap);
 }
 @media(max-width:1000px) {
   .monitor-stats {
@@ -211,14 +217,13 @@ dd {
   .monitor-grid {
     grid-template-columns: 1fr;
   }
-  .monitor-panel {
-    padding: 18px;
-  }
+
   .stat-card strong {
     font-size: 23px;
   }
   .metrics-row {
     grid-template-columns: 1fr 1fr 1fr;
   }
+  .monitor-panel { overflow-wrap: anywhere; }
 }
 </style>

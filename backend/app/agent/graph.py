@@ -1,3 +1,4 @@
+import asyncio
 import json
 from contextlib import aclosing
 from typing import Annotated, Any, TypedDict
@@ -6,6 +7,37 @@ from langchain_core.messages.utils import message_chunk_to_message
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import interrupt
+
+
+class RunCancelled(Exception):
+    pass
+
+
+async def parallel_reads(calls, dispatch_tool, limit, check_cancel=None):
+    semaphore = asyncio.Semaphore(max(1, min(limit, 3)))
+
+    async def execute(call):
+        async with semaphore:
+            if check_cancel:
+                await check_cancel()
+            try:
+                return await dispatch_tool(call)
+            except RunCancelled:
+                raise
+            except Exception as exc:
+                timeout = isinstance(exc, TimeoutError)
+                return {'ok': False, 'tool_name': call['name'], 'data': None,
+                        'error': {'code': 'TOOL_TIMEOUT' if timeout else 'TOOL_ERROR',
+                                  'message': '工具查询超时' if timeout else '查询暂时不可用'}}
+
+    tasks = [asyncio.create_task(execute(call)) for call in calls]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class AgentState(TypedDict):
@@ -30,7 +62,7 @@ def visible_text(content):
 
 
 def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: int, check_cancel=None, on_token=None,
-                write_tools=(), prepare_operation=None, execute_approved=None, checkpointer=None):
+                parallel_limit=3, budget_results=None, write_tools=(), prepare_operation=None, execute_approved=None, checkpointer=None):
     async def call_model(state: AgentState):
         if check_cancel:
             await check_cancel()
@@ -62,10 +94,10 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
         calls = state['messages'][-1].tool_calls
         messages = []
         stop_reason = ''
-        for call in calls:
-            if check_cancel:
-                await check_cancel()
-            result = await dispatch_tool(call)
+        results = await parallel_reads(calls, dispatch_tool, parallel_limit, check_cancel)
+        if budget_results:
+            results = budget_results(results)
+        for call, result in zip(calls, results):
             code = (result.get('error') or {}).get('code')
             if code in ('FORBIDDEN', 'INVALID_ARGUMENTS'):
                 stop_reason = code

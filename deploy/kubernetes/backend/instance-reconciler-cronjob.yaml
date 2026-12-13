@@ -2,7 +2,7 @@ apiVersion: batch/v1
 kind: CronJob
 metadata: {name: mini-paas-instance-reconciler, namespace: niu-service}
 spec:
-  schedule: '* * * * *'
+  schedule: '*/30 * * * *'
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 60
   successfulJobsHistoryLimit: 1
@@ -18,7 +18,7 @@ spec:
           imagePullSecrets: [{name: registry-credentials}]
           containers:
             - name: reconciler
-              image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.2.1
+              image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.2.2
               command: ['python', '-m', 'app.cli', 'reconcile-instances']
               envFrom:
                 - configMapRef: {name: backend-config}

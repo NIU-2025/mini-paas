@@ -23,7 +23,7 @@ const router = createRouter({ history: createWebHistory(), routes: [
   { path: '/workspace/monitoring', component: WorkspaceMonitoringView, meta: { auth: true } },
   { path: '/instances', component: InstanceListView, meta: { auth: true } },
   { path: '/admin/images', component: ImageManagementView, meta: { auth: true, admin: true } },
-  { path: '/agent', component: AgentView, meta: { auth: true } },
+  { path: '/agent', component: AgentView, meta: { auth: true, viewportLayout: true } },
   { path: '/admin/agent', component: AgentMonitoringView, meta: { auth: true, admin: true } },
 ] })
 

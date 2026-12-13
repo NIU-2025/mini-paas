@@ -154,7 +154,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); closeSSH() })
     </div>
     <div class="instance-cards" v-loading="loading">
       <div v-if="!loading && !rows.length && !error" class="table-surface empty-hint">暂无实例，创建一个开始使用</div>
-      <article v-for="row in rows" :key="row.id" class="instance-card">
+      <article v-for="row in rows" :key="row.id" class="instance-card surface-panel">
         <div class="instance-card-top">
           <div class="instance-name">
             <strong>{{ row.name }}</strong>
@@ -362,7 +362,7 @@ pre {
   white-space: pre-wrap;
   max-height: 55vh;
   overflow: auto;
-  background: #f5f5f5;
+  background: var(--surface-muted);
   padding: 12px;
 }
 @media(max-width:767px) {
@@ -371,13 +371,11 @@ pre {
   }
   .instance-cards {
     display: grid;
-    gap: 12px;
+    gap: var(--panel-gap);
   }
   .instance-card {
-    background: #fff;
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 18px;
+    padding: var(--panel-padding);
+    overflow-wrap: anywhere;
   }
   .instance-card-top {
     display: flex;
@@ -399,8 +397,8 @@ pre {
     gap: 8px;
     padding: 18px 0;
     margin: 16px 0;
-    border-top: 1px solid #eef1f6;
-    border-bottom: 1px solid #eef1f6;
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
   }
   .instance-spec small,.instance-spec b {
     display: block;
