@@ -56,7 +56,7 @@ class Documents(unittest.TestCase):
         app.include_router(router)
         app.dependency_overrides[get_db] = session
         app.dependency_overrides[authenticated_user] = lambda: SimpleNamespace(
-            id=self.user, roles=[SimpleNamespace(role_code='admin')] if self.user == 3 else [])
+            id=self.user, status='active', roles=[SimpleNamespace(role_code='admin')] if self.user == 3 else [])
         self.api = self.enterContext(TestClient(app, base_url='http://test/knowledge/'))
         self.user = 1
         self.embed = Mock()
@@ -126,7 +126,7 @@ class Documents(unittest.TestCase):
 
         def interrupted(version, current):
             flags[version] = current
-            if version == 1 and not current:
+            if version == 2 and current:
                 raise IngestionError('switch', '状态同步中断')
 
         self.store.mark.side_effect = interrupted
@@ -168,6 +168,21 @@ class Documents(unittest.TestCase):
         for file in [('a.pdf', b'fake', 'application/pdf'), ('../a.txt', b'hello', 'text/plain'),
                      ('a.exe', b'data', 'application/octet-stream'), ('a.png', b'abc', 'image/jpeg')]:
             self.assertIn(self.api.post('documents', files={'file': file}).status_code, (415, 422))
+
+    def test_restore_and_prune(self):
+        self.upload()
+        self.run_one()
+        self.upload('documents/1/versions')
+        self.run_one()
+        queue.reconcile_switch(self.store)
+        self.assertEqual(self.api.post('documents/1/versions/1/prune').status_code,403)
+        self.assertEqual(self.api.post('documents/1/versions/1/restore').status_code,202)
+        self.assertEqual(self.run_one()['status'],'succeeded')
+        self.assertEqual(self.api.get('documents/1').json()['current_version'],1)
+        self.user = 3
+        self.assertEqual(self.api.post('documents/1/versions/2/prune').status_code,202)
+        self.assertEqual(self.run_one()['status'],'succeeded')
+        self.assertEqual(self.api.get('documents/1/download?version_id=2').status_code,200)
 
     def test_qdrant_payload_verification(self):
         self.upload()

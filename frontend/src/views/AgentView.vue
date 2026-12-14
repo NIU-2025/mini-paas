@@ -8,6 +8,9 @@ import BuildProgress from '../components/image-build/BuildProgress.vue'
 import ConversationList from '../components/ConversationList.vue'
 import { useMobileViewport } from '../composables/useMobileViewport'
 import * as agent from '../api/agent'
+import KnowledgeDetail from '../components/KnowledgeDetail.vue'
+import { locator } from '../utils/knowledge'
+const source = ref(null)
 
 const conversations = ref([]), current = ref(null), messages = ref([]), input = ref('')
 const hasOlder = ref(false)
@@ -55,7 +58,7 @@ async function loadOperations() {
   catch { ElMessage.error('无法加载操作记录') }
 }
 const messageKey = (message, index) => message.sequence_no ?? 'pending-' + index
-const html = text => DOMPurify.sanitize(marked.parse(text || '', { breaks: true }))
+const html = text => DOMPurify.sanitize(marked.parse(text || '', { breaks: true }), { FORBID_TAGS: ['a','img','iframe','form','svg','video','audio','style'] })
 async function refresh() { conversations.value = await agent.listConversations() }
 function resetConversation(item) {
   buildTaskId.value = null
@@ -172,7 +175,7 @@ async function send(retry = false) {
       if (event === 'tool_failed') stage.value = '部分查询未完成，正在整理结果'
       if (event === 'message_delta') answer.content += data.content
       if (event === 'run_cancelled') { terminalEvent = true; stage.value = '已取消'; runId.value = null; pendingRequest.value = null }
-      if (event === 'run_completed') { terminalEvent = true; stage.value = '已完成'; runId.value = null; pendingRequest.value = null }
+      if (event === 'run_completed') { answer.sources = data.sources; terminalEvent = true; stage.value = '已完成'; runId.value = null; pendingRequest.value = null }
       if (event === 'error') { terminalEvent = true; stage.value = data.message; runId.value = null; pendingRequest.value = null; ElMessage.error(data.message) }
       if (event === 'approval_required') { terminalEvent = true; approval.value = data; runId.value = data.run_id; pendingRequest.value = null; stage.value = '等待确认' }
       if (event === 'existing_run') { existingRun = true; runId.value = data.run_id; stage.value = `任务状态：${data.status}` }
@@ -309,9 +312,14 @@ onUnmounted(() => {
           </div>
           <div ref="messageStack" class="message-stack">
             <article v-for="(message, index) in messages" :key="messageKey(message, index)"
-                     v-memo="[message.role, message.content]" class="message" :class="message.role">
+                     v-memo="[message.role, message.content, message.sources]" class="message" :class="message.role">
               <strong>{{ message.role === 'user' ? '我' : 'AI 助手' }}</strong>
               <div class="message-content" v-html="html(message.content)"></div>
+              <div v-if="message.sources?.length" class="sources">
+                <el-button v-for="s in message.sources" :key="s.source_id" text type="primary" @click="source = s">
+                  [{{ s.source_id }}] {{ s.title }} · V{{ s.version_number }} · {{ locator(s.source_locator) }}
+                </el-button>
+              </div>
             </article>
           </div>
         </div>
@@ -360,6 +368,7 @@ onUnmounted(() => {
       <el-table :data="memories" empty-text="暂无记忆"><el-table-column prop="memory_key" label="名称" /><el-table-column label="内容"><template #default="{row}">{{ JSON.stringify(row.memory_value) }}</template></el-table-column><el-table-column label="操作" width="140"><template #default="{row}"><el-button link @click="editMemory(row)">修改</el-button><el-button link type="danger" @click="removeMemory(row)">删除</el-button></template></el-table-column></el-table>
     </el-dialog>
   </main>
+  <KnowledgeDetail v-if="source" :id="source.doc_id" :initial-version="source.version_id" @close="source = null" />
 </template>
 <style scoped>
 .agent-page, .chat {

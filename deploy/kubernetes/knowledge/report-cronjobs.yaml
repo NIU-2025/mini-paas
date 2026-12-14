@@ -1,0 +1,92 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: knowledge-daily-snapshot, namespace: niu-service}
+spec:
+  schedule: '10 0 * * *'
+  timeZone: Asia/Shanghai
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 300
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          imagePullSecrets: [{name: registry-credentials}]
+          containers:
+            - name: enqueue
+              image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.2.8
+              command: ['python', '-m', 'app.knowledge.reports.cli', 'enqueue-snapshot']
+              envFrom:
+                - configMapRef: {name: backend-config}
+                - configMapRef: {name: knowledge-config}
+                - secretRef: {name: backend-db-secret}
+              resources:
+                requests: {cpu: 50m, memory: 96Mi}
+                limits: {cpu: 400m, memory: 320Mi}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: knowledge-weekly-reports, namespace: niu-service}
+spec:
+  schedule: '0 1 * * 1'
+  timeZone: Asia/Shanghai
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 300
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          imagePullSecrets: [{name: registry-credentials}]
+          containers:
+            - name: enqueue
+              image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.2.8
+              command: ['python', '-m', 'app.knowledge.reports.cli', 'enqueue-weekly']
+              envFrom:
+                - configMapRef: {name: backend-config}
+                - configMapRef: {name: knowledge-config}
+                - secretRef: {name: backend-db-secret}
+              resources:
+                requests: {cpu: 50m, memory: 96Mi}
+                limits: {cpu: 400m, memory: 320Mi}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: knowledge-monthly-reports, namespace: niu-service}
+spec:
+  schedule: '0 2 1 * *'
+  timeZone: Asia/Shanghai
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 300
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          imagePullSecrets: [{name: registry-credentials}]
+          containers:
+            - name: enqueue
+              image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.2.8
+              command: ['python', '-m', 'app.knowledge.reports.cli', 'enqueue-monthly']
+              envFrom:
+                - configMapRef: {name: backend-config}
+                - configMapRef: {name: knowledge-config}
+                - secretRef: {name: backend-db-secret}
+              resources:
+                requests: {cpu: 50m, memory: 96Mi}
+                limits: {cpu: 400m, memory: 320Mi}

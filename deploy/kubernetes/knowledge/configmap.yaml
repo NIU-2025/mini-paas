@@ -1,21 +1,109 @@
-apiVersion: v1
-kind: ConfigMap
-metadata: {name: knowledge-config, namespace: niu-service}
-data:
-  KNOWLEDGE_STORAGE_PATH: "/data/mini-paas/documents"
-  KNOWLEDGE_MAX_UPLOAD_SIZE_MB: "50"
-  KNOWLEDGE_CHUNK_SIZE: "500"
-  KNOWLEDGE_CHUNK_OVERLAP: "100"
-  KNOWLEDGE_TOKENIZER: "cl100k_base"
-  KNOWLEDGE_WORKER_CONCURRENCY: "1"
-  KNOWLEDGE_LEASE_SECONDS: "120"
-  KNOWLEDGE_MAX_ATTEMPTS: "3"
-  OCR_BACKEND: "tesseract"
-  OCR_LANGUAGES: "chi_sim+eng"
-  QDRANT_URL: "http://qdrant:6333"
-  QDRANT_COLLECTION: "mini_paas_knowledge"
+apiVersion: v1  # Kubernetes 核心 API 版本。
+kind: ConfigMap  # 只保存非敏感配置。
+metadata:
+  name: knowledge-config  
+  namespace: niu-service  
+data:  # 以下各项以字符串形式注入容器环境。
+  # 首次部署先填这三项。向量模型由外部服务提供。
+  # 必填。向量服务的 API 根地址，通常以 /v1 结尾，程序会追加 /embeddings。
+  EMBEDDING_API_BASE_URL: "https://api.siliconflow.cn/v1"
+  # 必填。服务商提供的文本向量模型名称，需与 API Key 开通的模型一致。
+  EMBEDDING_MODEL: "Qwen/Qwen3-VL-Embedding-8B"
+  # 必填。模型输出的向量维度，按服务商说明填写带引号的正整数。
+  EMBEDDING_DIMENSIONS: "4096"
+  # 模型版本标识。入库后更换服务地址、模型、版本或维度前，需先规划新集合和索引重建。
+  EMBEDDING_REVISION: "default"
+  # 每次向量请求发送的文本分块数。超过供应商限制时调小。
   EMBEDDING_BATCH_SIZE: "16"
-  # Fill in the provider's API root, model and numeric dimension before deployment.
-  EMBEDDING_API_BASE_URL: ""
-  EMBEDDING_MODEL: ""
-  EMBEDDING_DIMENSIONS: ""
+
+  # 可选的外部重排服务。未配置时沿用召回顺序。
+  # 重排请求的完整 URL，包含接口路径，程序不会再追加 /rerank。
+  RERANKER_API_URL: "https://api.siliconflow.cn/v1/rerank"
+  # 重排模型名称。启用时还要在 knowledge-secret 中设置 RERANKER_API_KEY。
+  RERANKER_MODEL: "BAAI/bge-reranker-v2-m3"
+  # 重排响应协议。当前仅支持 generic，按 results 中的 index 和 relevance_score 排序。
+  RERANKER_PROVIDER: "generic"
+  # 单次重排请求超时秒数，同时受检索总时限约束。超时后返回未重排的结果。
+  RERANKER_TIMEOUT_SECONDS: "8"
+
+  # 集群内自建 Qdrant。访问密钥放在 knowledge-secret。
+  # 同一命名空间内的 Qdrant Service 地址，6333 为 HTTP 端口。
+  QDRANT_URL: "http://qdrant:6333"
+  # 存放向量和全文索引的集合名。后端和入库 Worker 必须一致。
+  QDRANT_COLLECTION: "mini_paas_knowledge"
+
+  # 知识检索与 AI 助手。
+  # 开启知识库检索和助手知识工具。关闭后仍可上传、入库和下载文档。
+  KNOWLEDGE_RETRIEVAL_ENABLED: "true"
+  # 每次按语义向量召回的候选分块数。
+  KNOWLEDGE_DENSE_TOP_K: "20"
+  # 每次用 BM25 全文检索召回的候选分块数。
+  KNOWLEDGE_BM25_TOP_K: "20"
+  # 两路结果按排名融合、去重后保留的候选数，也是送入重排的数量上限。
+  KNOWLEDGE_FUSION_TOP_K: "20"
+  # 最终返回的分块数上限，最多 8，不能大于融合候选数。
+  KNOWLEDGE_FINAL_TOP_K: "6"
+  # 检索证据的 Token 上限。助手同一轮多次查询共享预算。
+  KNOWLEDGE_CONTEXT_MAX_TOKENS: "8000"
+  # 检索证据序列化后的 UTF-8 字节上限，与 Token 限制同时生效。
+  KNOWLEDGE_CONTEXT_MAX_BYTES: "14000"
+  # 一次在线检索的总时限，单位秒，包含向量查询、召回和重排。
+  KNOWLEDGE_SEARCH_TIMEOUT_SECONDS: "25"
+  # 每个后端进程同时处理的检索请求数上限。
+  KNOWLEDGE_SEARCH_CONCURRENCY: "3"
+  # 助手每轮对话最多调用知识检索和报告统计工具的合计次数。
+  KNOWLEDGE_MAX_SEARCHES_PER_RUN: "2"
+
+  # 自动报告和每日快照。
+  # 开启每日快照、自动周月报和报告统计工具。定时任务还需部署 report-cronjobs.yaml。
+  KNOWLEDGE_REPORT_ENABLED: "true"
+  # 自然日、周、月的业务时区。修改时同步调整三个 CronJob 的 timeZone。
+  KNOWLEDGE_REPORT_TIMEZONE: "Asia/Shanghai"
+  # 每个报告 Worker 同时处理的快照或报告任务数。当前节点建议保持 1。
+  KNOWLEDGE_REPORT_WORKER_CONCURRENCY: "1"
+  # 每份报告调用大模型生成分析 JSON 的最大输出 Token 数。
+  KNOWLEDGE_REPORT_MAX_OUTPUT_TOKENS: "4096"
+  # 报告任务租约秒数。Worker 定期续租，异常退出后其他进程可在租约过期后接手。
+  KNOWLEDGE_REPORT_LEASE_SECONDS: "180"
+  # 快照或报告任务允许的最大执行次数，包含首次执行。
+  KNOWLEDGE_REPORT_MAX_ATTEMPTS: "3"
+  # 从统计周期结束时算起等待期末日快照的最长秒数，超时按已有数据生成报告。
+  KNOWLEDGE_REPORT_SNAPSHOT_WAIT_SECONDS: "7200"
+  # Prometheus 日快照采样间隔，单位秒。为满足查询点数上限，实际间隔可能更长。
+  KNOWLEDGE_REPORT_STEP_SECONDS: "300"
+  # 创建快照和用户周报任务时，每批从数据库读取的用户数。
+  KNOWLEDGE_REPORT_BATCH_SIZE: "100"
+
+  # 文档存储、上传和解析。
+  # 原件目录。必须与后端、入库 Worker 和报告 Worker 的共享 PVC 挂载路径一致。
+  KNOWLEDGE_STORAGE_PATH: "/data/mini-paas/documents"
+  # 单文件上传上限，单位 MiB。调大需同步修改前端 Nginx 的请求体限制。
+  KNOWLEDGE_MAX_UPLOAD_SIZE_MB: "50"
+  # 每个账号最近一小时可创建的上传入库任务数上限，包含新版及入库重试。
+  KNOWLEDGE_UPLOADS_PER_HOUR: "30"
+  # 每个上传账号的原件总容量上限，单位 MiB，历史版本也占用容量。
+  KNOWLEDGE_CAPACITY_MB: "1024"
+  # 单份 PDF 允许的最大页数，超限需拆分文件。
+  KNOWLEDGE_MAX_PAGES: "300"
+  # 单个文档版本最多生成的文本分块数。
+  KNOWLEDGE_MAX_CHUNKS: "10000"
+  # 每个文本分块的目标长度，单位 Token，优先按文档结构切分。
+  KNOWLEDGE_CHUNK_SIZE: "500"
+  # 相邻分块保留的重叠 Token 数，必须小于分块长度。
+  KNOWLEDGE_CHUNK_OVERLAP: "100"
+  # 切分和估算检索上下文所用的分词器。后端镜像已缓存 cl100k_base。
+  KNOWLEDGE_TOKENIZER: "cl100k_base"
+  # 图片和扫描页的文字识别引擎，当前使用本地 CPU 运行的 Tesseract。
+  OCR_BACKEND: "tesseract"
+  # OCR 语言包，chi_sim 为简体中文，eng 为英文，多个语言用加号连接。
+  OCR_LANGUAGES: "chi_sim+eng"
+
+  # 文档入库 Worker。
+  # 每个入库 Worker 同时处理的文档任务数。OCR 较耗内存，当前建议保持 1。
+  KNOWLEDGE_WORKER_CONCURRENCY: "1"
+  # 入库任务租约秒数。心跳中断且租约过期后，任务可被重新领取。
+  KNOWLEDGE_LEASE_SECONDS: "120"
+  # 入库任务最大执行次数，包含首次执行。达到上限后可从页面手动重试。
+  KNOWLEDGE_MAX_ATTEMPTS: "3"
+  # 单次入库任务最长运行秒数。报告任务也用此值限制心跳续租时长。
+  KNOWLEDGE_JOB_TIMEOUT_SECONDS: "1800"

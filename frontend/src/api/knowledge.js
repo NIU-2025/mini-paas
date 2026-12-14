@@ -2,7 +2,14 @@ import api from './client.js'
 import { uploadPercent, saveFile } from '../utils/knowledge.js'
 
 const docs = '/knowledge/documents'
+export const search = (args, signal) => api.post('/knowledge/search', args, { signal, timeout: 65000 })
 const jobs = '/knowledge/jobs/'
+const reports = '/knowledge/reports'
+export const reportTasks = (page, signal) => api.get(reports, { params: { page }, signal })
+export const schedule = body => api.post(reports + '/enqueue', body)
+export const changeReport = (row, action) => api.post(reports + '/' + row.id + '/' + action, { generation_attempt: row.generation_attempt })
+export const preview = (id, version) => api.get(docs + '/' + id + '/versions/' + version + '/preview', { responseType: 'text' })
+export const historyAction = (id, version, action) => api.post(docs + '/' + id + '/versions/' + version + '/' + action)
 export const documents = params => api.get(docs, { params })
 export const detail = id => api.get(docs + '/' + id)
 export const versions = id => api.get(docs + '/' + id + '/versions')

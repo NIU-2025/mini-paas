@@ -5,6 +5,10 @@ import { useUserStore } from '../stores/user'
 import * as api from '../api/knowledge'
 import { labels, types, message, isPending, progressText } from '../utils/knowledge'
 import KnowledgeDetail from '../components/KnowledgeDetail.vue'
+import KnowledgeSearch from '../components/KnowledgeSearch.vue'
+import KnowledgeReportTasks from '../components/KnowledgeReportTasks.vue'
+const reports = ref(false), dates = ref([])
+const searching = ref(false)
 
 const admin = useUserStore().hasRole('admin')
 const rows = ref([]), stats = ref({}), page = ref(1), loading = ref(false)
@@ -20,7 +24,7 @@ async function load(first = false) {
   const id = ++request
   loading.value = true
   try {
-    const { data } = await api.documents({ ...filters, page: page.value })
+    const { data } = await api.documents({ ...filters, page: page.value, period_start: dates.value?.[0], period_end: dates.value?.[1] })
     if (id !== request || disposed) return
     if (!data.items.length && page.value > 1) { page.value--; return load() }
     rows.value = data.items
@@ -55,7 +59,8 @@ async function poll() {
       task.value = null
       await load()
     } else if (!disposed) {
-      ElMessage.warning('暂时无法获取进度，请点击刷新')
+      ElMessage.warning('暂时无法获取进度，稍后自动恢复')
+      timer = setTimeout(poll, 6000)
       return
     }
   } finally { polling = false }
@@ -90,6 +95,13 @@ async function retry(job, title) {
     await load()
   } catch (error) { ElMessage.error(message(error)) }
 }
+function track({ job, title }) {
+  task.value = job
+  taskTitle.value = title
+  selected.value = null
+  schedule()
+  load()
+}
 async function remove(row) {
   try {
     await ElMessageBox.confirm('将删除《' + row.title + '》的所有版本、原文件和向量。确认继续？', '删除文档', { type: 'warning' })
@@ -108,6 +120,8 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
       <div><h1>知识库</h1><p>{{ admin ? '管理平台和用户文档，上传的文档归平台所有。' : '管理个人文档，查看入库进度和历史版本。' }}</p></div>
       <div class="page-actions">
         <el-button :loading="loading" @click="load()">刷新</el-button>
+        <el-button @click="searching = true">知识检索</el-button>
+        <el-button v-if="admin" @click="reports = true">报告任务</el-button>
         <el-button type="primary" @click="open()">＋ 上传文档</el-button>
       </div>
     </div>
@@ -132,9 +146,9 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
     </section>
     <section class="table-surface">
       <div class="table-heading"><h2>文档列表</h2><span>共 {{ stats.total || 0 }} 份</span></div>
-      <div v-if="admin" class="filters">
-        <el-input v-model.trim="filters.owner" clearable placeholder="完整用户名" @clear="load(true)" @keyup.enter="load(true)" />
-        <el-select v-model="filters.visibility_scope" clearable placeholder="全部范围">
+      <div class="filters">
+        <el-input v-if="admin" v-model.trim="filters.owner" clearable placeholder="完整用户名" @clear="load(true)" @keyup.enter="load(true)" />
+        <el-select v-if="admin" v-model="filters.visibility_scope" clearable placeholder="全部范围">
           <el-option label="平台" value="platform" /><el-option label="用户" value="user" />
         </el-select>
         <el-select v-model="filters.source_type" clearable placeholder="全部来源">
@@ -143,6 +157,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
         <el-select v-model="filters.document_type" clearable placeholder="全部类型">
           <el-option v-for="(label, value) in types" :key="value" :value="value" :label="label" />
         </el-select>
+        <el-date-picker v-model="dates" type="daterange" value-format="YYYY-MM-DD" start-placeholder="统计起日" end-placeholder="结束日（不含）" />
         <el-button @click="load(true)">筛选</el-button>
       </div>
       <el-table v-loading="loading" :data="rows" empty-text="暂无文档" row-key="id">
@@ -153,13 +168,20 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
         <el-table-column label="来源" width="76"><template #default="{ row }">{{ row.source_type === 'upload' ? '上传' : '报告' }}</template></el-table-column>
         <el-table-column label="范围" width="76"><template #default="{ row }">{{ row.visibility_scope === 'platform' ? '平台' : '用户' }}</template></el-table-column>
         <el-table-column label="所属用户" min-width="102" show-overflow-tooltip><template #default="{ row }">{{ row.owner_username || '—' }}</template></el-table-column>
-        <el-table-column label="当前版本" width="96"><template #default="{ row }">{{ row.current_version ? 'V' + row.current_version : '—' }}</template></el-table-column>
+        <el-table-column label="生效版本" width="110"><template #default="{ row }">{{ row.current_version ? 'V' + row.current_version + ' 已生效' : '—' }}</template></el-table-column>
+        <el-table-column label="统计周期与生成时间" width="245">
+          <template #default="{ row }"><template v-if="row.period_start">
+            {{ row.period_start }} 至 {{ row.period_end }}（不含）<br/>
+            {{ labels[row.quality?.status] }} · {{ row.generated_at && new Date(row.generated_at).toLocaleString('zh-CN') }}
+          </template><span v-else>—</span></template>
+        </el-table-column>
         <el-table-column label="分块数" prop="chunk_count" width="84" />
         <el-table-column label="最近处理状态" min-width="172">
           <template #default="{ row }">
             <el-button v-if="isPending(row.job)" link type="primary" @click="task = row.job; taskTitle = row.title">{{ labels[row.job.status] }} {{ row.job.progress_percent }}%</el-button>
             <div v-else-if="row.job?.status === 'failed'" class="failed">{{ progressText(row.job) }}
-              <el-button link type="primary" @click="retry(row.job, row.title)">重试</el-button>
+              <el-button v-if="row.source_type !== 'report' && (admin || row.job.job_type !== 'prune')" link type="primary" @click="retry(row.job, row.title)">重试</el-button>
+              <el-button v-else-if="admin && row.job.job_type === 'ingest'" link type="primary" @click="reports = true">报告任务</el-button>
             </div>
             <el-tag v-else type="success">{{ labels[row.status] }}</el-tag>
           </template>
@@ -168,8 +190,8 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
         <el-table-column label="操作" width="200" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="selected = row">详情</el-button>
-            <el-button link type="primary" :disabled="row.status === 'processing'" @click="open(row)">上传新版</el-button>
-            <el-button link type="danger" :disabled="row.status === 'processing'" @click="remove(row)">删除</el-button>
+            <el-button v-if="row.source_type === 'upload'" link type="primary" :disabled="row.status === 'processing'" @click="open(row)">上传新版</el-button>
+            <el-button v-if="admin || row.source_type === 'upload'" link type="danger" :disabled="row.status === 'processing'" @click="remove(row)">删除</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -192,13 +214,15 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
           <strong>将文件拖到这里，或点击选择</strong>
           <p>PDF、Word、Excel、PPT、MD、TXT、PNG、JPG</p>
         </el-upload>
-        <p>文档文字将发送至配置的向量服务，请确认内容允许上传。</p>
+        <p>文档和问题中的必要文字会发送给向量、重排和大模型服务，请确认内容允许外发。</p>
         <template v-if="busy">正在上传文件<el-progress :percentage="percent" /></template>
       </el-form>
       <template #footer><el-button :disabled="busy" @click="dialog = false">取消</el-button>
         <el-button type="primary" :loading="busy" :disabled="!file" @click="submit">上传并入库</el-button></template>
     </el-dialog>
-    <KnowledgeDetail v-if="selected" :id="selected.id" :job="rows.find(r => r.id === selected.id)?.job" @close="selected = null" />
+    <KnowledgeDetail v-if="selected" :id="selected.id" :job="rows.find(r => r.id === selected.id)?.job" manage @track="track" @close="selected = null" />
+    <KnowledgeReportTasks v-if="admin && reports" @close="reports = false; load()" />
+    <KnowledgeSearch v-if="searching" :admin="admin" @close="searching = false" />
   </main>
 </template>
 

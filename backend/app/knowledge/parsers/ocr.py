@@ -49,6 +49,8 @@ def pdf(path, provider, report):
         if reader.is_encrypted:
             raise IngestionError('encrypted_pdf', '请解除 PDF 加密后上传')
         pages = len(reader.pages)
+        if pages > settings.knowledge_max_pages:
+            raise IngestionError('page_limit', 'PDF 页数超限，请拆分文件')
         for number, page in enumerate(reader.pages, 1):
             text = page.extract_text() or ''
             usable = sum(c.isalnum() for c in text)

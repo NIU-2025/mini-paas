@@ -1,5 +1,5 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import AnyHttpUrl, Field, field_validator
+from pydantic import AnyHttpUrl, Field, field_validator, model_validator
 from sqlalchemy import URL
 
 
@@ -14,6 +14,36 @@ class Settings(BaseSettings):
     db_pool_size: int = 5
     db_max_overflow: int = 5
     knowledge_storage_path: str = '/data/mini-paas/documents'
+    knowledge_retrieval_enabled: bool = False
+    knowledge_dense_top_k: int = Field(20, ge=1, le=50)
+    knowledge_bm25_top_k: int = Field(20, ge=1, le=50)
+    knowledge_fusion_top_k: int = Field(20, ge=1, le=20)
+    knowledge_final_top_k: int = Field(6, ge=1, le=8)
+    knowledge_context_max_tokens: int = Field(3000, ge=256, le=8000)
+    knowledge_context_max_bytes: int = Field(14000, ge=1024, le=40000)
+    knowledge_search_timeout_seconds: int = Field(25, ge=3, le=60)
+    knowledge_search_concurrency: int = Field(3, ge=1, le=16)
+    knowledge_max_searches_per_run: int = Field(2, ge=1, le=5)
+    embedding_revision: str = 'default'
+    reranker_api_url: str = ''
+    reranker_api_key: str = ''
+    reranker_model: str = ''
+    reranker_provider: str = 'generic'
+    reranker_timeout_seconds: int = Field(8, ge=1, le=20)
+    knowledge_report_enabled: bool = False
+    knowledge_report_timezone: str = 'Asia/Shanghai'
+    knowledge_report_worker_concurrency: int = Field(1, ge=1, le=3)
+    knowledge_report_max_output_tokens: int = Field(2048, ge=256, le=4096)
+    knowledge_report_lease_seconds: int = Field(180, ge=30, le=900)
+    knowledge_report_max_attempts: int = Field(3, ge=1, le=6)
+    knowledge_report_snapshot_wait_seconds: int = Field(7200, ge=0, le=86400)
+    knowledge_report_step_seconds: int = Field(300, ge=150, le=3600)
+    knowledge_report_batch_size: int = Field(100, ge=1, le=500)
+    knowledge_job_timeout_seconds: int = Field(1800, ge=120, le=7200)
+    knowledge_uploads_per_hour: int = Field(30, ge=1, le=1000)
+    knowledge_capacity_mb: int = Field(1024, ge=1, le=100000)
+    knowledge_max_pages: int = Field(300, ge=1, le=2000)
+    knowledge_max_chunks: int = Field(10000, ge=10, le=20000)
     ocr_backend: str = 'tesseract'
     ocr_languages: str = 'chi_sim+eng'
     knowledge_max_upload_size_mb: int = Field(50, ge=1)
@@ -132,6 +162,16 @@ class Settings(BaseSettings):
     @classmethod
     def optional_dimension(cls, value):
         return None if value == '' else value
+
+    @model_validator(mode='after')
+    def knowledge_limits(self):
+        from zoneinfo import ZoneInfo
+        ZoneInfo(self.knowledge_report_timezone)
+        if self.knowledge_chunk_overlap >= self.knowledge_chunk_size:
+            raise ValueError('Chunk overlap must be smaller than chunk size')
+        if self.knowledge_final_top_k > self.knowledge_fusion_top_k:
+            raise ValueError('Final top K exceeds fusion top K')
+        return self
 
     def database_url(self):
         return URL.create('mysql+pymysql', username=self.db_user, password=self.db_password,

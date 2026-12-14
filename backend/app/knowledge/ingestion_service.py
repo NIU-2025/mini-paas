@@ -11,6 +11,8 @@ from app.core.config import settings
 from app.models.knowledge import KnowledgeDocument as Document, KnowledgeVersion as Version, KnowledgeChunk as Chunk, utcnow
 from . import storage, chunker, parser_registry
 from .errors import IngestionError, LeaseLost
+from .identity import identity
+from app.models.knowledge import KnowledgeAudit
 from .job_queue import transaction, advance, succeed, failure
 
 log = logging.getLogger(__name__)
@@ -27,16 +29,27 @@ class Ingestion:
     def run(self):
         try:
             with transaction(self.lease) as (db, job):
-                deleting = job.job_type == 'delete'
+                action = job.job_type
                 self.doc = db.get(Document, job.document_id)
                 self.version = db.get(Version, job.version_id)
                 db.expunge(self.doc)
                 db.expunge(self.version)
-            if deleting:
+            if action == 'delete':
                 self.cleanup()
+            elif action == 'prune':
+                with transaction(self.lease) as (db, job):
+                    self.store.require_identity(db)
+                    doc = db.scalar(select(Document).where(Document.id==job.document_id).with_for_update())
+                    if doc.current_version_id == job.version_id or self.version.status != 'superseded':
+                        raise IngestionError('current_version', '不能清理当前版本')
+                    self.store.prune(doc.id, job.version_id)
+                    db.execute(update(Chunk).where(Chunk.version_id==job.version_id).values(index_status='pruned'))
+                    doc.status = 'active'
+                    succeed(job)
             else:
                 self.prepare()
-                self.index()
+                if action != 'restore' or not self.verify_history():
+                    self.index()
                 self.activate()
         except LeaseLost:
             raise
@@ -65,6 +78,13 @@ class Ingestion:
         with path.open('rb') as handle:
             if hashlib.file_digest(handle, 'sha256').hexdigest() != v.content_sha256:
                 raise IngestionError('file_changed', '原文件校验失败，请重新上传')
+        if v.status=='superseded':
+            if not v.chunk_count or v.embedding_identity != identity() or v.index_generation != settings.qdrant_collection:
+                raise IngestionError('restore_identity', '历史索引代际不匹配，请先执行索引迁移')
+            with transaction(self.lease) as (db, job):
+                self.store.require_identity(db)
+                job.steps = {**job.steps, 'parsing':'skipped','ocr':'skipped','cleaning':'skipped','chunking':'skipped'}
+            return
         if v.chunk_count:
             # A committed split is immutable, even if tokenizer settings have since changed.
             with transaction(self.lease) as (db, job):
@@ -83,8 +103,8 @@ class Ingestion:
                       overlap=settings.knowledge_chunk_overlap)
         pieces = []
         for piece in chunker.split(blocks, **params):
-            if len(pieces) >= 10000:
-                raise IngestionError('too_many_chunks', '分块数超过一万，请拆分文件后上传')
+            if len(pieces) >= settings.knowledge_max_chunks:
+                raise IngestionError('too_many_chunks', '分块数超限，请拆分文件后上传')
             pieces.append(piece)
         if not pieces:
             raise IngestionError('empty_document', '未识别到有效文字，请检查文件内容或图片清晰度')
@@ -123,11 +143,25 @@ class Ingestion:
         with transaction(self.lease) as (db, _):
             db.execute(update(Chunk).where(Chunk.id.in_(self.batch)).values(**values))
 
+    def verify_history(self):
+        if self.store.count(self.version.id) != self.version.chunk_count:
+            return False
+        for rows in self.batches('verifying', 50, 45):
+            if any(c.index_status!='succeeded' or c.embedding_status!='succeeded' for c in rows):
+                return False
+            self.store.verify(self.doc, rows)
+        with transaction(self.lease) as (_, job):
+            job.steps = {**job.steps, 'embedding':'skipped', 'indexing':'skipped'}
+        return True
+
     def index(self):
         v = self.version
         with transaction(self.lease) as (db, job):
             advance(job, 'embedding', 41)
+            self.store.require_identity(db)
             version = db.get(Version, v.id)
+            version.embedding_identity = identity()
+            version.index_generation = settings.qdrant_collection
             version.embedding_model = settings.embedding_model
             version.embedding_dimension = settings.embedding_dimensions
         # Keep only one batch in memory. Retry regenerates the scratch file.
@@ -165,19 +199,22 @@ class Ingestion:
             version = db.get(Version, job.version_id)
             count = db.scalar(select(func.count(Chunk.id)).where(Chunk.version_id == version.id,
                               Chunk.embedding_status == 'succeeded', Chunk.index_status == 'succeeded'))
-            if count != version.chunk_count or not count or doc.deleted_at or version.status != 'processing':
+            expected = 'superseded' if job.job_type=='restore' else 'processing'
+            if (count != version.chunk_count or not count or doc.deleted_at or version.status != expected
+                    or doc.current_version_id != job.previous_version_id):
                 raise IngestionError('activation_failed', '版本状态或分块校验失败，未切换生效版本')
             old_id = doc.current_version_id
             self.store.mark(version.id, True)
             if old_id:
-                self.store.mark(old_id, False)
                 db.get(Version, old_id).status = 'superseded'
             if job.lease_until <= utcnow():
                 raise LeaseLost
             doc.current_version_id = version.id
             doc.status = version.status = 'active'
             version.activated_at = utcnow()
-            job.sync_pending = False
+            job.sync_pending = bool(old_id)
+            db.add(KnowledgeAudit(actor_id=job.actor_id, action='activated', document_id=doc.id,
+                                  version_id=version.id, details={'previous': old_id}))
             succeed(job)
 
     def fail(self, exc):
@@ -195,7 +232,9 @@ class Ingestion:
             if not self.doc.deleted_at:
                 raise IngestionError('delete_cancelled', '文档未标记删除')
             keys = db.scalars(select(Version.storage_key).where(Version.document_id == job.document_id)).all()
-        self.store.delete(self.doc.id)
+        with transaction(self.lease) as (db, _):
+            self.store.require_identity(db)
+            self.store.delete(self.doc.id)
         self.progress('cleaning', 60)
         for key in keys:
             storage.remove(key)

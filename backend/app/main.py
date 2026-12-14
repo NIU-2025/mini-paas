@@ -22,6 +22,7 @@ from app.api.terminal import router as terminal_router
 from app.api.agent import router as agent_router
 from app.api.admin_agent import router as admin_agent_router
 from app.api.knowledge import router as knowledge_router
+from app.api.knowledge_reports import router as reports_router
 
 logger = logging.getLogger('uvicorn.error')
 
@@ -101,6 +102,7 @@ app.include_router(terminal_router)
 app.include_router(agent_router)
 app.include_router(admin_agent_router)
 app.include_router(knowledge_router)
+app.include_router(reports_router)
 
 
 @app.exception_handler(RequestValidationError)

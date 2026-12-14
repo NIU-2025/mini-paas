@@ -38,6 +38,8 @@ spec:
               valueFrom:
                 configMapKeyRef: {name: knowledge-config, key: KNOWLEDGE_MAX_UPLOAD_SIZE_MB}
           envFrom:
+            - configMapRef: {name: knowledge-config}
+            - secretRef: {name: knowledge-secret, optional: true}
             - secretRef: {name: build-registry-api, optional: true}
             - configMapRef: {name: backend-config}
             - secretRef: {name: backend-db-secret}

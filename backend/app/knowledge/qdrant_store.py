@@ -38,11 +38,28 @@ def payload(doc, chunk):
 
 
 class QdrantStore:
-    def __init__(self, config):
+    def __init__(self, config, timeout=20):
         self.client = QdrantClient(url=config.qdrant_url, api_key=config.qdrant_api_key or None,
-                                   timeout=20, check_compatibility=False)
+                                   timeout=timeout, check_compatibility=False)
         self.name = config.qdrant_collection
         self.dimension = config.embedding_dimensions
+
+    def search_schema(self):
+        info = self.client.get_collection(self.name)
+        vectors = info.config.params.vectors
+        dense = vectors.get('dense') if isinstance(vectors, dict) else None
+        if not dense or dense.size != self.dimension or dense.distance != m.Distance.COSINE:
+            raise IngestionError('index_dimension', '向量集合维度或距离配置不兼容')
+        return self.text_ready(info)
+
+    def candidates(self, filters, query, limit, timeout):
+        lexical = isinstance(query, str)
+        rows = self.client.query_points(collection_name=self.name,
+            query=m.TextQuery(text=query) if lexical else query,
+            using='chunk_text' if lexical else 'dense', query_filter=filters, limit=limit,
+            with_payload=['doc_id', 'version_id', 'chunk_id'], with_vectors=False, timeout=timeout).points
+        return [(str(p.id), (p.payload or {}).get('doc_id'), (p.payload or {}).get('version_id'))
+                for p in rows if (p.payload or {}).get('chunk_id') == str(p.id)]
 
     @remote
     def ensure(self):
@@ -92,13 +109,13 @@ class QdrantStore:
         self.client.upsert(self.name, points, wait=True)
 
     @remote
-    def verify(self, doc, chunks):
+    def verify(self, doc, chunks, current=False):
         points = self.client.retrieve(self.name, ids=[c.chunk_uid for c in chunks],
                                       with_payload=True, with_vectors=['dense'])
         by_id = {str(p.id): p for p in points}
         for c in chunks:
             point = by_id.get(c.chunk_uid)
-            if (not point or point.payload != payload(doc, c) or not isinstance(point.vector, dict)
+            if (not point or point.payload != dict(payload(doc, c), is_current=current) or not isinstance(point.vector, dict)
                     or len(point.vector.get('dense', [])) != self.dimension):
                 raise IngestionError('point_mismatch', '向量库中的正文、归属或向量维度校验失败', True)
 
@@ -115,3 +132,12 @@ class QdrantStore:
     def delete(self, doc_id):
         if self.client.collection_exists(self.name):
             self.client.delete(self.name, points_selector=m.FilterSelector(filter=selector(doc_id=doc_id)), wait=True)
+
+    def require_identity(self, db):
+        from .identity import check_index
+        check_index(db)
+
+    @remote
+    def prune(self, doc_id, version_id):
+        filters = selector(doc_id=doc_id, version_id=version_id)
+        self.client.delete(self.name, points_selector=m.FilterSelector(filter=filters), wait=True)

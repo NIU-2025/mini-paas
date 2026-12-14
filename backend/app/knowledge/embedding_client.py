@@ -10,7 +10,7 @@ class EmbeddingClient:
         self.config = config
         self.post = post
 
-    def embed(self, texts):
+    def embed(self, texts, *, timeout=45):
         c = self.config
         if not all((c.embedding_api_base_url, c.embedding_api_key, c.embedding_model, c.embedding_dimensions)):
             raise IngestionError('embedding_config', '请管理员配置向量服务地址、密钥、模型和维度')
@@ -18,7 +18,7 @@ class EmbeddingClient:
             response = self.post(c.embedding_api_base_url.rstrip('/') + '/embeddings',
                                  headers={'Authorization': 'Bearer ' + c.embedding_api_key},
                                  json={'model': c.embedding_model, 'input': texts, 'dimensions': c.embedding_dimensions},
-                                 timeout=45)
+                                 timeout=timeout)
         except httpx.TransportError:
             raise IngestionError('embedding_connection', '向量服务连接失败或超时，请稍后再试', True) from None
         # Retries are scheduled by the durable job queue, including after a restart.

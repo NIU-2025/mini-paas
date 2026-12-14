@@ -32,6 +32,8 @@ def failure(db, job, error):
         return
     job.status = 'failed'
     job.finished_at = utcnow()
+    if job.job_type in ('restore','prune'):
+        db.get(Document, job.document_id).status = 'failed'
     if job.job_type == 'ingest':
         version = db.get(Version, job.version_id)
         version.status = 'failed'
@@ -52,7 +54,8 @@ def claim():
             return None
         job.attempt_count += 1
         job.started_at = job.started_at or now
-        job.status = job.current_step = 'validating' if job.job_type == 'ingest' else 'cleaning'
+        job.attempt_started_at = now
+        job.status = job.current_step = 'validating' if job.job_type in ('ingest','restore') else 'cleaning'
         job.steps = {k: 'running' if k == job.status else 'pending' for k in job.steps}
         job.progress_percent = 3
         job.error_message = job.error_code = None
@@ -63,7 +66,8 @@ def claim():
 
 
 def ownership(lease):
-    return (Job.id == lease.id, Job.lease_owner == lease.owner, Job.lease_until > utcnow())
+    return (Job.id == lease.id, Job.lease_owner == lease.owner, Job.lease_until > utcnow(),
+            Job.attempt_started_at > utcnow()-timedelta(seconds=settings.knowledge_job_timeout_seconds))
 
 
 def heartbeat(lease):
@@ -85,13 +89,14 @@ def reconcile_switch(store):
         doc = db.scalar(select(Document).where(Document.id == job.document_id).with_for_update())
         try:
             if not doc.deleted_at:
+                store.require_identity(db)
                 if doc.current_version_id:
                     store.mark(doc.current_version_id, True)
-                if doc.current_version_id != job.version_id:
-                    store.mark(job.version_id, False)
+                for version_id in {job.version_id, job.previous_version_id} - {None, doc.current_version_id}:
+                    store.mark(version_id, False)
             job.sync_pending = False
         except IngestionError:
-            if job.status == 'failed':
+            if job.status in TERMINAL:
                 job.next_attempt_at = now + timedelta(seconds=60)
 
 

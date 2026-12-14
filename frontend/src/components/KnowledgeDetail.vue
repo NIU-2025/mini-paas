@@ -1,12 +1,31 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { useUserStore } from '../stores/user'
+import { safeReport } from '../utils/reportPreview'
 import * as api from '../api/knowledge'
 import { labels, message, locator, newChunkState } from '../utils/knowledge'
 
-const props = defineProps({ id: Number, job: Object })
-const emit = defineEmits(['close'])
-const doc = ref(null), history = ref([]), version = ref(null), parts = ref(newChunkState())
+const props = defineProps({ id: Number, job: Object, initialVersion: Number, manage: Boolean })
+const emit = defineEmits(['close','track'])
+const admin = useUserStore().hasRole('admin')
+const report = ref(''), version = ref(null)
+async function act(row, action) {
+  try {
+    await ElMessageBox.confirm(action === 'restore' ? '校验通过后将切换到所选版本，缺失向量会重新生成并可能产生费用。' : '清理历史向量后仍保留原件和统计事实，恢复时可能产生费用。', '确认版本操作')
+    const { data } = await api.historyAction(props.id, row.id, action)
+    emit('track', { job: data, title: doc.value.title })
+  } catch (e) { if (e instanceof Error) ElMessage.error(message(e)) }
+}
+watch(() => version.value, async id => {
+  report.value = ''
+  if (!id || doc.value?.source_type !== 'report') return
+  try {
+    const { data } = await api.preview(props.id, id)
+    if (id === version.value) report.value = safeReport(data)
+  } catch { ElMessage.warning('暂时无法预览，请下载原件查看') }
+}, { flush:'post' })
+const doc = ref(null), history = ref([]), parts = ref(newChunkState())
 const selected = computed(() => history.value.find(v => v.id === version.value))
 const pages = computed(() => Object.values(selected.value?.processing_metadata?.ocr_pages || {}))
 let serial = 0
@@ -15,7 +34,7 @@ async function refresh() {
     const [info, versions] = await Promise.all([api.detail(props.id), api.versions(props.id)])
     doc.value = info.data
     history.value = versions.data
-    version.value ??= info.data.current_version_id || versions.data[0]?.id
+    version.value ??= props.initialVersion || info.data.current_version_id || versions.data[0]?.id
     await loadChunks()
   } catch (error) { ElMessage.error(message(error)) }
 }
@@ -49,16 +68,25 @@ onMounted(refresh)
         <el-table-column label="文件名" prop="original_filename" min-width="140" show-overflow-tooltip />
         <el-table-column label="状态" width="110"><template #default="{ row }">{{ labels[row.status] }}</template></el-table-column>
         <el-table-column label="分块" prop="chunk_count" width="75" />
-        <el-table-column label="操作" width="156">
+        <el-table-column label="操作" min-width="220">
           <template #default="{ row }">
             <el-button link type="primary" @click="version = row.id">{{ version === row.id ? '已选中' : '选择' }}</el-button>
             <el-button link type="primary" @click="download(row)">下载原件</el-button>
+            <template v-if="manage && row.status === 'superseded' && doc.status !== 'processing'">
+              <el-button v-if="admin || doc.source_type === 'upload'" link type="primary" @click="act(row,'restore')">回滚</el-button>
+              <el-button v-if="admin" link type="danger" @click="act(row,'prune')">清理索引</el-button>
+            </template>
           </template>
         </el-table-column>
       </el-table>
       <template v-if="selected">
         <h3>V{{ selected.version_number }} · {{ selected.original_filename }}</h3>
         <p>{{ (selected.file_size / 1024).toFixed(1) }} KiB · {{ new Date(selected.created_at + 'Z').toLocaleString('zh-CN') }}</p>
+        <template v-if="doc.source_type === 'report'">
+          <p>{{ doc.period_start }} 至 {{ doc.period_end }}（不含） · 覆盖 {{ selected.quality?.covered }}/{{ selected.quality?.days }} 天</p>
+          <el-alert v-if="selected.generation_reason" type="warning" :title="selected.generation_reason" :closable="false"/>
+          <article class="preview" v-html="report"></article>
+        </template>
         <el-alert v-if="selected.error_message" type="error" :closable="false" :title="selected.error_message" />
         <details v-if="pages.length"><summary>图片文字识别 · {{ pages.length }} 页</summary>
           <p v-for="p in pages" :key="p.page">第 {{ p.page }} 页 · {{ labels[p.status] }} {{ p.error_message }}</p>
@@ -80,6 +108,8 @@ onMounted(refresh)
   </el-drawer>
 </template>
 <style scoped>
+.preview { overflow:auto }
+.preview :deep(td),.preview :deep(th) { padding:7px; border:1px solid var(--el-border-color) }
 h2,h3,article { overflow-wrap:anywhere }
 h3 { margin:24px 0 12px }
 p { color:var(--text-secondary); line-height:1.6 }

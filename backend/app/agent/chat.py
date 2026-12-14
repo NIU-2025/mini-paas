@@ -17,6 +17,8 @@ from app.agent.prompts.manager import load_prompt
 from app.agent.runs import finish_run, utcnow
 from app.agent.tools.dispatcher import bounded_result, dispatch
 from app.agent.tools.platform import build_registry
+from app.agent.tools.knowledge import TOOLS
+from app.knowledge.evidence import pack, size
 from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models import User
@@ -74,7 +76,9 @@ def _context(user_id, conversation_id, run_id):
         question = messages[0].content if messages else ''
         memories = relevant_memories(db, user_id, question, settings.agent_memory_token_budget)
         sequence = conversation.summary_until_sequence_no
-        rows = [SimpleNamespace(role=m.role, content=m.content, sequence_no=m.sequence_no) for m in reversed(messages)]
+        # Knowledge answers are snapshots. Never copy them into new turns or lossy summaries.
+        rows = [SimpleNamespace(role=m.role, content=m.content, sequence_no=m.sequence_no) for m in reversed(messages)
+                if not (getattr(m, 'message_metadata', None) or {}).get('knowledge_sources')]
         old, recent = partition_history(rows, sequence, settings.agent_recent_turns)
         db.commit()
         return roles, [(m.role, m.content) for m in recent], summary, memories, old, sequence
@@ -120,9 +124,9 @@ def _mark_tool_timeout(run_id, call_id):
         db.commit()
 
 
-def _finish(user_id, conversation_id, run_id, status, content, error_code, token_usage):
+def _finish(user_id, conversation_id, run_id, status, content, error_code, token_usage, sources=None):
     with SessionLocal() as db:
-        return finish_run(db, user_id, conversation_id, run_id, status, content, error_code, token_usage)
+        return finish_run(db, user_id, conversation_id, run_id, status, content, error_code, token_usage, sources=sources)
 
 
 def _already_cancelled(user_id, run_id):
@@ -181,6 +185,9 @@ def start_chat(user_id, conversation_id, run_id, queue, checkpointer=None):
 async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
     trace = None
     remaining_tool_bytes = max(0, settings.agent_tool_result_token_budget)
+    sources = []
+    searches = 0
+    knowledge_tokens = knowledge_bytes = 0
     usage = {'input_tokens': 0, 'output_tokens': 0, 'total_tokens': 0}
     usage_recorded = False
     async def emit(event, data):
@@ -198,6 +205,11 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
                 return
 
     async def tool_call(call):
+        nonlocal searches
+        if call['name'] in TOOLS:
+            if searches >= settings.knowledge_max_searches_per_run or not knowledge_bytes:
+                return dict(ok=False, tool_name=call['name'], data=None, error={'code': 'LIMIT', 'message': '检索预算已用尽'})
+            searches += 1
         started = monotonic()
         result = {}
         registered = registry.get(call['name'])
@@ -208,7 +220,8 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
         cancelled = Event()
         try:
             result = await asyncio.wait_for(asyncio.to_thread(_dispatch, user_id, conversation_id, run_id, call, cancelled),
-                                            timeout=settings.agent_tool_timeout_seconds)
+                                            timeout=settings.knowledge_search_timeout_seconds if display_name in TOOLS
+                                            else settings.agent_tool_timeout_seconds)
         except asyncio.TimeoutError:
             cancelled.set()
             await asyncio.to_thread(_mark_tool_timeout, run_id, call['id'])
@@ -226,17 +239,30 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
                             'status': payload.get('status') or ('available' if result.get('ok') else 'unavailable'),
                             'duration_ms': int((monotonic() - started) * 1000)}
                 _safe(span.update, metadata=metadata)
+                if display_name in TOOLS:
+                    _safe(span.update, metadata={'timings': payload.get('timings'), 'count': payload.get('candidate_count'),
+                                                'mode': payload.get('retrieval_mode'), 'rerank': payload.get('rerank_status')})
                 _safe(span.end)
         event = 'tool_completed' if result.get('ok') else 'tool_failed'
         await emit(event, {'tool': display_name, 'tool_call_id': call['id'], 'duration_ms': result.get('duration_ms')})
         return result
 
     def budget_results(results):
-        nonlocal remaining_tool_bytes
+        nonlocal remaining_tool_bytes, knowledge_bytes, knowledge_tokens
         # Share the remaining context in call order, independently of completion order.
         sizes = [len(json.dumps(r.get('data'), ensure_ascii=False, default=str).encode()) for r in results]
         limited = list(results)
         for i, idx in enumerate(sorted(range(len(results)), key=sizes.__getitem__)):
+            item = results[idx]
+            if item.get('tool_name') in TOOLS and item.get('data'):
+                import tiktoken
+                data = pack(item['data'], len(sources), knowledge_bytes, knowledge_tokens)
+                limited[idx] = dict(item, data=data)
+                sources.extend({k: v for k, v in hit.items() if k != 'content'} for hit in data['hits'])
+                knowledge_bytes = max(0, knowledge_bytes - size(data))
+                knowledge_tokens = max(0, knowledge_tokens - len(tiktoken.get_encoding(
+                    settings.knowledge_tokenizer).encode_ordinary(json.dumps(data, ensure_ascii=False, default=str))))
+                continue
             share = remaining_tool_bytes // (len(results) - i)
             limited[idx] = bounded_result(results[idx], share)
             remaining_tool_bytes -= min(share, sizes[idx])
@@ -277,10 +303,20 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
                     image_build = False
                 if trace:
                     _safe(trace.update, metadata={'prompt_version': prompt_version})
-            if writes_enabled or image_build:
-                await asyncio.to_thread(_set_prompt_version, run_id, prompt_version)
             registry = build_registry(enable_writes=writes_enabled)
             visible_tools = [tool for tool in registry.visible(roles) if image_build or tool.resource_scope != 'platform']
+            knowledge = any(tool.name in TOOLS for tool in visible_tools)
+            if knowledge:
+                try:
+                    prompt, prompt_version = load_prompt(include_write=writes_enabled, include_image_build=image_build,
+                                                         include_knowledge=True)
+                except (OSError, ValueError):
+                    knowledge = False
+                    visible_tools = [tool for tool in visible_tools if tool.name not in TOOLS]
+            if writes_enabled or image_build or knowledge:
+                await asyncio.to_thread(_set_prompt_version, run_id, prompt_version)
+                if trace:
+                    _safe(trace.update, metadata={'prompt_version': prompt_version})
             schemas = []
             for tool in visible_tools:
                 schema = tool.admin_input_schema if 'admin' in roles and tool.admin_input_schema else tool.input_schema
@@ -328,6 +364,15 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
             messages.extend(HumanMessage(content=content) if role == 'user' else AIMessage(content=content)
                             for role, content in history)
             model = raw_model.bind_tools(schemas)
+            if knowledge:
+                import tiktoken
+                enc = tiktoken.get_encoding(settings.knowledge_tokenizer)
+                used = sum(len(enc.encode_ordinary(m.content)) + 8 for m in messages)
+                used += len(enc.encode_ordinary(json.dumps(schemas, ensure_ascii=False)))
+                remaining = max(0, settings.agent_context_token_budget - used - settings.llm_max_output_tokens - 512)
+                knowledge_tokens = min(settings.knowledge_context_max_tokens, remaining)
+                remaining_tool_bytes = min(remaining_tool_bytes, remaining - knowledge_tokens)
+                knowledge_bytes = settings.knowledge_context_max_bytes if knowledge_tokens >= 128 else 0
             final = None
             current_stream = ''
             async def on_token(text):
@@ -338,6 +383,8 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
 
             from app.agent.operation_workflow import prepare_agent_operation
             async def prepare_write(call):
+                if sources:
+                    return {'ok': False, 'message': '引用知识库后，请单独发起写操作。'}
                 if call['name'] == 'prepare_image_build' and not image_build:
                     return {'ok': False, 'message': '镜像构建不可用'}
                 await emit('status', {'stage': 'prechecking', 'message': '正在检查操作条件'})
@@ -399,7 +446,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
     try:
         if status != 'awaiting_approval':
             finished = await asyncio.to_thread(_finish, user_id, conversation_id, run_id, status, content, error_code,
-                                               usage if usage_recorded else None)
+                                               usage if usage_recorded else None, sources)
             if not finished and not (status == 'cancelled' and await asyncio.to_thread(_already_cancelled, user_id, run_id)):
                 raise RuntimeError('run could not be finalized')
     except Exception:
@@ -413,7 +460,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
         if status == 'awaiting_approval':
             pass
         elif status == 'succeeded':
-            await emit('run_completed', {'run_id': run_id, 'status': status})
+            await emit('run_completed', {'run_id': run_id, 'status': status, 'sources': sources})
         elif status == 'cancelled':
             await emit('run_cancelled', {'run_id': run_id, 'status': status})
         else:

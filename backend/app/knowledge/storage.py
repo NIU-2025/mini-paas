@@ -69,7 +69,16 @@ def check_content(path, ext):
 
 
 def save(upload: UploadFile):
-    name = (upload.filename or '').strip()
+    return save_stream(upload.filename, upload.content_type, upload.file)
+
+
+def save_generated_markdown(title, content):
+    from io import BytesIO
+    return save_stream(title + '.md', 'text/markdown', BytesIO(content.encode('utf-8')))
+
+
+def save_stream(filename, content_type, stream):
+    name = (filename or '').strip()
     if not name or len(name) > 255 or re.search(r'[/\\:\x00-\x1f\x7f]', name):
         raise HTTPException(422, '文件名无效，请去掉路径和特殊字符')
     ext = Path(name).suffix.lower().lstrip('.')
@@ -80,7 +89,7 @@ def save(upload: UploadFile):
         allowed.update({'text/plain', 'text/x-markdown'})
     if ext in OFFICE:
         allowed.add('application/zip')
-    if (upload.content_type or '').split(';')[0].lower() not in allowed:
+    if (content_type or '').split(';')[0].lower() not in allowed:
         raise HTTPException(415, '文件类型与扩展名不一致，请检查文件格式')
     limit = settings.knowledge_max_upload_size_mb
     key = f'{uuid4().hex}.{ext}'
@@ -90,7 +99,7 @@ def save(upload: UploadFile):
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with temp.open('xb') as handle:
-            while block := upload.file.read(1024 * 1024):
+            while block := stream.read(1024 * 1024):
                 size += len(block)
                 if size > limit * 1024**2:
                     raise HTTPException(413, f'单个文件不能超过 {limit} MiB')

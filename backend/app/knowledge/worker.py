@@ -3,7 +3,8 @@ import logging
 import multiprocessing
 import sys
 import time
-from threading import Event, Thread
+from threading import Event, Thread, Timer
+import os
 
 from app.core.config import settings
 from .embedding_client import EmbeddingClient
@@ -38,9 +39,14 @@ def consume():
             stop = Event()
             thread = Thread(target=renew, args=(lease, stop), daemon=True)
             thread.start()
+            # Restart a worker blocked in native parsing and let the lease expire.
+            watchdog = Timer(settings.knowledge_job_timeout_seconds, os._exit, args=(124,))
+            watchdog.daemon = True
+            watchdog.start()
             try:
                 Ingestion(lease, embedding, store).run()
             finally:
+                watchdog.cancel()
                 stop.set()
                 thread.join(timeout=2)
         except LeaseLost:
@@ -52,7 +58,10 @@ def consume():
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--init']:
-        QdrantStore(settings).ensure()
+        from app.db.session import SessionLocal
+        from .maintenance import register
+        with SessionLocal.begin() as db:
+            register(db, QdrantStore(settings))
         print('Knowledge collection ready')
     elif settings.knowledge_worker_concurrency == 1:
         consume()
