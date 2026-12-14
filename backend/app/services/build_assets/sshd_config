@@ -1,0 +1,16 @@
+Port 22
+PermitRootLogin no
+PasswordAuthentication yes
+PermitEmptyPasswords no
+KbdInteractiveAuthentication no
+AllowUsers developer
+MaxAuthTries 3
+LoginGraceTime 30
+UsePAM yes
+HostKey /run/ssh-hostkeys/ssh_host_ed25519_key
+Subsystem sftp internal-sftp
+AllowAgentForwarding no
+AllowTcpForwarding no
+X11Forwarding no
+GatewayPorts no
+PermitTunnel no

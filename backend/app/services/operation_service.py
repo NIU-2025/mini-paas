@@ -27,6 +27,8 @@ def operation_info(operation):
     arguments = payload.get('arguments', payload)
     preview = {key: arguments[key] for key in ('instance_id', 'name', 'image_id', 'cpu_millicores',
         'memory_mib', 'storage_gib', 'ssh_enabled') if isinstance(arguments, dict) and key in arguments}
+    if getattr(operation, 'action_type', None) == 'image_build' and isinstance(payload.get('build_preview'), dict):
+        preview['build'] = payload['build_preview']
     image = payload.get('image_preview')
     if isinstance(image, dict):
         preview['image'] = {key: image[key] for key in ('image_id', 'image_ref', 'display_name', 'ssh_supported') if key in image}
@@ -84,7 +86,7 @@ def bind_approved_intent(operation, user, instance, action):
 def prepare_operation(db, *, user, run, tool_call_id, action, payload, resource_name, namespace, ttl_seconds):
     if not tool_call_id or len(tool_call_id) > 64:
         raise ValueError('invalid tool call id')
-    if action not in ('create', 'start', 'stop', 'restart', 'delete'):
+    if action not in ('create', 'start', 'stop', 'restart', 'delete', 'image_build'):
         raise ValueError('invalid action')
     if run.user_id != user.id or run.status != 'running':
         raise OperationConflict('run is not eligible')
@@ -93,7 +95,8 @@ def prepare_operation(db, *, user, run, tool_call_id, action, payload, resource_
     now = utcnow()
     operation = OperationAudit(operation_id=str(uuid4()), run_id=run.id, tool_call_id=tool_call_id,
         actor_user_id=user.id, target_user_id=user.id, actor_name_snapshot=user.username,
-        target_name_snapshot=user.username, source='agent', action_type=action, resource_type='instance',
+        target_name_snapshot=user.username, source='agent', action_type=action,
+        resource_type='image_build' if action == 'image_build' else 'instance',
         resource_name=resource_name, namespace_snapshot=namespace, request_payload=payload,
         payload_hash=payload_hash(payload), approval_status='pending', execution_status='pending',
         expires_at=now + timedelta(seconds=ttl_seconds))

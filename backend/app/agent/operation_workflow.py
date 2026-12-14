@@ -12,6 +12,8 @@ from app.db.session import SessionLocal
 from app.models import User, ContainerImage, Role
 from app.models.user import user_roles
 from app.models.agent import AgentConversation, AgentRun, AgentToolExecution, OperationAudit
+from app.services import image_build_service as builds
+from app.services.image_build_registry import BuildError
 from app.services.operation_preflight import check_operation, PreflightError
 from app.services.operation_service import prepare_operation, approved_operation_for_execution, payload_hash, OperationConflict, OperationNotFound
 from app.services.resource_quota_service import QuotaError, check_synced, lock_user_quota
@@ -30,16 +32,20 @@ def _current_authorized(db, user, tool):
 def prepare_agent_operation(user_id, conversation_id, run_id, call):
     registry = build_registry(enable_writes=True)
     tool = registry.get(call.get('name'))
-    if tool is None or tool.risk_level != 'write' or not tool.requires_approval:
+    if tool is None or not tool.enabled or tool.risk_level != 'write' or not tool.requires_approval:
         return {'ok': False, 'message': '操作不可用'}
-    action = tool.name.removesuffix('_instance')
+    action = 'image_build' if tool.name == 'prepare_image_build' else tool.name.removesuffix('_instance')
     with SessionLocal() as db:
         try:
             user = db.scalars(select(User).options(selectinload(User.roles)).where(User.id == user_id)).first()
             if user is None or not allowed_for_user(user, tool):
                 return {'ok': False, 'message': '没有权限执行该操作'}
-            args = tool.input_schema.model_validate(call.get('args')).model_dump()
-            snapshot = check_operation(db, user, action, args)
+            args = tool.input_schema.model_validate(call.get('args'))
+            if action == 'image_build':
+                db.rollback()
+                inputs = builds.prepare_inputs(db, args)
+            else:
+                snapshot = check_operation(db, user, action, args.model_dump())
             # Preflight may release its read transaction. Lock in the same order as run creation.
             conversation = db.scalars(select(AgentConversation).where(AgentConversation.id == conversation_id,
                 AgentConversation.user_id == user_id).with_for_update()).first()
@@ -49,25 +55,43 @@ def prepare_agent_operation(user_id, conversation_id, run_id, call):
                               .with_for_update(read=True).execution_options(populate_existing=True)).first()
             if (conversation is None or conversation.active_run_id != run_id or run is None or
                     run.cancel_requested_at or not _current_authorized(db, user, tool) or
-                    user.namespace_name != snapshot['namespace'] or user.namespace_status != 'ready'):
+                    (action != 'image_build' and (user.namespace_name != snapshot['namespace'] or user.namespace_status != 'ready'))):
                 raise OperationConflict('authorization or run changed')
-            operation = prepare_operation(db, user=user, run=run, tool_call_id=call.get('id'), action=action,
-                payload=snapshot, resource_name=snapshot['resource_name'], namespace=snapshot['namespace'],
-                ttl_seconds=settings.agent_approval_ttl_seconds)
+            if action == 'image_build':
+                result = builds.plan(db, user, args, run=run, call_id=call.get('id'), inputs=inputs)
+                if result['result'] != 'new_build':
+                    if result['result'] == 'reusable':
+                        message = f"已有相同镜像 #{result['image_id']}，" + ('已启用' if result['is_active'] else '尚未启用')
+                        message += '。' + result['target_image_ref']
+                    else:
+                        message = f"已有相同构建任务 #{result['task']['id']}，状态 {result['task']['status']}，未重复提交。"
+                    db.add(AgentToolExecution(run_id=run_id, conversation_id=conversation_id, user_id=user_id,
+                        tool_call_id=call['id'], tool_name=tool.name, arguments={}, risk_level='write',
+                        authorization_status='allowed', execution_status='succeeded', started_at=utcnow(), finished_at=utcnow()))
+                    db.commit()
+                    return {'ok': True, 'message': message}
+                operation_id = result['operation_id']
+            else:
+                operation = prepare_operation(db, user=user, run=run, tool_call_id=call.get('id'), action=action,
+                    payload=snapshot, resource_name=snapshot['resource_name'], namespace=snapshot['namespace'],
+                    ttl_seconds=settings.agent_approval_ttl_seconds)
+                operation_id = operation.operation_id
             db.add(AgentToolExecution(run_id=run_id, conversation_id=conversation_id, user_id=user_id,
-                tool_call_id=call['id'], operation_id=operation.operation_id, tool_name=tool.name,
+                tool_call_id=call['id'], operation_id=operation_id, tool_name=tool.name,
                 arguments={}, risk_level='write', authorization_status='allowed',
                 execution_status='awaiting_approval', started_at=utcnow()))
-            operation_id = operation.operation_id
             db.commit()
             return {'ok': True, 'operation_id': operation_id}
+        except BuildError as error:
+            db.rollback()
+            return {'ok': False, 'message': str(error)}
         except PreflightError as error:
             db.rollback()
             return {'ok': False, 'message': error.message, 'code': error.code, 'details': error.details}
         except QuotaError as error:
             db.rollback()
             return {'ok': False, 'message': error.message, 'code': error.code}
-        except (ValidationError, TypeError, ValueError, OperationConflict):
+        except (ValidationError, TypeError, ValueError, IntegrityError, OperationConflict):
             db.rollback()
             return {'ok': False, 'message': '操作参数无效或状态已变化，请重新发起'}
 
@@ -86,14 +110,14 @@ def execute_agent_operation(user_id, conversation_id, run_id, operation_id, leas
                 OperationAudit.actor_user_id == user_id, OperationAudit.run_id == run_id)).first()
             if user is None or initial is None:
                 raise OperationNotFound()
-            tool = build_registry(enable_writes=True).get(initial.action_type + '_instance')
+            tool_name = 'prepare_image_build' if initial.action_type == 'image_build' else initial.action_type + '_instance'
+            tool = build_registry(enable_writes=True).get(tool_name)
             if tool is None or not allowed_for_user(user, tool):
                 raise OperationConflict('authorization changed')
             action, snapshot = initial.action_type, initial.request_payload
             if initial.intent_committed_at is not None:
                 return {'ok': True, 'message': '该操作已提交，请查看操作记录'}
-            current = check_operation(db, user, action, snapshot['arguments'])
-            if current != snapshot:
+            if action != 'image_build' and check_operation(db, user, action, snapshot['arguments']) != snapshot:
                 raise OperationConflict('operation target changed')
             core, apps = make_instance_clients() if action == 'create' else (None, None)
             conversation = db.scalars(select(AgentConversation).where(AgentConversation.id == conversation_id,
@@ -107,11 +131,17 @@ def execute_agent_operation(user_id, conversation_id, run_id, operation_id, leas
                     run.status not in ('running', 'resume_pending') or operation.run_id != run_id or
                     run.lease_owner != lease_owner or run.execution_epoch != epoch or not run.lease_until or
                     run.lease_until <= utcnow() or run.cancel_requested_at or not user or
-                    not _current_authorized(db, user, tool) or user.namespace_name != snapshot['namespace'] or
-                    user.namespace_status != 'ready' or user.namespace_name != user.username):
+                    not _current_authorized(db, user, tool) or (action != 'image_build' and (
+                        user.namespace_name != snapshot['namespace'] or user.namespace_status != 'ready' or
+                        user.namespace_name != user.username))):
                 raise OperationConflict('authorization or lease changed')
             if operation.intent_committed_at is not None:
                 return {'ok': True, 'message': '该操作已提交，请查看操作记录'}
+            if action == 'image_build':
+                task = builds.enqueue(db, user, operation)
+                message = f'镜像构建任务 #{task.id} 已排队，可在镜像管理查看进度、扫描和登记结果。'
+                db.commit()
+                return {'ok': True, 'message': message}
             if action == 'create':
                 body = InstanceCreate.model_validate(snapshot['arguments'])
                 quota = lock_user_quota(db, user_id)

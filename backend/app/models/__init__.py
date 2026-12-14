@@ -1,10 +1,11 @@
 from app.models.user import User, user_roles
 from app.models.role import Role
 from app.models.email_verification_code import EmailVerificationCode
+from app.models.image_build_task import ImageBuildTask
 from app.models.container_image import ContainerImage
 from app.models.instance import Instance
 from app.models.user_resource_quota import UserResourceQuota
 from app.models.instance_resource_allocation import InstanceResourceAllocation
 from app.models.agent import AgentConversation, AgentMessage, AgentMemory, AgentRun, AgentToolExecution, OperationAudit
 
-__all__ = ['User', 'Role', 'EmailVerificationCode', 'ContainerImage', 'Instance', 'user_roles', 'UserResourceQuota', 'InstanceResourceAllocation']
+__all__ = ['ImageBuildTask', 'User', 'Role', 'EmailVerificationCode', 'ContainerImage', 'Instance', 'user_roles', 'UserResourceQuota', 'InstanceResourceAllocation']
