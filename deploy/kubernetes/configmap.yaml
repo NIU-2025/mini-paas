@@ -48,6 +48,16 @@ data:
   REGISTRY_API_URL: "http://192.168.100.1:5000"
   REGISTRY_IMAGE_PREFIX: "DESKTOP-12UBIUV:5000"
   REGISTRY_REPOSITORY_PREFIX: "mini-paas/workloads/"
+  IMAGE_BUILD_ENABLED: "true"
+  BUILD_REGISTRY_SECRET: "" # 匿名推送和扫描。启用认证时填写 mini-paas-build 中的 Docker Secret 名称
+  BUILD_BLOCK_CRITICAL: "true"
+  BUILD_HUB_SOURCES: "https://registry-1.docker.io" # Docker Hub 源
+  BUILD_PIP_SOURCES: "https://pypi.org/simple" # PyPI 源
+  BUILD_NPM_SOURCES: "https://registry.npmjs.org" # NPM 源
+  BUILD_TIMEOUT_SECONDS: "3600"
+  BUILD_CPU: "1000m"
+  BUILD_MEMORY: "1536Mi"
+  BUILD_STORAGE: "12Gi"
   REGISTRY_HTTP_TIMEOUT_SECONDS: "8"
   SSH_ALLOWED_CIDRS: "10.120.0.0/16,192.168.100.1/32"
 

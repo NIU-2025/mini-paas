@@ -27,15 +27,18 @@ spec:
             - {name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true}
           startupProbe:
             exec: {command: ['pg_isready', '-h', '127.0.0.1', '-U', 'mini_paas_checkpoint_app', '-d', 'mini_paas_checkpoint']}
+            timeoutSeconds: 5
             periodSeconds: 5
             failureThreshold: 60
           readinessProbe:
             exec: {command: ['pg_isready', '-h', '127.0.0.1', '-U', 'mini_paas_checkpoint_app', '-d', 'mini_paas_checkpoint']}
+            timeoutSeconds: 5
             periodSeconds: 10
           livenessProbe:
             exec: {command: ['pg_isready', '-h', '127.0.0.1', '-U', 'mini_paas_checkpoint_app', '-d', 'mini_paas_checkpoint']}
+            timeoutSeconds: 5
             periodSeconds: 20
-            failureThreshold: 3
+            failureThreshold: 5
           resources:
             requests: {cpu: 100m, memory: 256Mi}
             limits: {cpu: 500m, memory: 512Mi}

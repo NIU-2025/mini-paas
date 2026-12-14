@@ -3,6 +3,8 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
+import ImageBuildPreview from '../components/image-build/ImageBuildPreview.vue'
+import BuildProgress from '../components/image-build/BuildProgress.vue'
 import ConversationList from '../components/ConversationList.vue'
 import { useMobileViewport } from '../composables/useMobileViewport'
 import * as agent from '../api/agent'
@@ -43,7 +45,8 @@ function handleComposerKeydown(event) {
 }
 
 const runLabels = { queued: '排队中', running: '执行中', preparing_approval: '准备确认', awaiting_approval: '等待确认', resume_pending: '等待恢复', succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' }
-const actionLabel = { create: '创建', start: '启动', stop: '停止', restart: '重启', delete: '删除' }
+const buildTaskId = ref(null)
+const actionLabel = { image_build: '构建镜像', create: '创建', start: '启动', stop: '停止', restart: '重启', delete: '删除' }
 const previewLabel = { instance_id: '实例 ID', name: '名称', image_id: '镜像 ID', image_ref: '镜像', cpu_millicores: 'CPU (m)', memory_mib: '内存 (MiB)', storage_gib: '磁盘 (GiB)', ssh_enabled: '启用 SSH' }
 const expiryTime = value => value ? Date.parse(/[zZ]|[+-]\d\d:\d\d$/.test(value) ? value : value + 'Z') : 0
 const remaining = value => Math.max(0, Math.ceil((expiryTime(value) - now.value) / 1000))
@@ -55,6 +58,7 @@ const messageKey = (message, index) => message.sequence_no ?? 'pending-' + index
 const html = text => DOMPurify.sanitize(marked.parse(text || '', { breaks: true }))
 async function refresh() { conversations.value = await agent.listConversations() }
 function resetConversation(item) {
+  buildTaskId.value = null
   selection++
   cancelStatusCheck()
   historyOpen.value = false
@@ -209,6 +213,9 @@ async function checkRun() {
     if (!['queued', 'running', 'preparing_approval', 'awaiting_approval', 'resume_pending'].includes(run.status)) {
       const loaded = await agent.listMessages(conversationId)
       if (controller.signal.aborted || runId.value !== id) return
+      if (run.operation?.action_type === 'image_build' && run.operation.approval_status === 'approved') {
+        buildTaskId.value = run.operation.resource_id
+      }
       runId.value = null
       pendingRequest.value = null
       // Keep any pages the user opened while this task was running.
@@ -312,7 +319,8 @@ onUnmounted(() => {
         <div v-if="approval" class="approval-card" role="region" aria-label="操作确认">
           <div class="approval-details">
             <strong>请确认操作：{{ actionLabel[approval.action_type] || approval.action_type }}</strong>
-            <p>实例：{{ approval.resource_name }}　工作空间：{{ approval.namespace }}</p>
+            <ImageBuildPreview v-if="approval.preview?.build" :plan="approval.preview.build" />
+            <p v-else>实例：{{ approval.resource_name }}　工作空间：{{ approval.namespace }}</p>
             <dl v-if="approval.preview"><template v-for="(value, key) in approval.preview" :key="key"><template v-if="previewLabel[key]"><dt>{{ previewLabel[key] }}</dt><dd>{{ typeof value === 'boolean' ? (value ? '是' : '否') : value }}</dd></template></template></dl>
             <p v-if="approval.preview?.image">镜像：{{ approval.preview.image.display_name || approval.preview.image.image_id }}（{{ approval.preview.image.image_ref }}）；支持 SSH：{{ approval.preview.image.ssh_supported ? '是' : '否' }}</p>
             <p v-if="approval.action_type === 'delete'">删除将清理实例工作空间及持久化数据。</p>
@@ -326,6 +334,7 @@ onUnmounted(() => {
         </div>
 
         <div class="chat-input">
+          <BuildProgress v-if="buildTaskId" :key="buildTaskId" :task-id="buildTaskId" @close="buildTaskId = null" />
           <div v-if="stage" class="stage" role="status" :title="stage">{{ stage }}</div>
           <el-input v-model="input" type="textarea" :rows="2" resize="none" maxlength="16000" placeholder="输入问题"
                     :disabled="composerDisabled" @keydown="handleComposerKeydown" />

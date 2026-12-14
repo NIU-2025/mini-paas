@@ -288,4 +288,7 @@ def build_registry(*, enable_writes=False):
     ]:
         registry.register(Tool(name, description, schema, _write_requires_workflow, frozenset({'user', 'admin'}),
             enabled=enable_writes, risk_level='write', requires_approval=True))
+    if settings.image_build_enabled:
+        from app.agent.tools.image_build import register
+        register(registry, EmptyInput, _write_requires_workflow, enable_writes)
     return registry

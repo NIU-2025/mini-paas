@@ -222,8 +222,10 @@ async def decide(operation_id: str, body: OperationDecision, request: Request,
         OperationAudit.actor_user_id == user_id)).first()
     if not operation:
         raise HTTPException(status_code=404, detail='操作不存在')
-    run = db.get(AgentRun, operation.run_id)
-    if not run or run.graph_version != 'phase2-v1':
+    if getattr(operation, 'action_type', None) == 'image_build' and not any(role.role_code == 'admin' for role in user.roles):
+        raise HTTPException(status_code=403, detail='仅管理员可以审批构建')
+    run = db.get(AgentRun, operation.run_id) if operation.run_id else None
+    if not run or run.graph_version not in ('phase2-v1', 'phase4-v1'):
         raise HTTPException(status_code=409, detail='审批版本不可恢复')
     checkpoint_run_id = operation.run_id
     approval_status = operation.approval_status

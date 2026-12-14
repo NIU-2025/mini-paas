@@ -20,3 +20,4 @@ langgraph-checkpoint==4.3.2
 langgraph-checkpoint-postgres==3.3.0
 psycopg[binary]==3.3.10
 psycopg-pool==3.3.4
+uv==0.8.22

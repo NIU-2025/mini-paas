@@ -47,7 +47,9 @@ def build_permission_context(registry, roles, visible_tools=None):
         lines.append('以下已启用的受限范围查询工具未授权给当前角色：')
         lines.extend(f'- {tool.description}' for tool in restricted)
     if any(tool.risk_level == 'write' for tool in available):
-        lines.append('写操作只能操作本人实例，必须由用户在确认卡片中批准；每次请求最多一项写操作。')
+        scope = '实例操作仅限本人实例，平台镜像构建仅限管理员' if any(
+            tool.resource_scope == 'platform' for tool in available) else '写操作只能操作本人实例'
+        lines.append(scope + '，必须由用户在确认卡片中批准；每次请求最多一项写操作。')
     lines.append('只能使用本次实际提供的工具；不得绕过权限或用个人资源数据代替集群级查询。'
                  '当前请求未提供某项工具，不代表平台整体不存在该功能。')
     return '\n'.join(lines)
@@ -255,8 +257,6 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
                     prompt, prompt_version = load_prompt()
             else:
                 prompt, prompt_version = load_prompt()
-            if writes_enabled:
-                await asyncio.to_thread(_set_prompt_version, run_id, prompt_version)
             trace = await asyncio.to_thread(create_trace, run_id, conversation_id, user_id, prompt_version)
             if trace:
                 try:
@@ -269,8 +269,18 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
             finally:
                 if context_span:
                     _safe(context_span.end)
+            image_build = settings.image_build_enabled and 'admin' in roles
+            if image_build:
+                try:
+                    prompt, prompt_version = load_prompt(include_write=writes_enabled, include_image_build=True)
+                except (OSError, ValueError):
+                    image_build = False
+                if trace:
+                    _safe(trace.update, metadata={'prompt_version': prompt_version})
+            if writes_enabled or image_build:
+                await asyncio.to_thread(_set_prompt_version, run_id, prompt_version)
             registry = build_registry(enable_writes=writes_enabled)
-            visible_tools = registry.visible(roles)
+            visible_tools = [tool for tool in registry.visible(roles) if image_build or tool.resource_scope != 'platform']
             schemas = []
             for tool in visible_tools:
                 schema = tool.admin_input_schema if 'admin' in roles and tool.admin_input_schema else tool.input_schema
@@ -328,6 +338,8 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
 
             from app.agent.operation_workflow import prepare_agent_operation
             async def prepare_write(call):
+                if call['name'] == 'prepare_image_build' and not image_build:
+                    return {'ok': False, 'message': '镜像构建不可用'}
                 await emit('status', {'stage': 'prechecking', 'message': '正在检查操作条件'})
                 return await asyncio.to_thread(prepare_agent_operation, user_id, conversation_id, run_id, call)
 

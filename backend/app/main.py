@@ -15,6 +15,7 @@ from app.api.users import router as users_router
 from app.api.auth import router as auth_router
 from app.api.monitoring import router as monitoring_router
 from app.api.images import router as images_router
+from app.api.image_builds import router as builds_router
 from app.api.instances import router as instances_router
 from app.api.resource_quotas import router as resource_quotas_router
 from app.api.terminal import router as terminal_router
@@ -70,9 +71,16 @@ async def lifespan(app: FastAPI):
         log_database_error(error)
         logger.warning('应用继续启动；数据库恢复后就绪检查会自动重试')
     recovery = asyncio.create_task(_agent_recovery_loop())
+    if settings.image_build_enabled:
+        from app.services.image_build_reconciler import worker
+        builds = asyncio.create_task(worker())
     try:
         yield
     finally:
+        if settings.image_build_enabled:
+            builds.cancel()
+            with suppress(asyncio.CancelledError):
+                await builds
         recovery.cancel()
         with suppress(asyncio.CancelledError):
             await recovery
@@ -85,6 +93,7 @@ app.include_router(users_router)
 app.include_router(auth_router)
 app.include_router(monitoring_router)
 app.include_router(images_router)
+app.include_router(builds_router)
 app.include_router(instances_router)
 app.include_router(resource_quotas_router)
 app.include_router(terminal_router)

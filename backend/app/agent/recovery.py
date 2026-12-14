@@ -98,9 +98,9 @@ def _run_identity(run_id):
     with SessionLocal() as db:
         run = db.get(AgentRun, run_id)
         op = db.scalars(select(OperationAudit).where(OperationAudit.run_id == run_id)).first()
-        if not run or not op or not run.conversation_id or run.graph_version != 'phase2-v1':
+        if not run or not op or not run.conversation_id or run.graph_version not in ('phase2-v1', 'phase4-v1'):
             return None
-        return run.user_id, run.conversation_id, op.operation_id, op.approval_status
+        return run.user_id, run.conversation_id, op.operation_id, op.approval_status, run.graph_version
 
 
 def _finish_recovery(run_id, user_id, conversation_id, operation_id, owner, epoch, result, text):
@@ -160,7 +160,7 @@ async def resume_run(run_id, checkpointer):
         identity = await asyncio.to_thread(_run_identity, run_id)
         if not identity:
             return
-        user_id, conversation_id, operation_id, decision = identity
+        user_id, conversation_id, operation_id, decision, _ = identity
         async def execute(op_id):
             if op_id != operation_id or decision != 'approved':
                 return {'ok': False, 'message': '操作未获批准或已取消'}
@@ -198,8 +198,8 @@ async def resume_run(run_id, checkpointer):
         identity = await asyncio.to_thread(_run_identity, run_id)
         if not identity:
             return
-        user_id, conversation_id, operation_id, _ = identity
-        trace = await asyncio.to_thread(_safe, create_trace, run_id, conversation_id, user_id, 'phase2-v1')
+        user_id, conversation_id, operation_id, _, version = identity
+        trace = await asyncio.to_thread(_safe, create_trace, run_id, conversation_id, user_id, version)
         if trace:
             update_trace = getattr(trace, 'update', None)
             if update_trace:

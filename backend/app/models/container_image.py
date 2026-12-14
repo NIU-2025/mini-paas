@@ -9,6 +9,9 @@ class ContainerImage(Base):
     __tablename__ = 'container_images'
     __table_args__ = {'mysql_engine': 'InnoDB', 'mysql_charset': 'utf8mb4'}
     id: Mapped[int] = mapped_column(BIGINT(unsigned=True), primary_key=True, autoincrement=True)
+    build_fingerprint: Mapped[str | None] = mapped_column(String(64), unique=True)
+    image_digest: Mapped[str | None] = mapped_column(String(71))
+    build_task_id: Mapped[int | None] = mapped_column(BIGINT(unsigned=True))
     display_name: Mapped[str] = mapped_column(String(100), nullable=False)
     image_ref: Mapped[str] = mapped_column(String(512), nullable=False, unique=True)
     description: Mapped[str | None] = mapped_column(String(500))

@@ -59,6 +59,29 @@ class Settings(BaseSettings):
     registry_image_prefix: str = 'DESKTOP-12UBIUV:5000'
     registry_repository_prefix: str = 'mini-paas/workloads/'
     registry_http_timeout_seconds: int = 8
+    registry_username: str = ''
+    registry_password: str = ''
+    image_build_enabled: bool = False
+    build_namespace: str = 'mini-paas-build'
+    build_image: str = 'moby/buildkit:v0.23.2-rootless'
+    build_scanner: str = 'aquasec/trivy:0.64.1'
+    build_registry_check_image: str = 'curlimages/curl:8.24.0'
+    build_registry_secret: str = ''
+    build_timeout_seconds: int = Field(default=3600, ge=300, le=7200)
+    build_context_limit: int = Field(default=524288, ge=16384, le=700000)
+    build_max_attempts: int = Field(default=3, ge=1, le=5)
+    build_block_critical: bool = True
+    build_cpu: str = '1000m'
+    build_memory: str = '1536Mi'
+    build_storage: str = '12Gi'
+    build_catalog_dir: str = '/var/lib/mini-paas/catalog'
+    build_hub_sources: str = 'https://registry-1.docker.io'
+    build_pip_sources: str = 'https://pypi.org/simple'
+    build_npm_sources: str = 'https://registry.npmjs.org'
+    build_apt_sources: str = ''
+    build_uv_version: str = '0.8.22'
+    build_python_version: str = '3.11'
+    build_node_version: str = '22'
     ssh_allowed_cidrs: str = ''
     llm_api_key: str = ''
     llm_base_url: str = ''

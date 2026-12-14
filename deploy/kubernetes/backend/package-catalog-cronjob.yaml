@@ -1,0 +1,149 @@
+# Bootstrap names only. The sync Job owns binaryData and its checksum.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: build-noble, namespace: niu-service}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: build-jammy, namespace: niu-service}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: build-bookworm, namespace: niu-service}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: build-alpine321, namespace: niu-service}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: mini-paas-package-catalog-sync, namespace: niu-service}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: mini-paas-package-catalog-sync, namespace: niu-service}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [build-noble, build-jammy, build-bookworm, build-alpine321]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: mini-paas-package-catalog-sync, namespace: niu-service}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: mini-paas-package-catalog-sync}
+subjects:
+  - {kind: ServiceAccount, name: mini-paas-package-catalog-sync, namespace: niu-service}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: mini-paas-package-catalog-sync, namespace: niu-service}
+spec:
+  schedule: "0 3 1 * *"
+  timeZone: Asia/Shanghai
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 86400
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels: {app: package-catalog-sync}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: mini-paas-package-catalog-sync
+          automountServiceAccountToken: false
+          nodeSelector: {kubernetes.io/arch: amd64, kubernetes.io/os: linux}
+          securityContext:
+            seccompProfile: {type: RuntimeDefault}
+          volumes:
+            - name: catalog
+              emptyDir: {sizeLimit: 80Mi}
+            - name: api-access
+              projected:
+                sources:
+                  - serviceAccountToken: {path: token, expirationSeconds: 3600}
+                  - configMap:
+                      name: kube-root-ca.crt
+                      items: [{key: ca.crt, path: ca.crt}]
+                  - downwardAPI:
+                      items:
+                        - path: namespace
+                          fieldRef: {fieldPath: metadata.namespace}
+          # Only publish complete files. The final container reports missing files as failures.
+          initContainers:
+            - name: fetch-noble
+              image: ubuntu:24.04
+              imagePullPolicy: Always
+              env: [{name: DISTRO, value: noble}]
+              command: &aptCommand ["/bin/bash", "-o", "pipefail", "-c"]
+              args: &aptArgs
+                - |
+                  if timeout 300 apt-get -o APT::Update::Error-Mode=any update &&
+                     apt-cache dumpavail | awk '/^Package: / {p=$2} /^Version: / {print p, $2}' > "/catalog/$DISTRO.tmp" &&
+                     mv "/catalog/$DISTRO.tmp" "/catalog/$DISTRO"
+                  then echo "$DISTRO collected"
+                  else echo "$DISTRO collection failed" >&2
+                  fi
+              volumeMounts: &work [{name: catalog, mountPath: /catalog}]
+              securityContext: &fetchSecurity
+                allowPrivilegeEscalation: false
+                capabilities: {drop: ["ALL"], add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"]}
+              resources: &fetchResources
+                requests: {cpu: 100m, memory: 128Mi, ephemeral-storage: 128Mi}
+                limits: {cpu: "1", memory: 512Mi, ephemeral-storage: 1Gi}
+            - name: fetch-jammy
+              image: ubuntu:22.04
+              imagePullPolicy: Always
+              env: [{name: DISTRO, value: jammy}]
+              command: *aptCommand
+              args: *aptArgs
+              volumeMounts: *work
+              securityContext: *fetchSecurity
+              resources: *fetchResources
+            - name: fetch-bookworm
+              image: debian:12-slim
+              imagePullPolicy: Always
+              env: [{name: DISTRO, value: bookworm}]
+              command: *aptCommand
+              args: *aptArgs
+              volumeMounts: *work
+              securityContext: *fetchSecurity
+              resources: *fetchResources
+            - name: fetch-alpine321
+              image: alpine:3.21
+              imagePullPolicy: Always
+              command: ["/bin/sh", "-o", "pipefail", "-c"]
+              # apk search uses APK version ordering and returns the newest version per name.
+              # Keep this pipeline in sync with deploy/kubernetes/build/catalog.py.
+              args:
+                - |
+                  if timeout 300 apk update &&
+                     apk search '*' | sed -E 's/^(.+)-([0-9][^-]*-r[0-9]+)$/\1 \2/' > /catalog/alpine321.tmp &&
+                     mv /catalog/alpine321.tmp /catalog/alpine321
+                  then echo "alpine321 collected"
+                  else echo "alpine321 collection failed" >&2
+                  fi
+              volumeMounts: *work
+              securityContext: *fetchSecurity
+              resources: *fetchResources
+          containers:
+            - name: sync
+              image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.2.5
+              command: ["python", "-B", "-u", "-m", "app.services.package_catalog_sync"]
+              volumeMounts:
+                - {name: catalog, mountPath: /catalog, readOnly: true}
+                - {name: api-access, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 1000
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: ["ALL"]}
+              resources:
+                requests: {cpu: 100m, memory: 128Mi}
+                limits: {cpu: "1", memory: 512Mi}
