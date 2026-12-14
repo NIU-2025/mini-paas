@@ -1,0 +1,117 @@
+from functools import wraps
+
+from qdrant_client import QdrantClient, models as m
+from qdrant_client.http.exceptions import UnexpectedResponse
+
+from .errors import IngestionError
+
+INDEXES = {'doc_id': 'integer', 'version_id': 'integer', 'owner_user_id': 'integer',
+           'visibility_scope': 'keyword', 'source_type': 'keyword', 'document_type': 'keyword',
+           'is_current': 'bool'}
+
+
+def remote(method):
+    @wraps(method)
+    def run(*args, **kwargs):
+        try:
+            return method(*args, **kwargs)
+        except IngestionError:
+            raise
+        except UnexpectedResponse as exc:
+            status = exc.status_code
+            raise IngestionError(f'qdrant_http_{status}', '向量库拒绝请求，请检查密钥、集合及索引配置',
+                                 status in (408, 409, 429) or status >= 500) from None
+        except Exception:
+            raise IngestionError('qdrant_unavailable', '向量库操作失败，请检查 Qdrant 服务和存储空间', True) from None
+    return run
+
+
+def selector(**values):
+    return m.Filter(must=[m.FieldCondition(key=k, match=m.MatchValue(value=v)) for k, v in values.items()])
+
+
+def payload(doc, chunk):
+    return dict(chunk_id=chunk.chunk_uid, doc_id=doc.id, version_id=chunk.version_id,
+                visibility_scope=doc.visibility_scope, owner_user_id=doc.owner_user_id,
+                document_type=doc.document_type, source_type=doc.source_type, chunk_index=chunk.chunk_index,
+                chunk_text=chunk.content, is_current=False)
+
+
+class QdrantStore:
+    def __init__(self, config):
+        self.client = QdrantClient(url=config.qdrant_url, api_key=config.qdrant_api_key or None,
+                                   timeout=20, check_compatibility=False)
+        self.name = config.qdrant_collection
+        self.dimension = config.embedding_dimensions
+
+    @remote
+    def ensure(self):
+        client, name = self.client, self.name
+        if not self.dimension:
+            raise IngestionError('embedding_config', '请配置向量维度')
+        if tuple(map(int, client.info().version.split('.')[:2])) < (1, 20):
+            raise IngestionError('qdrant_version', '请将 Qdrant 升级到 1.20.0 或以上版本')
+        if not client.collection_exists(name):
+            try:
+                client.create_collection(name, vectors_config={
+                    'dense': m.VectorParams(size=self.dimension, distance=m.Distance.COSINE, on_disk=True)
+                }, on_disk_payload=True)
+            except UnexpectedResponse as exc:
+                if exc.status_code != 409:
+                    raise
+        info = client.get_collection(name)
+        vectors = info.config.params.vectors
+        dense = vectors.get('dense') if isinstance(vectors, dict) else None
+        if not dense or dense.size != self.dimension or dense.distance != m.Distance.COSINE:
+            raise IngestionError('qdrant_dimension', '向量库配置与当前模型不符，请核对集合和向量维度')
+        for key, kind in INDEXES.items():
+            existing = info.payload_schema.get(key)
+            if not existing:
+                client.create_payload_index(name, key, field_schema=m.PayloadSchemaType(kind), wait=True)
+            elif existing.data_type != kind:
+                raise IngestionError('qdrant_schema', '向量库字段索引类型不匹配')
+        if not self.text_ready(info):
+            schema = m.TextIndexParams(type='text', tokenizer='multilingual', lowercase=True,
+                                       scoring=m.TextScoringParams(type='bm25'))
+            client.create_payload_index(name, 'chunk_text', field_schema=schema, wait=True)
+        actual = client.get_collection(name)
+        if not self.text_ready(actual) or not INDEXES.keys() <= actual.payload_schema.keys():
+            raise IngestionError('qdrant_schema', '全文索引未就绪，请检查 Qdrant 版本及索引配置', True)
+
+    @staticmethod
+    def text_ready(info):
+        index = info.payload_schema.get('chunk_text')
+        params = index.params if index else None
+        return (getattr(params, 'tokenizer', None) == 'multilingual' and bool(getattr(params, 'scoring', False))
+                and params.lowercase is not False)
+
+    @remote
+    def upsert(self, doc, chunks, vectors):
+        points = [m.PointStruct(id=c.chunk_uid, vector={'dense': vector}, payload=payload(doc, c))
+                  for c, vector in zip(chunks, vectors, strict=True)]
+        self.client.upsert(self.name, points, wait=True)
+
+    @remote
+    def verify(self, doc, chunks):
+        points = self.client.retrieve(self.name, ids=[c.chunk_uid for c in chunks],
+                                      with_payload=True, with_vectors=['dense'])
+        by_id = {str(p.id): p for p in points}
+        for c in chunks:
+            point = by_id.get(c.chunk_uid)
+            if (not point or point.payload != payload(doc, c) or not isinstance(point.vector, dict)
+                    or len(point.vector.get('dense', [])) != self.dimension):
+                raise IngestionError('point_mismatch', '向量库中的正文、归属或向量维度校验失败', True)
+
+    @remote
+    def count(self, version_id):
+        return self.client.count(self.name, count_filter=selector(version_id=version_id), exact=True).count
+
+    @remote
+    def mark(self, version_id, current):
+        self.client.set_payload(self.name, payload={'is_current': current},
+                                points=selector(version_id=version_id), wait=True)
+
+    @remote
+    def delete(self, doc_id):
+        if self.client.collection_exists(self.name):
+            self.client.delete(self.name, points_selector=m.FilterSelector(filter=selector(doc_id=doc_id)), wait=True)

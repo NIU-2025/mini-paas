@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Service
+metadata: {name: qdrant, namespace: niu-service}
+spec:
+  type: ClusterIP
+  selector: {app: knowledge-qdrant}
+  ports:
+    - {name: http, port: 6333, targetPort: 6333}

@@ -1,0 +1,39 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: knowledge-qdrant, namespace: niu-service}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: knowledge-qdrant}
+  template:
+    metadata:
+      labels: {app: knowledge-qdrant}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector: {kubernetes.io/hostname: k8s-worker2}
+      containers:
+        - name: qdrant
+          image: qdrant/qdrant:v1.20.3
+          ports: [{containerPort: 6333}]
+          env:
+            - name: QDRANT__SERVICE__API_KEY
+              valueFrom:
+                secretKeyRef: {name: knowledge-secret, key: QDRANT_API_KEY}
+            - {name: QDRANT__STORAGE__PERFORMANCE__MAX_SEARCH_THREADS, value: "1"}
+            - {name: QDRANT__STORAGE__OPTIMIZERS__MAX_OPTIMIZATION_THREADS, value: "1"}
+          volumeMounts:
+            - {name: data, mountPath: /qdrant/storage}
+          startupProbe:
+            httpGet: {path: /readyz, port: 6333}
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /readyz, port: 6333}
+            timeoutSeconds: 4
+          resources:
+            requests: {cpu: 100m, memory: 192Mi}
+            limits: {cpu: 700m, memory: 768Mi}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: knowledge-qdrant}

@@ -1,6 +1,7 @@
 <script setup>
 defineProps({ name: { type: String, required: true } })
 const paths = {
+  knowledge: 'M5 3h11l4 4v14H5z M15 3v5h5 M9 12h7 M9 16h5',
   refresh: 'M20 11a8 8 0 1 0-2 6 M20 4v7h-7',
   warning: 'M12 3 2 20h20L12 3Z M12 9v4m0 3h.01',
   target: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0 M12 12h.01',

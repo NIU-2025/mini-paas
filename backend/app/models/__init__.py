@@ -1,5 +1,6 @@
 from app.models.user import User, user_roles
 from app.models.role import Role
+from app.models.knowledge import KnowledgeDocument, KnowledgeVersion, KnowledgeChunk, KnowledgeJob
 from app.models.email_verification_code import EmailVerificationCode
 from app.models.image_build_task import ImageBuildTask
 from app.models.container_image import ContainerImage

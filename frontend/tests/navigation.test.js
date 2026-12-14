@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import { navigationFor, pageTitle } from '../src/utils/navigation.js'
 
 test('navigation includes only pages available to the user role', () => {
-  assert.deepEqual(navigationFor(false).flatMap(group => group.items.map(item => item.to)), ['/', '/instances', '/workspace/monitoring', '/agent'])
-  assert.deepEqual(navigationFor(true).flatMap(group => group.items.map(item => item.to)), ['/', '/instances', '/workspace/monitoring', '/agent', '/admin/monitoring', '/admin/users', '/admin/images', '/admin/agent'])
+  const workspace = ['/', '/instances', '/workspace/monitoring', '/agent', '/knowledge']
+  assert.deepEqual(navigationFor(false).flatMap(group => group.items.map(item => item.to)), workspace)
+  assert.deepEqual(navigationFor(true).flatMap(group => group.items.map(item => item.to)), [...workspace, '/admin/monitoring', '/admin/users', '/admin/images', '/admin/agent'])
+  assert.equal(pageTitle('/knowledge'), '知识库')
   assert.equal(pageTitle('/admin/users'), '用户管理')
 })

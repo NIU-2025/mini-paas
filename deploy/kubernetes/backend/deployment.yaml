@@ -10,9 +10,12 @@ spec:
       labels: {app: backend}
     spec:
       nodeSelector: {kubernetes.io/hostname: k8s-worker1}
+      securityContext: {fsGroup: 1000}
       serviceAccountName: mini-paas-backend
       imagePullSecrets: [{name: registry-credentials}]
       volumes:
+        - name: documents
+          persistentVolumeClaim: {claimName: knowledge-documents}
         - name: package-catalog
           projected:
             sources:
@@ -22,10 +25,18 @@ spec:
               - configMap: {name: build-alpine321, optional: true}
       containers:
         - name: backend
-          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.2.7
+          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.2.8
           ports: [{containerPort: 8000}]
           volumeMounts:
+            - {name: documents, mountPath: /data/mini-paas/documents}
             - {name: package-catalog, mountPath: /var/lib/mini-paas/catalog, readOnly: true}
+          env:
+            - name: KNOWLEDGE_STORAGE_PATH
+              valueFrom:
+                configMapKeyRef: {name: knowledge-config, key: KNOWLEDGE_STORAGE_PATH}
+            - name: KNOWLEDGE_MAX_UPLOAD_SIZE_MB
+              valueFrom:
+                configMapKeyRef: {name: knowledge-config, key: KNOWLEDGE_MAX_UPLOAD_SIZE_MB}
           envFrom:
             - secretRef: {name: build-registry-api, optional: true}
             - configMapRef: {name: backend-config}

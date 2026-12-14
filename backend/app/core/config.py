@@ -1,5 +1,5 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import AnyHttpUrl, Field
+from pydantic import AnyHttpUrl, Field, field_validator
 from sqlalchemy import URL
 
 
@@ -13,6 +13,24 @@ class Settings(BaseSettings):
     db_password: str
     db_pool_size: int = 5
     db_max_overflow: int = 5
+    knowledge_storage_path: str = '/data/mini-paas/documents'
+    ocr_backend: str = 'tesseract'
+    ocr_languages: str = 'chi_sim+eng'
+    knowledge_max_upload_size_mb: int = Field(50, ge=1)
+    knowledge_chunk_size: int = Field(500, ge=8, le=4096)
+    knowledge_chunk_overlap: int = Field(100, ge=0)
+    knowledge_tokenizer: str = 'cl100k_base'
+    knowledge_worker_concurrency: int = Field(1, ge=1, le=8)
+    knowledge_lease_seconds: int = Field(120, ge=30)
+    knowledge_max_attempts: int = Field(3, ge=1, le=10)
+    qdrant_url: str = 'http://qdrant:6333'
+    qdrant_api_key: str = ''
+    qdrant_collection: str = 'mini_paas_knowledge'
+    embedding_api_base_url: str = ''
+    embedding_api_key: str = ''
+    embedding_model: str = ''
+    embedding_dimensions: int | None = Field(None, gt=0)
+    embedding_batch_size: int = Field(16, ge=1, le=128)
     checkpoint_db_host: str = '127.0.0.1'
     checkpoint_db_port: int = 5432
     checkpoint_db_name: str = 'mini_paas_checkpoint'
@@ -109,6 +127,11 @@ class Settings(BaseSettings):
     agent_context_token_budget: int = 16000
     langfuse_metrics_cache_ttl_seconds: int = 60
     langfuse_trace_cache_ttl_seconds: int = 60
+
+    @field_validator('embedding_dimensions', mode='before')
+    @classmethod
+    def optional_dimension(cls, value):
+        return None if value == '' else value
 
     def database_url(self):
         return URL.create('mysql+pymysql', username=self.db_user, password=self.db_password,
