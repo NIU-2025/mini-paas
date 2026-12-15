@@ -60,7 +60,7 @@ class Settings(BaseSettings):
     embedding_api_key: str = ''
     embedding_model: str = ''
     embedding_dimensions: int | None = Field(None, gt=0)
-    embedding_batch_size: int = Field(16, ge=1, le=128)
+    embedding_batch_size: int = Field(4, ge=1, le=128)
     checkpoint_db_host: str = '127.0.0.1'
     checkpoint_db_port: int = 5432
     checkpoint_db_name: str = 'mini_paas_checkpoint'

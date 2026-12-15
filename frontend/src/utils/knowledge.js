@@ -31,3 +31,7 @@ export function message(error) {
   const detail = response?.data?.detail
   return typeof detail === 'string' ? detail : '操作未完成，请检查网络或刷新后重试'
 }
+
+export function creatorName(row) {
+  return row.creator_username || '—'
+}

@@ -3,7 +3,7 @@ import { onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useUserStore } from '../stores/user'
 import * as api from '../api/knowledge'
-import { labels, types, message, isPending, progressText } from '../utils/knowledge'
+import { labels, types, message, isPending, progressText, creatorName } from '../utils/knowledge'
 import KnowledgeDetail from '../components/KnowledgeDetail.vue'
 import KnowledgeSearch from '../components/KnowledgeSearch.vue'
 import KnowledgeReportTasks from '../components/KnowledgeReportTasks.vue'
@@ -12,7 +12,7 @@ const searching = ref(false)
 
 const admin = useUserStore().hasRole('admin')
 const rows = ref([]), stats = ref({}), page = ref(1), loading = ref(false)
-const filters = reactive({ owner: '', visibility_scope: '', source_type: '', document_type: '' })
+const filters = reactive({ creator: '', visibility_scope: '', source_type: '', document_type: '' })
 const cards = { total: '文档总数', active: '已入库', processing: '处理中', failed: '处理失败' }
 const selected = ref(null), target = ref(null), dialog = ref(false), busy = ref(false)
 const fields = reactive({ title: '', description: '', document_type: 'technical_document' })
@@ -147,7 +147,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
     <section class="table-surface">
       <div class="table-heading"><h2>文档列表</h2><span>共 {{ stats.total || 0 }} 份</span></div>
       <div class="filters">
-        <el-input v-if="admin" v-model.trim="filters.owner" clearable placeholder="完整用户名" @clear="load(true)" @keyup.enter="load(true)" />
+        <el-input v-if="admin" v-model.trim="filters.creator" clearable placeholder="创建人完整用户名" @clear="load(true)" @keyup.enter="load(true)" />
         <el-select v-if="admin" v-model="filters.visibility_scope" clearable placeholder="全部范围">
           <el-option label="平台" value="platform" /><el-option label="用户" value="user" />
         </el-select>
@@ -167,7 +167,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
         <el-table-column label="类型" width="106"><template #default="{ row }">{{ types[row.document_type] || row.document_type }}</template></el-table-column>
         <el-table-column label="来源" width="76"><template #default="{ row }">{{ row.source_type === 'upload' ? '上传' : '报告' }}</template></el-table-column>
         <el-table-column label="范围" width="76"><template #default="{ row }">{{ row.visibility_scope === 'platform' ? '平台' : '用户' }}</template></el-table-column>
-        <el-table-column label="所属用户" min-width="102" show-overflow-tooltip><template #default="{ row }">{{ row.owner_username || '—' }}</template></el-table-column>
+        <el-table-column label="创建人" min-width="102" show-overflow-tooltip><template #default="{ row }">{{ creatorName(row) }}</template></el-table-column>
         <el-table-column label="生效版本" width="110"><template #default="{ row }">{{ row.current_version ? 'V' + row.current_version + ' 已生效' : '—' }}</template></el-table-column>
         <el-table-column label="统计周期与生成时间" width="245">
           <template #default="{ row }"><template v-if="row.period_start">

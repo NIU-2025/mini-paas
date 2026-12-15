@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.api.auth_dependencies import authenticated_user
 from app.db.dependencies import get_db
 from app.models import User
-from app.models.knowledge import KnowledgeChunk as Chunk, KnowledgeVersion as Version, KnowledgeJob as Job
+from app.models.knowledge import KnowledgeChunk as Chunk, KnowledgeVersion as Version
 from app.knowledge import document_service as service, storage
 from app.knowledge.permission_service import require_document
 from app.knowledge.search_schema import Search, AdminSearch
@@ -66,11 +66,11 @@ def prune(db: DB, user: Actor, doc_id: int, version_id: int):
 
 
 @router.get('/documents')
-def documents(db: DB, user: Actor, page: Page = 1, page_size: Size = 10, owner: str = '',
+def documents(db: DB, user: Actor, page: Page = 1, page_size: Size = 10, owner: str = '', creator: str = '',
               visibility_scope: str = '', source_type: str = '', document_type: str = '',
               period_start: date | None = None, period_end: date | None = None):
     return service.list_documents(db, user, page, page_size, owner, visibility_scope, source_type, document_type,
-                                  period_start, period_end)
+                                  period_start, period_end, creator=creator)
 
 
 @router.get('/documents/{doc_id}/versions/{version_id}/preview')
@@ -91,11 +91,7 @@ def preview(doc_id: int, version_id: int, db: DB, user: Actor):
 
 @router.get('/documents/{doc_id}')
 def detail(doc_id: int, db: DB, user: Actor):
-    doc = require_document(db, user, doc_id)
-    job = db.scalar(select(Job).where(Job.document_id == doc.id).order_by(Job.id.desc()).limit(1))
-    current = db.get(Version, doc.current_version_id) if doc.current_version_id else None
-    owner = db.get(User, doc.owner_user_id) if doc.owner_user_id else None
-    return service.document_info(doc, current, job, owner.username if owner else None)
+    return service.document_detail(db, user, doc_id)
 
 
 @router.get('/documents/{doc_id}/versions')

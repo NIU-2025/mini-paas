@@ -9,12 +9,12 @@ data:  # 以下各项以字符串形式注入容器环境。
   EMBEDDING_API_BASE_URL: "https://api.siliconflow.cn/v1"
   # 必填。服务商提供的文本向量模型名称，需与 API Key 开通的模型一致。
   EMBEDDING_MODEL: "Qwen/Qwen3-VL-Embedding-8B"
-  # 必填。模型输出的向量维度，按服务商说明填写带引号的正整数。
+  # 入库前逐条校验实际维度。Qwen3-VL-Embedding-8B 使用模型默认输出，不发送 dimensions。
   EMBEDDING_DIMENSIONS: "4096"
   # 模型版本标识。入库后更换服务地址、模型、版本或维度前，需先规划新集合和索引重建。
   EMBEDDING_REVISION: "default"
   # 每次向量请求发送的文本分块数。超过供应商限制时调小。
-  EMBEDDING_BATCH_SIZE: "16"
+  EMBEDDING_BATCH_SIZE: "4"
 
   # 可选的外部重排服务。未配置时沿用召回顺序。
   # 重排请求的完整 URL，包含接口路径，程序不会再追加 /rerank。

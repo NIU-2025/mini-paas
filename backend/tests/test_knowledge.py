@@ -20,7 +20,7 @@ from app.core.config import settings
 from app.db.dependencies import get_db
 from app.db.base import Base
 from app.models import User
-from app.models.knowledge import KnowledgeJob as Job, KnowledgeChunk as Chunk, utcnow
+from app.models.knowledge import KnowledgeDocument, KnowledgeJob as Job, KnowledgeChunk as Chunk, utcnow
 from app.knowledge import job_queue as queue
 from app.knowledge.errors import IngestionError, LeaseLost
 from app.knowledge.ingestion_service import Ingestion
@@ -97,12 +97,36 @@ class Documents(unittest.TestCase):
         self.assertEqual(self.api.delete(f'documents/{doc}').status_code, 404)
         self.assertEqual(self.api.get(f'documents/1/download?version_id={mine["version_id"]}').content, b'# Hello\nworld')
 
+    def test_creator_filter_and_platform_visibility(self):
+        self.user = 3
+        with self.sessions.begin() as db:
+            db.get(User, 3).username = 'admin'
+            db.get(User, 3).updated_at = utcnow()
+        self.upload(title='面试题.docx')
+        self.upload(title='Prometheus_Grafana部署手册.md')
+        with self.sessions.begin() as db:
+            db.get(KnowledgeDocument, 2).created_by = None
+        result = self.api.get('documents?creator=admin').json()
+        self.assertEqual(result['total'], 1)
+        for row in (result['items'][0], self.api.get('documents/1').json()):
+            self.assertEqual(row['creator_username'], 'admin')
+            self.assertEqual(row['visibility_scope'], 'platform')
+            self.assertIsNone(row['owner_username'])
+            self.assertIsNone(row['owner_user_id'])
+        self.assertEqual(self.api.get('documents?owner=admin').json()['total'], 0)
+        self.assertIsNone(self.api.get('documents/2').json()['creator_username'])
+        self.user = 1
+        self.assertEqual(self.api.get('documents?creator=admin').json()['total'], 0)
+        self.assertEqual(self.api.get('documents/1').status_code, 404)
+
     def test_version_failure_retry_and_cleanup(self):
         first = self.upload()
         self.assertEqual(self.run_one()['status'], 'succeeded')
         second = self.upload('documents/1/versions')
         self.assertEqual(first['document_id'], second['document_id'])
-        current = lambda: self.api.get('documents/1').json()['current_version']
+        def current():
+            return self.api.get('documents/1').json()['current_version']
+
         self.assertEqual(current(), 1)
         self.store.upsert.side_effect = IngestionError('index', '写入失败')
         self.assertEqual(self.run_one()['status'], 'failed')
@@ -158,6 +182,16 @@ class Documents(unittest.TestCase):
         self.assertEqual(self.run_one()['error_code'], 'embedding_dimension')
         self.assertEqual(self.api.get('documents/1/versions/1/chunks').json()['items'][0]['embedding_status'], 'failed')
         self.assertIsNone(self.api.get('documents/1').json()['current_version_id'])
+        self.store.upsert.assert_not_called()
+        for doc in (self.api.get('documents').json()['items'][0], self.api.get('documents/1').json()):
+            self.assertEqual(doc['chunk_count'], 1)
+            self.assertIsNone(doc['current_version'])
+        post.return_value = httpx.Response(200, json={'data': [{'index': 0, 'embedding': [1, 0]}]})
+        retry_job = self.api.post('jobs/1/retry').json()
+        self.assertEqual(retry_job['version_id'], 1)
+        with patch('app.knowledge.parser_registry.parse', side_effect=AssertionError('unexpected reparse')):
+            self.assertEqual(self.run_one()['status'], 'succeeded')
+        self.assertEqual(self.api.get('documents/1').json()['current_version'], 1)
         for code, retry in [(401, False), (429, True), (503, True)]:
             post.return_value = httpx.Response(code)
             with self.assertRaises(IngestionError) as error:

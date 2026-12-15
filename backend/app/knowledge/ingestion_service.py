@@ -218,6 +218,9 @@ class Ingestion:
             succeed(job)
 
     def fail(self, exc):
+        if exc.code.startswith('embedding_'):
+            log.warning('Embedding failed job=%s version=%s batch_size=%d code=%s',
+                        self.lease.id, self.version.id, len(self.batch), exc.code)
         with transaction(self.lease) as (db, job):
             if job.job_type == 'ingest' and job.status in ('embedding', 'indexing', 'verifying'):
                 column = 'embedding_status' if job.status == 'embedding' else 'index_status'

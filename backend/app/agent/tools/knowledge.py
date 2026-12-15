@@ -1,9 +1,80 @@
+import re
+
 from app.agent.tools.registry import Tool
 from app.agent.prompts.manager import knowledge_available
 from app.core.config import settings
 from app.knowledge.search_schema import Search, AdminSearch, Metrics, AdminMetrics
 
 TOOLS = {'search_knowledge', 'get_report_metrics'}
+
+_DOCUMENT = re.compile(
+    r'知识库|文档|手册|资料|附件|上传(?:的|过|了|文件)|《[^》]+》|(?:总结|概括|提取|阅读|分析|解读|归纳|整理).{0,20}(?:文件|文章|论文|面试题)'
+    r'|\.(?:docx?|pdf|md|txt|xlsx?|pptx?|csv)(?![a-z])|\b(?:uploaded|documents?|knowledge base)\b', re.I)
+_TECH = re.compile(
+    r'docker|kubernetes|k8s|langchain|langgraph|(?<![a-z])rag(?![a-z])|prometheus|grafana|qdrant|redis|nginx'
+    r'|mysql|postgresql|linux|python|java|fastapi|embedding|llm|向量|大模型|检索增强|容器|pod|helm|kubectl'
+    r'|deployment|statefulset|微服务|数据库|算法|编程|机器学习|深度学习|负载均衡|网络协议|接口设计'
+    r'|向量检索|人工智能|分布式|缓存|消息队列|中间件|前端|后端|操作系统|tcp|http|grpc|git|golang|rust|sql|vue|react', re.I)
+_RESOURCE = re.compile(
+    r'集群|节点|实例|容器|工作空间|命名空间|配额|内存|磁盘|镜像|资源|pod|cpu|k8s|kubernetes|prometheus|namespace', re.I)
+_LIVE = re.compile(
+    r'当前|现在|实时|我的|我们|最近|过去|今天|刚才|查询|查看|列出|检查|帮我看|状态|正常吗|健康|剩余|还有|多少|用量'
+    r'|占用|使用率|使用情况|负载|趋势|日志|事件|故障|异常|失败|告警|排查|跑了|运行中|status|usage|metrics'
+    r'|pending|notready|crashloopbackoff|imagepullbackoff|events', re.I)
+_ACTION = re.compile(r'创建|启动|停止|重启|删除|构建|发布|启用|禁用|搭建|部署|create|start|stop|restart|delete|build', re.I)
+_EXPLAIN = re.compile(r'什么是|是什么|如何|怎么|原理|区别|机制|教程|语法|介绍|解释|举例|what is|how (?:to|does)', re.I)
+_CURRENT = re.compile(r'当前|现在|实时|我的|我们|最近|过去|今天|刚才|剩余|可用|还剩|current|my\s', re.I)
+
+
+def question_kind(question):
+    """Route the current turn only. Platform commands and live observations keep their own tools."""
+    if _DOCUMENT.search(question):
+        return 'document'
+    if re.search(r'周报|月报|上周|上个月|快照', question):
+        return None
+    if _RESOURCE.search(question):
+        if _CURRENT.search(question) or re.search(r'状态(?:是|为)?什么|状态如何|运行得?怎么样|有多少|使用率是多少', question):
+            return 'live'
+        if not _EXPLAIN.search(question):
+            if _LIVE.search(question) or _ACTION.search(question) or re.search(r'配额|内存|cpu|实例|集群', question, re.I):
+                return 'live'
+    if _TECH.search(question):
+        return 'technical'
+    return None
+
+
+def search_arguments(question):
+    args = {'query': question.strip()[:1000]}
+    match = re.search(r'(?:文档\s*(?:ID|编号|#)|doc_id)\s*[:：=#]?\s*([1-9]\d{0,18})(?!\d)', question, re.I)
+    if match and int(match[1]) < 2**63:
+        args['doc_id'] = int(match[1])
+    if '上传' in question:
+        args['source_type'] = 'upload'
+    return args
+
+
+def grounded_answer(text, kind, status, evidence):
+    """Only citations from packed, authorized evidence may reach the stream or history."""
+    no_match = '知识库中没有找到相关内容。'
+    general = '以下回答来自模型自身的通用知识。'
+    unavailable = '知识库检索暂不可用。'
+    if status == 'forbidden':
+        return '没有权限访问该知识库内容。'
+    if evidence and no_match not in text and general not in text:
+        valid = {hit['source_id'] for hit in evidence}
+        text = re.sub(r'\[(K\d+)\]', lambda m: m[0] if m[1] in valid else '', text)
+        if any(f'[{key}]' in text for key in valid):
+            return text
+        # Never attach a citation to an unsupported model assertion.
+        return '检索到以下文档片段：\n\n' + '\n\n'.join(
+            f"[{hit['source_id']}] {hit['content'][:300]}" for hit in evidence[:3])
+    reason = no_match if status in ('no_data', 'no_match') or evidence else unavailable
+    if kind == 'document':
+        return reason + '无法根据上传文档作答。'
+    text = text.replace(no_match, '').replace(general, '').replace(unavailable, '').strip()
+    if not text or re.search(r'\[K\d+\]|上传|文档|资料中|知识库|根据.{0,16}(?:文件|手册)|《.+》', text):
+        return reason + '无法确认文档中的具体内容。'
+    return f'{reason}\n\n{general}\n\n{text}'
 
 
 def search(db, user, args):
@@ -20,7 +91,7 @@ def register(registry):
     if not knowledge_available():
         return
     roles = frozenset({'user', 'admin'})
-    registry.register(Tool('search_knowledge', '检索授权文档、历史报告和运维知识', Search, search, roles,
+    registry.register(Tool('search_knowledge', '检索授权的上传文档、技术知识和历史报告', Search, search, roles,
                            resource_scope='knowledge', admin_input_schema=AdminSearch,
                            timeout_seconds=settings.knowledge_search_timeout_seconds))
     if settings.knowledge_report_enabled:

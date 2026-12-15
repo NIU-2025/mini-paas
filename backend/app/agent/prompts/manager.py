@@ -1,6 +1,14 @@
 from hashlib import sha256
 from pathlib import Path
 
+DOMAIN_FILES = {
+    'readonly': 'kubernetes_readonly.md',
+    'monitoring': 'monitoring_diagnosis.md',
+    'instance_write': 'kubernetes_write.md',
+    'image_build': 'image_build.md',
+    'knowledge': 'knowledge_retrieval.md',
+}
+
 
 def knowledge_available():
     from app.core.config import settings
@@ -15,16 +23,23 @@ def knowledge_available():
         return False
 
 
-def load_prompt(*, include_write=False, include_image_build=False, include_knowledge=False, directory=None):
+def ordered_domains(domains):
+    selected = set(domains)
+    if selected.difference(DOMAIN_FILES):
+        raise ValueError('unknown prompt domain')
+    return tuple(domain for domain in DOMAIN_FILES if domain in selected)
+
+
+def load_prompt(domains=(), *, include_write=False, include_image_build=False, include_knowledge=False,
+                directory=None):
     directory = Path(directory) if directory else Path(__file__).parent / 'templates'
-    names = ['system.md', 'kubernetes_readonly.md', 'monitoring_diagnosis.md']
-    if include_write:
-        names.append('kubernetes_write.md')
-    if include_image_build:
-        names.append('image_build.md')
-    if include_knowledge:
-        names.append('knowledge_retrieval.md')
-    names.append('response_format.md')
+    selected = set(domains)
+    # Legacy callers can still opt into individual modules.
+    for name, enabled in (('instance_write', include_write), ('image_build', include_image_build),
+                          ('knowledge', include_knowledge)):
+        if enabled:
+            selected.add(name)
+    names = ['system.md', *(DOMAIN_FILES[name] for name in ordered_domains(selected)), 'response_format.md']
     parts = [(directory / name).read_text(encoding='utf-8') for name in names]
     if any(not part.strip() for part in parts):
         raise ValueError('prompt template is empty')

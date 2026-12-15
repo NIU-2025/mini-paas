@@ -25,7 +25,7 @@ spec:
               - configMap: {name: build-alpine321, optional: true}
       containers:
         - name: backend
-          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.2.8
+          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.2.9
           ports: [{containerPort: 8000}]
           volumeMounts:
             - {name: documents, mountPath: /data/mini-paas/documents}

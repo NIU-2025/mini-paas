@@ -4,6 +4,7 @@ from datetime import timedelta
 
 from fastapi import HTTPException
 from sqlalchemy import select, func
+from sqlalchemy.orm import aliased
 
 from app.core.config import settings
 from app.models import User
@@ -39,15 +40,35 @@ def report_info(version):
                 generated_at=generation.get('generated_at'), generation_reason=generation.get('reason'))
 
 
-def document_info(doc, current, job, username):
+def document_info(doc, current, job, owner_username, creator_username, latest_chunks):
     return dict(**fields(doc, 'id title description source_type document_type visibility_scope owner_user_id '
                               'current_version_id status created_by created_at updated_at'),
-                owner_username=username, current_version=current.version_number if current else None,
+                owner_username=owner_username, creator_username=creator_username,
+                current_version=current.version_number if current else None,
                 period_start=local(doc.report_period_start), period_end=local(doc.report_period_end), **report_info(current),
-                chunk_count=current.chunk_count if current else 0, job=job_info(job) if job else None)
+                chunk_count=current.chunk_count if current else (latest_chunks or 0), job=job_info(job) if job else None)
 
 
-def list_documents(db, user, page, page_size, owner, scope, source, kind, start=None, end=None):
+def document_rows(query):
+    creator = aliased(User)
+    processed = aliased(Version)
+    last = select(func.max(Job.id)).where(Job.document_id == Document.id).correlate(Document).scalar_subquery()
+    return (query.add_columns(Version, Job, User.username, creator.username, processed.chunk_count)
+            .outerjoin(Version, Version.id == Document.current_version_id)
+            .outerjoin(Job, Job.id == last)
+            .outerjoin(processed, processed.id == Job.version_id)
+            .outerjoin(User, User.id == Document.owner_user_id)
+            .outerjoin(creator, creator.id == Document.created_by))
+
+
+def document_detail(db, user, doc_id):
+    row = db.execute(document_rows(visible(user).where(Document.id == doc_id))).one_or_none()
+    if row is None:
+        raise HTTPException(404, '文档不存在或无权访问')
+    return document_info(*row)
+
+
+def list_documents(db, user, page, page_size, owner, scope, source, kind, start=None, end=None, creator=''):
     query = visible(user)
     if start and end and start >= end:
         raise HTTPException(422, '统计周期无效')
@@ -60,17 +81,15 @@ def list_documents(db, user, page, page_size, owner, scope, source, kind, start=
     if kind:
         query = query.where(Document.document_type == kind)
     if admin(user):
+        if creator:
+            query = query.where(Document.created_by.in_(select(User.id).where(User.username == creator)))
         if owner:
             query = query.where(Document.owner_user_id.in_(select(User.id).where(User.username == owner)))
         if scope:
             query = query.where(Document.visibility_scope == scope)
     counts = dict(db.execute(query.with_only_columns(Document.status, func.count()).group_by(Document.status)).all())
     total = sum(counts.values())
-    last = (select(func.max(Job.id)).where(Job.document_id == Document.id).correlate(Document).scalar_subquery())
-    results = db.execute(query.add_columns(Version, Job, User.username)
-                         .outerjoin(Version, Version.id == Document.current_version_id)
-                         .outerjoin(Job, Job.id == last).outerjoin(User, User.id == Document.owner_user_id)
-                         .order_by(Document.id.desc()).offset((page-1)*page_size).limit(page_size))
+    results = db.execute(document_rows(query).order_by(Document.id.desc()).offset((page-1)*page_size).limit(page_size))
     return {'items': [document_info(*row) for row in results], 'total': total, 'stats': {**counts, 'total': total}}
 
 

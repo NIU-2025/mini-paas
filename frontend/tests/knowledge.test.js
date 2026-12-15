@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { isPending, progressText, uploadPercent, locator, newChunkState, saveFile } from '../src/utils/knowledge.js'
+import { creatorName, isPending, progressText, uploadPercent, locator, newChunkState, saveFile } from '../src/utils/knowledge.js'
 import api from '../src/api/client.js'
 import { chunks } from '../src/api/knowledge.js'
 
@@ -28,4 +28,9 @@ test('download uses original filename', () => {
     assert.ok(clicked)
     assert.equal(link.download, '手册.txt')
   } finally { delete globalThis.document }
+})
+test('document creator is independent of ownership', () => {
+  assert.equal(creatorName({ creator_username: 'admin', owner_username: null }), 'admin')
+  assert.equal(creatorName({ creator_username: null, owner_username: 'alice' }), '—')
+  assert.equal(creatorName({ creator_username: 'bob', owner_username: 'alice' }), 'bob')
 })
