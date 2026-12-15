@@ -2,11 +2,14 @@
 import { ref, onMounted, onUnmounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { reportTasks, changeReport, schedule } from '../api/knowledge'
-import { isPending, labels, message, types } from '../utils/knowledge'
+import { isPending, labels, message, reportView, types } from '../utils/knowledge'
+import KnowledgeDetail from './KnowledgeDetail.vue'
+import KnowledgeSnapshot from './KnowledgeSnapshot.vue'
 
 const emit = defineEmits(['close'])
 const rows = ref([]), total = ref(0), page = ref(1), busy = ref(false), error = ref('')
 const kind = ref('snapshot'), start = ref('')
+const report = ref(null), snapshotId = ref(null)
 let timer, controller, closed = false
 async function refresh() {
   if (closed) return
@@ -63,13 +66,17 @@ onUnmounted(() => { closed = true; clearTimeout(timer); controller?.abort() })
         <div v-if="row.ingestion_job_id">入库任务 #{{ row.ingestion_job_id }}</div>
         <div v-if="row.error_message" class="error">{{ labels[row.error_code] }} {{ row.error_message }}</div>
       </template></el-table-column>
-      <el-table-column label="操作" min-width="160"><template #default="{ row }">
+      <el-table-column label="操作" min-width="185"><template #default="{ row }">
+        <el-button v-if="reportView(row) === 'snapshot'" link type="primary" @click="snapshotId = row.id">查看快照</el-button>
+        <el-button v-if="reportView(row) === 'report'" link type="primary" @click="report = row">查看报告</el-button>
         <el-button v-if="row.status === 'failed'" :disabled="busy" link type="primary" @click="submit(row,'retry')">重试</el-button>
-        <el-button v-if="['failed','succeeded'].includes(row.status) && row.report_type !== 'snapshot'" :disabled="busy" link type="primary" @click="submit(row,'regenerate')">重新生成</el-button>
+        <el-button v-if="row.status === 'succeeded' && row.report_type !== 'snapshot'" :disabled="busy" link type="primary" @click="submit(row,'regenerate')">重新生成</el-button>
       </template></el-table-column>
     </el-table>
     <el-pagination v-model:current-page="page" :total="total" :page-size="10" layout="prev,pager,next" @current-change="refresh" />
   </el-drawer>
+  <KnowledgeDetail v-if="report" append-to-body :id="report.document_id" :initial-version="report.version_id" @close="report = null" />
+  <KnowledgeSnapshot v-if="snapshotId" :id="snapshotId" @close="snapshotId = null" />
 </template>
 <style scoped>
 .controls { display:flex; flex-wrap:wrap; gap:12px; margin:18px 0 }

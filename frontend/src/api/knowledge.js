@@ -6,6 +6,7 @@ export const search = (args, signal) => api.post('/knowledge/search', args, { si
 const jobs = '/knowledge/jobs/'
 const reports = '/knowledge/reports'
 export const reportTasks = (page, signal) => api.get(reports, { params: { page }, signal })
+export const reportSnapshot = (id, signal) => api.get(`${reports}/${id}/snapshot`, { signal })
 export const schedule = body => api.post(reports + '/enqueue', body)
 export const changeReport = (row, action) => api.post(reports + '/' + row.id + '/' + action, { generation_attempt: row.generation_attempt })
 export const preview = (id, version) => api.get(docs + '/' + id + '/versions/' + version + '/preview', { responseType: 'text' })

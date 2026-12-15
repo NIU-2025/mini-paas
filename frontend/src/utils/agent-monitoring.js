@@ -2,6 +2,7 @@ const traceNames = {
   agent_run: '助手执行流程',
   load_context: '整理对话信息',
   model_call: '大模型生成回答',
+  prompt_router: '识别请求意图',
   tool_dispatch: '查询平台数据',
 }
 const traceTypes = { GENERATION: '模型调用', SPAN: '执行步骤' }
@@ -14,7 +15,20 @@ const runStatuses = {
 export const traceName = name => Object.hasOwn(traceNames, name) ? traceNames[name] : '其他处理步骤'
 export const traceType = type => Object.hasOwn(traceTypes, type) ? traceTypes[type] : '其他类型'
 export const runStatus = status => Object.hasOwn(runStatuses, status) ? runStatuses[status] : '未知状态'
-export const runSequence = index => `第 ${index + 1} 次`
+export const runPageSize = 10
+export const runSequence = (total, page, index) => `第 ${total - ((page - 1) * runPageSize + index)} 次`
+export const formatTokens = value => Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString('zh-CN') : '暂不可用'
+
+export function runCost(row, formatCost) {
+  if (['queued', 'running', 'preparing_approval', 'awaiting_approval', 'resume_pending'].includes(row.status)) return '统计中'
+  return row.cost_available ? formatCost(row.total_cost_usd) : '暂不可用'
+}
+
+export async function loadRunPage(fetchRuns, page) {
+  const result = await fetchRuns({ page, page_size: runPageSize })
+  const last = Math.max(1, Math.ceil(result.total / runPageSize))
+  return page > last ? loadRunPage(fetchRuns, last) : result
+}
 
 export function formatSeconds(value) {
   if (value == null || value === '' || typeof value === 'boolean') return '-'
@@ -29,7 +43,7 @@ export function formatRunTime(value) {
   const utc = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(text) ? text : `${text}Z`
   const date = new Date(utc)
   if (Number.isNaN(date.getTime())) return '-'
-  const parts = new Intl.DateTimeFormat('en-GB', {
+  const parts = new Intl.DateTimeFormat('zh-CN', {
     timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
   }).formatToParts(date)

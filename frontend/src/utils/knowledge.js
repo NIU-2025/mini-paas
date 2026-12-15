@@ -35,3 +35,20 @@ export function message(error) {
 export function creatorName(row) {
   return row.creator_username || '—'
 }
+
+export function reportView(row) {
+  if (row.status !== 'succeeded') return null
+  if (row.report_type === 'snapshot') return 'snapshot'
+  return row.document_id && row.version_id ? 'report' : null
+}
+
+export function snapshotValue(value, unit = '') {
+  return Number.isFinite(value) ? value.toLocaleString('zh-CN', { maximumFractionDigits: 4 }) + unit : '—'
+}
+
+export function snapshotMetrics(metrics = {}) {
+  return Object.entries(metrics).map(([key, data]) => ({
+    ...data, key, average: data.count > 0 && Number.isFinite(data.sum) ? data.sum / data.count : null,
+    coverageText: snapshotValue(Number.isFinite(data.coverage) ? data.coverage * 100 : null, '%'),
+  }))
+}

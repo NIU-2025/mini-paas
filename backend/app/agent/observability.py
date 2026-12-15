@@ -157,31 +157,28 @@ def fetch_trace(trace_id, cursor=None):
         cached = _trace_cache.get(key)
         if cached and monotonic() - cached[0] < max(5, settings.langfuse_trace_cache_ttl_seconds):
             return cached[1]
-        params = {'traceId': trace_id, 'limit': 100, 'fields': 'basic,time,model,usage,metrics'}
-        if cursor:
-            params['cursor'] = cursor
-        try:
-            response = httpx.get(settings.langfuse_base_url.rstrip('/') + '/api/public/v2/observations',
-                params=params, headers={'Authorization': f'Bearer {settings.langfuse_secret_key}',
-                'langfuse-project-id': project_id}, timeout=5, follow_redirects=False)
-            response.raise_for_status()
-            payload = response.json()
-            allowed = {'id', 'traceId', 'parentObservationId', 'type', 'name', 'startTime', 'endTime',
-                       'latency', 'model', 'usageDetails', 'totalCost'}
-            result = {'status': 'available', 'items': [{k: v for k, v in row.items() if k in allowed}
-                      for row in payload['data']], 'cursor': payload.get('meta', {}).get('cursor'),
-                      'updated_at': datetime.now(timezone.utc).isoformat()}
-            if len(_trace_cache) >= 100:
-                _trace_cache.pop(next(iter(_trace_cache)))
-            _trace_cache[key] = (monotonic(), result)
-            return result
-        except Exception as error:
-            logger.warning('Langfuse trace unavailable: %s', type(error).__name__)
-            result = {**cached[1], 'status': 'stale' if cached[1]['updated_at'] else 'unavailable'} if cached else unavailable
-            if len(_trace_cache) >= 100 and key not in _trace_cache:
-                _trace_cache.pop(next(iter(_trace_cache)))
-            _trace_cache[key] = (monotonic(), result)
-            return result
+    params = {'traceId': trace_id, 'limit': 100, 'fields': 'basic,time,model,usage,metrics'}
+    if cursor:
+        params['cursor'] = cursor
+    try:
+        response = httpx.get(settings.langfuse_base_url.rstrip('/') + '/api/public/v2/observations',
+            params=params, headers={'Authorization': f'Bearer {settings.langfuse_secret_key}',
+            'langfuse-project-id': project_id}, timeout=5, follow_redirects=False)
+        response.raise_for_status()
+        payload = response.json()
+        allowed = {'id', 'traceId', 'parentObservationId', 'type', 'name', 'startTime', 'endTime',
+                   'latency', 'model', 'usageDetails', 'totalCost'}
+        result = {'status': 'available', 'items': [{k: v for k, v in row.items() if k in allowed}
+                  for row in payload['data']], 'cursor': payload.get('meta', {}).get('cursor'),
+                  'updated_at': datetime.now(timezone.utc).isoformat()}
+    except Exception as error:
+        logger.warning('Langfuse trace unavailable: %s', type(error).__name__)
+        result = {**cached[1], 'status': 'stale' if cached[1]['updated_at'] else 'unavailable'} if cached else unavailable
+    with _trace_lock:
+        if len(_trace_cache) >= 100 and key not in _trace_cache:
+            _trace_cache.pop(next(iter(_trace_cache)))
+        _trace_cache[key] = (monotonic(), result)
+    return result
 
 
 def trace_summary(trace_id, duration_ms):

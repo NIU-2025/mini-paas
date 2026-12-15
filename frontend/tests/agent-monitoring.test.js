@@ -1,6 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { formatRunTime, formatSeconds, runSequence, runStatus, traceCost, traceName, traceType } from '../src/utils/agent-monitoring.js'
+import { readFileSync } from 'node:fs'
+import { createSSRApp, h } from 'vue'
+import { renderToString } from 'vue/server-renderer'
+import { parse } from 'vue/compiler-sfc'
+import api from '../src/api/client.js'
+import { monitoringApi } from '../src/api/agent.js'
+import { formatRunTime, formatSeconds, formatTokens, loadRunPage, runCost, runPageSize, runSequence, runStatus, traceCost, traceName, traceType } from '../src/utils/agent-monitoring.js'
 
 test('trace names and types use Chinese fallbacks', () => {
   assert.deepEqual(['agent_run', 'load_context', 'model_call', 'tool_dispatch', 'other'].map(traceName),
@@ -13,7 +19,60 @@ test('run statuses and visible sequences are readable', () => {
     ['排队中', '运行中', '已成功', '失败', '已取消', '已中断', '未知状态'])
   assert.deepEqual(['preparing_approval', 'awaiting_approval', 'resume_pending'].map(runStatus),
     ['准备审批', '等待确认', '等待恢复'])
-  assert.deepEqual([0, 1].map(runSequence), ['第 1 次', '第 2 次'])
+  assert.equal(runPageSize, 10)
+  assert.deepEqual([runSequence(50, 1, 0), runSequence(50, 1, 9), runSequence(50, 2, 0), runSequence(50, 5, 9)],
+    ['第 50 次', '第 41 次', '第 40 次', '第 1 次'])
+})
+
+test('rows distinguish unknown, pending and zero usage', () => {
+  assert.equal(formatTokens(12580), '12,580')
+  assert.equal(formatTokens(null), '暂不可用')
+  assert.equal(formatTokens(0), '0')
+  assert.equal(runCost({ status: 'running' }), '统计中')
+  assert.equal(runCost({ status: 'succeeded', cost_available: false }), '暂不可用')
+  assert.equal(runCost({ status: 'succeeded', cost_available: true, total_cost_usd: 0 }, n => '¥' + n), '¥0')
+})
+
+test('role-specific requests, server pagination and out-of-bounds refresh', async t => {
+  const calls = []
+  t.mock.method(api, 'get', async (path, { params }) => {
+    calls.push([path, params])
+    return { data: { total: 11, page: params.page } }
+  })
+  const personal = monitoringApi(false)
+  assert.equal((await loadRunPage(personal.runs, 3)).page, 2)
+  await personal.trace('abc', 'next')
+  assert.deepEqual(calls, [
+    ['/agent/runs', { page: 3, page_size: 10 }], ['/agent/runs', { page: 2, page_size: 10 }],
+    ['/agent/runs/abc/trace', { cursor: 'next' }],
+  ])
+  const admin = monitoringApi(true)
+  await loadRunPage(admin.runs, 2)
+  await admin.trace('abc')
+  assert.deepEqual(calls.slice(3), [['/admin/agent/runs', { page: 2, page_size: 10 }], ['/admin/agent/runs/abc/trace', {}]])
+})
+
+test('shared monitoring template shows audit sections and username only to administrators', async () => {
+  const source = readFileSync(new URL('../src/views/admin/AgentMonitoringView.vue', import.meta.url), 'utf8')
+  const template = parse(source).descriptor.template.content
+  for (const admin of [true, false]) {
+    const app = createSSRApp({
+      template,
+      setup: () => ({
+        admin, metrics: { runs: 42, langfuse_status: 'available' }, formatCost: () => '¥0',
+        operationFilters: {}, filters: {}, executions: [], operationAudits: [], runPageSize, formatSeconds,
+      }),
+    })
+    // Render the page without mounting browser-only Element Plus widgets.
+    app.config.warnHandler = () => {}
+    app.directive('loading', {})
+    for (const tag of new Set(template.match(/el-[a-z-]+/g))) {
+      app.component(tag, { setup: (_, { attrs, slots }) => () => h('div', tag === 'el-table-column' ? attrs.label : slots.default?.()) })
+    }
+    const html = await renderToString(app)
+    for (const text of ['最近运行', '总 Token', '成本', '链路详情']) assert.ok(html.includes(text))
+    for (const text of ['请求数', '用户名', '业务操作审计', '工具审计', '已注册工具']) assert.equal(html.includes(text), admin)
+  }
 })
 
 test('durations and UTC timestamps are formatted safely', () => {

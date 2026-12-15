@@ -15,6 +15,7 @@ from app.models import User
 from app.models.agent import AgentConversation, AgentMemory, AgentMessage, AgentRun, OperationAudit, AgentToolExecution
 from app.services.operation_service import operation_info
 from app.agent.runs import begin_run, ConversationNotFound, RunConflict, utcnow
+from app.agent.monitoring import run_page, trace_detail
 from app.core.config import settings
 
 router = APIRouter(prefix='/agent')
@@ -181,6 +182,18 @@ def _owned_run(db, user, run_id, lock=False):
     if run is None:
         raise HTTPException(status_code=404, detail='任务不存在')
     return run
+
+
+@router.get('/runs')
+def personal_runs(page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=100),
+                  user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+    return run_page(db, page, page_size, owner_id=user.id)
+
+
+@router.get('/runs/{run_id}/trace')
+def personal_trace(run_id: str, cursor: str | None = Query(None, max_length=512),
+                   user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+    return trace_detail(_owned_run(db, user, run_id), cursor)
 
 
 @router.get('/runs/{run_id}')

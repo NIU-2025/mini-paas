@@ -10,9 +10,9 @@ from app.api.auth_dependencies import require_admin
 from app.core.config import settings
 from app.db.dependencies import get_db
 from app.models import User
-from app.models.knowledge import ReportRun as Run
+from app.models.knowledge import DailySnapshot, ReportRun as Run
 from app.knowledge.reports import service
-from app.knowledge.reports.periods import utc
+from app.knowledge.reports.periods import local, utc
 
 router = APIRouter(prefix='/knowledge/reports', tags=['knowledge'])
 DB = Annotated[Session, Depends(get_db)]
@@ -61,6 +61,20 @@ def detail(db: DB, user: Admin, run_id: int):
     if not run:
         raise HTTPException(404, '任务不存在')
     return service.info(run)
+
+
+@router.get('/{run_id}/snapshot')
+def snapshot(db: DB, user: Admin, run_id: int):
+    run = db.get(Run, run_id)
+    if not run or run.report_type != 'snapshot':
+        raise HTTPException(404, '日快照任务不存在')
+    row = db.scalar(select(DailySnapshot).filter_by(
+        scope_type=run.scope_type, scope_id=run.scope_id, snapshot_date=local(run.period_start)))
+    if row is None:
+        raise HTTPException(404, '该任务暂无快照数据')
+    return {'snapshot_date': row.snapshot_date, 'scope_type': row.scope_type, 'scope_id': row.scope_id,
+            'status': row.status, 'metrics_data': row.metrics_data, 'data_quality': row.data_quality,
+            'collected_at': row.collected_at}
 
 
 @router.post('/enqueue', status_code=202)
