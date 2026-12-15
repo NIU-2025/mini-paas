@@ -18,13 +18,13 @@ metadata: {name: build-alpine321, namespace: niu-service}
 apiVersion: v1
 kind: ServiceAccount
 metadata: {name: mini-paas-package-catalog-sync, namespace: niu-service}
-automountServiceAccountToken: false
+automountServiceAccountToken: false # 不自动挂载 ServiceAccount Token，避免在容器中暴露敏感信息
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata: {name: mini-paas-package-catalog-sync, namespace: niu-service}
 rules:
-  - apiGroups: [""]
+  - apiGroups: [""] # "" 代表核心 API 组，包含 ConfigMap、Secret 等资源
     resources: ["configmaps"]
     resourceNames: [build-noble, build-jammy, build-bookworm, build-alpine321]
     verbs: ["get", "patch"]
@@ -58,19 +58,19 @@ spec:
           serviceAccountName: mini-paas-package-catalog-sync
           automountServiceAccountToken: false
           nodeSelector: {kubernetes.io/arch: amd64, kubernetes.io/os: linux}
-          securityContext:
-            seccompProfile: {type: RuntimeDefault}
+          securityContext: # 设置 Pod 的安全上下文，确保容器内的文件权限正确
+            seccompProfile: {type: RuntimeDefault} 
           volumes:
             - name: catalog
-              emptyDir: {sizeLimit: 80Mi}
+              emptyDir: {sizeLimit: 80Mi} # 创建一个临时目录，用于存储收集到的包列表，大小限制为 80Mi
             - name: api-access
               projected:
                 sources:
-                  - serviceAccountToken: {path: token, expirationSeconds: 3600}
-                  - configMap:
+                  - serviceAccountToken: {path: token, expirationSeconds: 3600} # 创建一个临时的 ServiceAccount Token，用于访问 Kubernetes API，过期时间为 3600 秒
+                  - configMap: # 将 Kubernetes 集群的根证书挂载到容器中，以便在访问 API 时进行 TLS 验证
                       name: kube-root-ca.crt
                       items: [{key: ca.crt, path: ca.crt}]
-                  - downwardAPI:
+                  - downwardAPI: # 将 Pod 的命名空间信息挂载到容器中，以便在访问 API 时使用
                       items:
                         - path: namespace
                           fieldRef: {fieldPath: metadata.namespace}
@@ -139,11 +139,11 @@ spec:
                 - {name: catalog, mountPath: /catalog, readOnly: true}
                 - {name: api-access, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
               securityContext:
-                runAsNonRoot: true
-                runAsUser: 1000
-                allowPrivilegeEscalation: false
-                readOnlyRootFilesystem: true
-                capabilities: {drop: ["ALL"]}
+                runAsNonRoot: true # 确保容器以非 root 用户身份运行，增强安全性
+                runAsUser: 1000 # 指定容器运行的用户 ID 为 1000，避免使用 root 用户
+                allowPrivilegeEscalation: false # 禁止容器在运行时提升权限，增强安全性
+                readOnlyRootFilesystem: true # 禁止容器在运行时写入根文件系统，增强安全性
+                capabilities: {drop: ["ALL"]} # 禁止容器在运行时使用所有 Linux 能力，增强安全性
               resources:
                 requests: {cpu: 100m, memory: 128Mi}
                 limits: {cpu: "1", memory: 512Mi}

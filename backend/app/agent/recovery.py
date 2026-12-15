@@ -336,16 +336,19 @@ async def cleanup_checkpoints(saver):
 
 
 async def recover_agent_runs():
-    from app.agent.checkpoints import checkpoint_pool
+    # 这个函数会在后台线程中执行过期审批和终止过时的准备工作，然后获取所有状态为 
+    # "resume_pending" 的代理运行 ID，并使用 checkpoint_pool 来清理检查点和恢复运行。
+
+    from app.agent.checkpoints import checkpoint_pool # 引入 checkpoint_pool 以便在恢复过程中使用
     from app.models.agent import OperationAudit
     import asyncio
-    await asyncio.to_thread(expire_approvals)
-    await asyncio.to_thread(terminate_stale_preparations)
+    await asyncio.to_thread(expire_approvals) # 在后台线程中处理掉过期的审批
+    await asyncio.to_thread(terminate_stale_preparations) # 在后台线程中清理长时间没有心跳的审批准备流程
     with SessionLocal() as db:
         ids = list(db.scalars(select(AgentRun.id).where(AgentRun.status == 'resume_pending')
                               .limit(settings.agent_recovery_batch_size)).all())
     async with checkpoint_pool() as saver:
-        await cleanup_checkpoints(saver)
+        await cleanup_checkpoints(saver) # 清理过期的检查点，超过 agent_checkpoint_retention_days(默认3天) 的检查点将被删除
         for run_id in ids:
             try:
                 await resume_run(run_id, saver)

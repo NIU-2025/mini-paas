@@ -70,9 +70,9 @@ class Settings(BaseSettings):
     checkpoint_db_pool_max_size: int = Field(default=3, ge=1)
     checkpoint_db_connect_timeout_seconds: int = Field(default=5, ge=1)
     agent_approval_ttl_seconds: int = Field(default=900, ge=1)
-    agent_recovery_lease_seconds: int = Field(default=180, ge=1)
-    agent_recovery_batch_size: int = Field(default=20, ge=1)
-    agent_checkpoint_retention_days: int = Field(default=30, ge=1)
+    agent_recovery_lease_seconds: int = Field(default=180, ge=1) 
+    agent_recovery_batch_size: int = Field(default=20, ge=1) # 每次恢复任务处理的最大代理运行数
+    agent_checkpoint_retention_days: int = Field(default=3, ge=1) # 默认保留30天的检查点，ge代表最小值为1天
     jwt_secret_key: str = ''
     jwt_algorithm: str = 'HS256'
     access_token_expire_minutes: int = 30

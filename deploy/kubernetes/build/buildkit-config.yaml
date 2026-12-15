@@ -1,3 +1,4 @@
+# 定义一个 ConfigMap，用于配置 BuildKit 的运行参数，包括用户子 ID 映射和 BuildKit 的配置文件。
 apiVersion: v1
 kind: ConfigMap
 metadata: {name: buildkit-config, namespace: mini-paas-build}
@@ -9,7 +10,7 @@ data:
     user:1001:64535
   buildkitd.toml: |
     [worker.oci]
-      max-parallelism = 1
+      max-parallelism = 1 
       noProcessSandbox = false
     [registry."DESKTOP-12UBIUV:5000"]
       http = true

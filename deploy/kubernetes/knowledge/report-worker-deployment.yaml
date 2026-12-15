@@ -1,3 +1,4 @@
+# 定义一个 Deployment，用于部署知识库报告生成器，定期生成和更新知识库的报告。
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: knowledge-report-worker, namespace: niu-service}

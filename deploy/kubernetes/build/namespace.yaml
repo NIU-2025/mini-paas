@@ -6,13 +6,13 @@ metadata:
 apiVersion: v1
 kind: ServiceAccount
 metadata: {name: image-builder, namespace: mini-paas-build}
-automountServiceAccountToken: false
+automountServiceAccountToken: false # 禁用自动挂载 ServiceAccount Token，增强安全性
 ---
 apiVersion: v1
 kind: ResourceQuota
 metadata: {name: build-quota, namespace: mini-paas-build}
 spec:
-  hard:
+  hard: # 定义资源配额，限制命名空间中资源的使用量，确保构建任务不会消耗过多的集群资源。
     pods: "2"
     count/jobs.batch: "3"
     requests.cpu: "1"
@@ -22,7 +22,7 @@ spec:
     limits.ephemeral-storage: 24Gi
 ---
 apiVersion: v1
-kind: LimitRange
+kind: LimitRange # 定义一个 LimitRange，用于限制容器的资源使用，确保每个容器不会消耗过多的资源。
 metadata: {name: build-limits, namespace: mini-paas-build}
 spec:
   limits:
@@ -35,8 +35,8 @@ metadata: {name: build-isolation, namespace: mini-paas-build}
 spec:
   podSelector: {}
   policyTypes: [Ingress, Egress]
-  ingress: []
-  egress:
+  ingress: [] # 禁止所有入站流量，确保构建任务不会被外部访问，增强安全性。
+  egress: # 定义网络策略，限制命名空间中 Pod 的网络访问，确保构建任务只能访问必要的服务和外部资源。
     - to:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: kube-system}

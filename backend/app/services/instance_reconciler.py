@@ -175,9 +175,9 @@ def reconcile_one(db, user, instance, core, apps, now):
 
 
 def reconcile_instances():
-    reconcile_resource_quotas()
+    reconcile_resource_quotas() # 确保所有用户的资源配额与实际使用情况一致，释放未使用的资源并更新数据库中的配额记录
     try:
-        core, apps = make_instance_clients()
+        core, apps = make_instance_clients() # 创建 Kubernetes API 客户端，用于与集群交互，管理实例的生命周期
     except Exception:
         audit_resource_quotas()
         raise

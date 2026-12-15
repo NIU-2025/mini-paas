@@ -13,16 +13,16 @@ spec:
       securityContext: {fsGroup: 1000}
       serviceAccountName: mini-paas-backend
       imagePullSecrets: [{name: registry-credentials}]
-      volumes:
+      volumes: # 定义 Pod 中使用的卷
         - name: documents
           persistentVolumeClaim: {claimName: knowledge-documents}
         - name: package-catalog
-          projected:
-            sources:
-              - configMap: {name: build-noble, optional: true}
-              - configMap: {name: build-jammy, optional: true}
-              - configMap: {name: build-bookworm, optional: true}
-              - configMap: {name: build-alpine321, optional: true}
+          projected: # 将多个 ConfigMap 投影到同一个卷中，避免在 Pod 中创建多个卷。
+            sources: # true代表可选，避免在没有配置的情况下报错，Pod 不会因为它缺失而启动失败。
+              - configMap: {name: build-noble, optional: true} # Ubuntu 24.04 (Noble)
+              - configMap: {name: build-jammy, optional: true} # Ubuntu 22.04 (Jammy)
+              - configMap: {name: build-bookworm, optional: true} # Debian 12 (Bookworm)
+              - configMap: {name: build-alpine321, optional: true} # Alpine 3.21
       containers:
         - name: backend
           image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.3.0
@@ -30,33 +30,26 @@ spec:
           volumeMounts:
             - {name: documents, mountPath: /data/mini-paas/documents}
             - {name: package-catalog, mountPath: /var/lib/mini-paas/catalog, readOnly: true}
-          env:
-            - name: KNOWLEDGE_STORAGE_PATH
-              valueFrom:
-                configMapKeyRef: {name: knowledge-config, key: KNOWLEDGE_STORAGE_PATH}
-            - name: KNOWLEDGE_MAX_UPLOAD_SIZE_MB
-              valueFrom:
-                configMapKeyRef: {name: knowledge-config, key: KNOWLEDGE_MAX_UPLOAD_SIZE_MB}
-          envFrom:
+          envFrom: # 从 ConfigMap 和 Secret 中获取环境变量的值
             - configMapRef: {name: knowledge-config}
             - secretRef: {name: knowledge-secret, optional: true}
-            - secretRef: {name: build-registry-api, optional: true}
+            - secretRef: {name: build-registry-api, optional: true} # 镜像仓库 API 密钥，目前仓库没有设置密钥
             - configMapRef: {name: backend-config}
             - secretRef: {name: backend-db-secret}
             - secretRef: {name: backend-auth-secret}
             - secretRef: {name: backend-agent-secret, optional: true}
             - secretRef: {name: backend-checkpoint-secret}
-          startupProbe:
+          startupProbe: # 启动探针，用于检查容器是否已经启动完成，避免在启动过程中被误判为失败。
             httpGet: {path: /health/live, port: 8000}
-            timeoutSeconds: 5
-            failureThreshold: 30
-            periodSeconds: 5
-          livenessProbe:
+            timeoutSeconds: 5 # 启动探针的超时时间（秒）
+            failureThreshold: 30 # 启动探针失败的阈值，超过这个次数容器会被重启
+            periodSeconds: 5 # 启动探针的周期（秒），每隔这个时间检查一次
+          livenessProbe: # 活性探针，用于检查容器是否正在运行
             httpGet: {path: /health/live, port: 8000}
             timeoutSeconds: 5
             failureThreshold: 5
             periodSeconds: 10
-          readinessProbe:
+          readinessProbe: # 就绪探针，用于检查容器是否已经准备好接收流量
             httpGet: {path: /health/ready, port: 8000}
             timeoutSeconds: 8
             periodSeconds: 10

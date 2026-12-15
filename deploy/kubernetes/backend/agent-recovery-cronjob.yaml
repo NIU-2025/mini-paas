@@ -1,21 +1,22 @@
+# 定义一个 CronJob，用于定期恢复处于 "resume_pending" 状态的代理运行，并清理过期的检查点。
 apiVersion: batch/v1
 kind: CronJob
 metadata: {name: mini-paas-agent-recovery, namespace: niu-service}
 spec:
-  schedule: '*/30 * * * *'
-  concurrencyPolicy: Forbid
-  startingDeadlineSeconds: 60
-  successfulJobsHistoryLimit: 1
-  failedJobsHistoryLimit: 3
-  jobTemplate:
+  schedule: '*/30 * * * *' # 每 30 分钟执行一次
+  concurrencyPolicy: Forbid # 禁止并发执行，避免多个任务同时运行
+  startingDeadlineSeconds: 60 # 如果错过了执行时间，最多允许延迟 60 秒执行
+  successfulJobsHistoryLimit: 1 # 保留最近 1 个成功的任务历史记录
+  failedJobsHistoryLimit: 3 # 保留最近 3 个失败的任务历史记录
+  jobTemplate: 
     spec:
-      backoffLimit: 1
-      activeDeadlineSeconds: 180
+      backoffLimit: 1 # 任务失败后最多重试 1 次
+      activeDeadlineSeconds: 180 # 任务最多运行 180 秒，超过时间则被终止
       template:
         metadata:
           labels: {app: agent-recovery}
         spec:
-          restartPolicy: Never
+          restartPolicy: Never # 任务失败后不重启容器
           serviceAccountName: mini-paas-backend
           imagePullSecrets: [{name: registry-credentials}]
           containers:

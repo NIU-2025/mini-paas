@@ -1,3 +1,4 @@
+# 定义一个 Deployment，用于部署 Qdrant 服务，提供向量搜索和存储功能。
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: knowledge-qdrant, namespace: niu-service}
@@ -20,8 +21,8 @@ spec:
             - name: QDRANT__SERVICE__API_KEY
               valueFrom:
                 secretKeyRef: {name: knowledge-secret, key: QDRANT_API_KEY}
-            - {name: QDRANT__STORAGE__PERFORMANCE__MAX_SEARCH_THREADS, value: "1"}
-            - {name: QDRANT__STORAGE__OPTIMIZERS__MAX_OPTIMIZATION_THREADS, value: "1"}
+            - {name: QDRANT__STORAGE__PERFORMANCE__MAX_SEARCH_THREADS, value: "1"} # 限制 Qdrant 的最大搜索线程数为 1，避免在资源有限的环境中占用过多 CPU 资源。
+            - {name: QDRANT__STORAGE__OPTIMIZERS__MAX_OPTIMIZATION_THREADS, value: "1"} # 限制 Qdrant 的最大优化线程数为 1，确保在资源有限的环境中不会占用过多 CPU 资源。
           volumeMounts:
             - {name: data, mountPath: /qdrant/storage}
           startupProbe:

@@ -1,15 +1,17 @@
+# 定义一个 CronJob，用于定期执行实例状态的对账任务,不断对比数据库中实例的状态和实际运行状态，
+# 确保两者一致。
 apiVersion: batch/v1
 kind: CronJob
 metadata: {name: mini-paas-instance-reconciler, namespace: niu-service}
 spec:
   schedule: '*/30 * * * *'
-  concurrencyPolicy: Forbid
+  concurrencyPolicy: Forbid # 禁止并发执行，避免多个任务同时运行
   startingDeadlineSeconds: 60
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
-      backoffLimit: 1
+      backoffLimit: 1 
       activeDeadlineSeconds: 180
       template:
         spec:

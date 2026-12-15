@@ -1,3 +1,4 @@
+# 定义一个 Deployment，用于部署知识库工作器，处理知识库相关的任务。
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: knowledge-worker, namespace: niu-service}

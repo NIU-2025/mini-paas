@@ -1,8 +1,9 @@
+# 定义三个 CronJob，用于定期生成知识库的快照和报告，确保数据的及时更新和备份。
 apiVersion: batch/v1
 kind: CronJob
 metadata: {name: knowledge-daily-snapshot, namespace: niu-service}
 spec:
-  schedule: '10 0 * * *'
+  schedule: '10 0 * * *' # 每天凌晨 0 点 10 分执行，生成知识库的每日快照，确保数据的及时备份和恢复能力。
   timeZone: Asia/Shanghai
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 3600
@@ -33,7 +34,7 @@ apiVersion: batch/v1
 kind: CronJob
 metadata: {name: knowledge-weekly-reports, namespace: niu-service}
 spec:
-  schedule: '0 1 * * 1'
+  schedule: '0 1 * * 1' # 每周一凌晨 1 点执行，生成知识库的每周报告，汇总上周的数据和变化情况，便于分析和决策。
   timeZone: Asia/Shanghai
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 3600
@@ -64,7 +65,7 @@ apiVersion: batch/v1
 kind: CronJob
 metadata: {name: knowledge-monthly-reports, namespace: niu-service}
 spec:
-  schedule: '0 2 1 * *'
+  schedule: '0 2 1 * *' # 每月 1 号凌晨 2 点执行，生成知识库的每月报告，汇总本月的数据和变化情况，便于分析和决策。
   timeZone: Asia/Shanghai
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 3600
