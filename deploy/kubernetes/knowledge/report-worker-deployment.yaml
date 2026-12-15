@@ -1,0 +1,36 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: knowledge-report-worker, namespace: niu-service}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: knowledge-report-worker}
+  template:
+    metadata:
+      labels: {app: knowledge-report-worker}
+    spec:
+      serviceAccountName: knowledge-report-worker
+      nodeSelector: {kubernetes.io/hostname: k8s-worker1}
+      imagePullSecrets: [{name: registry-credentials}]
+      securityContext: {fsGroup: 1000}
+      containers:
+        - name: reports
+          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.2.9
+          command: ['python', '-m', 'app.knowledge.reports.worker']
+          envFrom:
+            - configMapRef: {name: backend-config}
+            - configMapRef: {name: knowledge-config}
+            - secretRef: {name: backend-db-secret}
+          env:
+            - name: LLM_API_KEY
+              valueFrom:
+                secretKeyRef: {name: backend-agent-secret, key: LLM_API_KEY, optional: true}
+          volumeMounts:
+            - {name: documents, mountPath: /data/mini-paas/documents}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+      volumes:
+        - name: documents
+          persistentVolumeClaim: {claimName: knowledge-documents}

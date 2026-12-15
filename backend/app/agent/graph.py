@@ -1,7 +1,7 @@
 import asyncio
 import json
 from contextlib import aclosing
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, TypedDict
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.messages.utils import message_chunk_to_message
 from langgraph.graph import END, START, StateGraph
@@ -158,7 +158,14 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
     builder.add_node('wait_approval', wait_approval)
     builder.add_node('execute_approved', execute_write)
     builder.add_node('finalize', finalize)
-    builder.add_edge(START, 'model')
+    # A server-seeded knowledge call uses the same limits and audited tool node as model calls.
+    def start(state: AgentState):
+        last = state['messages'][-1] if state.get('messages') else None
+        if isinstance(last, AIMessage) and len(last.tool_calls) == 1 and last.tool_calls[0]['name'] == 'search_knowledge':
+            return route(state)
+        return 'model'
+
+    builder.add_conditional_edges(START, start, {'model': 'model', 'tools': 'tools', 'limit': 'limit'})
     builder.add_conditional_edges('model', route, {'tools': 'tools', 'limit': 'limit',
         'reject_mixed': 'reject_mixed', 'prepare_operation': 'prepare_operation', END: END})
     builder.add_conditional_edges('tools', lambda state: 'blocked' if state.get('stop_reason') else 'model',

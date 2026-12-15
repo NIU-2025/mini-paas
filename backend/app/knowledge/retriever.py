@@ -1,0 +1,209 @@
+"""Online retrieval. No text from the vector service enters external model requests."""
+from collections import defaultdict
+from threading import BoundedSemaphore
+from time import monotonic
+
+from qdrant_client import models as m
+from sqlalchemy import select
+
+from app.core.config import settings as cfg
+from app.models import User
+from app.models.knowledge import KnowledgeVersion as V, KnowledgeDocument as D, KnowledgeChunk as C
+from .permission_service import visible, admin
+from .identity import check_index, identity
+from .embedding_client import EmbeddingClient
+from .qdrant_store import QdrantStore, selector
+from .reranker_client import RerankerClient
+from .reports.periods import utc, local
+from .errors import IngestionError
+from .evidence import pack
+from .search_schema import AdminSearch
+
+slots = BoundedSemaphore(cfg.knowledge_search_concurrency)
+
+
+def fusion(lists, limit, k=60):
+    scores = defaultdict(float)
+    for rows in lists:
+        for rank, key in enumerate(dict.fromkeys(rows), 1):
+            scores[key] += 1 / (k + rank)
+    return sorted(scores, key=scores.get, reverse=True)[:limit]
+
+
+def constraints(db, user, args):
+    query = visible(user)
+    values = {'is_current': True}
+    if not admin(user):
+        if isinstance(args, AdminSearch):
+            raise PermissionError
+        values.update(visibility_scope='user', owner_user_id=user.id)
+    elif isinstance(args, AdminSearch):
+        if args.target_user_id:
+            if not db.get(User, args.target_user_id):
+                raise PermissionError
+            values.update(visibility_scope='user', owner_user_id=args.target_user_id)
+        elif args.scope != 'all':
+            values['visibility_scope'] = args.scope
+    for name in ('source_type', 'document_type', 'doc_id'):
+        if value := getattr(args, name):
+            values[name] = value
+    for name, value in values.items():
+        if name != 'is_current':
+            query = query.where((D.id if name == 'doc_id' else getattr(D, name)) == value)
+    start, end = args.bounds()
+    if start or end:
+        query = query.where(D.source_type == 'report')
+        if start:
+            query = query.where(D.report_period_start >= utc(start))
+        if end:
+            query = query.where(D.report_period_end <= utc(end))
+        if args.period:
+            query = query.where(D.report_period_start == utc(start), D.report_period_end == utc(end))
+    return query.where(D.current_version_id.is_not(None)), selector(**values)
+
+
+def authorized(db, user, args, keys):
+    if not keys:
+        return []
+    db.rollback()  # fresh MySQL read view, including role changes during an external call
+    if user.status != 'active':
+        raise PermissionError
+    check_index(db)
+    query, _ = constraints(db, user, args)
+    rows = db.execute(query.add_columns(V, C).join(V, V.id == D.current_version_id)
+                      .join(C, C.version_id == V.id).where(
+                          C.chunk_uid.in_([key[0] for key in keys]), C.document_id == D.id, V.document_id == D.id,
+                          V.status == 'active', V.embedding_identity == identity(),
+                          V.index_generation == cfg.qdrant_collection, C.parse_status == 'succeeded',
+                          C.embedding_status == 'succeeded', C.index_status == 'succeeded'))
+    hits = {}
+    for d, v, c in rows:
+        hits[(c.chunk_uid, d.id, v.id)] = dict(doc_id=d.id, version_id=v.id, version_number=v.version_number,
+            chunk_uid=c.chunk_uid, title=d.title, source_locator=c.source_locator, content=c.content,
+            period_start=str(local(d.report_period_start)) if d.report_period_start else None,
+            period_end=str(local(d.report_period_end)) if d.report_period_end else None)
+    return [hits[key] for key in keys if key in hits]
+
+
+class KnowledgeRetriever:
+    def __init__(self, db, user):
+        self.db, self.user = db, user
+        self.timings = {}
+        self.candidates = []
+        self.requests = 0
+        self.errors = 0
+
+    def remaining(self, maximum):
+        left = self.deadline - monotonic()
+        if left < 0.1:
+            raise TimeoutError
+        return min(maximum, left)
+
+    def timed(self, stage, callback):
+        start = monotonic()
+        self.requests += 1
+        try:
+            return callback()
+        except Exception:
+            self.errors += 1
+            raise
+        finally:
+            self.timings[stage] = round((monotonic()-start)*1000)
+
+    def search(self, args, mode='hybrid', *, evaluation=False):
+        self.start = monotonic()
+        self.deadline = self.start + cfg.knowledge_search_timeout_seconds
+        self.result = dict(status='unavailable', retrieval_mode='none', rerank_status='skipped', warnings=[], hits=[])
+        if not cfg.knowledge_retrieval_enabled or not slots.acquire(False):
+            self.result['warnings'].append('检索功能未启用或服务繁忙')
+            return self.result
+        try:
+            self.execute(args, mode)
+            self.remaining(1)
+        except PermissionError:
+            self.result.update(status='forbidden', hits=[], warnings=['用户或范围不可用'])
+        except IngestionError as exc:
+            self.result.update(status='unavailable', hits=[], warnings=[str(exc)])
+        except Exception:
+            self.db.rollback()
+            self.result.update(status='unavailable', hits=[], warnings=['知识检索暂不可用，请检查索引、数据库和连接'])
+        finally:
+            slots.release()
+        self.result.update(duration_ms=round(1000*(monotonic()-self.start)), timings=self.timings)
+        if evaluation:
+            return self.result
+        if not self.result['hits']:
+            return self.result
+        try:
+            return pack(self.result, 0, cfg.knowledge_context_max_bytes, cfg.knowledge_context_max_tokens)
+        except Exception:
+            return dict(self.result, status='unavailable', hits=[], warnings=['分词器不可用，请检查配置'])
+
+    def execute(self, args, mode):
+        db, user, result = self.db, self.user, self.result
+        docs, filters = constraints(db, user, args)
+        ids = docs.with_only_columns(D.id)
+        if args.period or args.period_start or args.period_end:
+            allowed = db.scalars(ids.limit(1001)).all()
+            if len(allowed) > 1000:
+                raise IngestionError('scope', '匹配的报告过多，请缩小范围')
+            if allowed:
+                filters.must.append(m.FieldCondition(key='doc_id', match=m.MatchAny(any=allowed)))
+        else:
+            allowed = db.scalar(ids.limit(1))
+        if not allowed:
+            result['status'] = 'no_data'
+            return
+        check_index(db)
+        db.rollback()
+        store = QdrantStore(cfg, timeout=min(6, int(self.remaining(6))))
+        lanes = {}
+        try:
+            lexical = self.timed('schema', store.search_schema)
+            if mode != 'bm25':
+                try:
+                    vector = self.timed('embedding', lambda: EmbeddingClient(cfg).embed(
+                        [args.query], timeout=self.remaining(7))[0])
+                    lanes['dense'] = self.timed('qdrant_dense', lambda: store.candidates(
+                        filters, vector, cfg.knowledge_dense_top_k, max(1, int(self.remaining(6)))))
+                except Exception:
+                    result['warnings'].append('语义召回不可用')
+            if mode != 'dense':
+                try:
+                    if not lexical:
+                        raise ValueError
+                    lanes['bm25'] = self.timed('qdrant_bm25', lambda: store.candidates(
+                        filters, args.query, cfg.knowledge_bm25_top_k, max(1, int(self.remaining(6)))))
+                except Exception:
+                    result['warnings'].append('BM25 全文索引或查询不可用')
+        finally:
+            store.client.close()
+        if not lanes:
+            return
+        result['retrieval_mode'] = 'hybrid' if len(lanes) == 2 else next(iter(lanes))
+        start = monotonic()
+        keys = fusion(lanes.values(), cfg.knowledge_fusion_top_k)
+        self.timings['fusion'] = round((monotonic()-start)*1000, 2)
+        hits = authorized(db, user, args, keys)
+        self.candidates = hits
+        result['candidate_count'] = len(hits)
+        if not hits:
+            result['status'] = 'no_match'
+            return
+        db.rollback()
+        if mode == 'hybrid':
+            if all((cfg.reranker_api_url, cfg.reranker_api_key, cfg.reranker_model)):
+                try:
+                    order = self.timed('reranker', lambda: RerankerClient().rank(args.query,
+                        [h['content'] for h in hits], self.remaining(cfg.reranker_timeout_seconds)))
+                    hits = [hits[i] for i in order]
+                    result['rerank_status'] = 'available'
+                except Exception:
+                    result['rerank_status'] = 'unavailable'
+                    result['warnings'].append('重排服务暂不可用，沿用召回顺序')
+            else:
+                result['rerank_status'] = 'not_configured'
+                result['warnings'].append('未配置重排服务')
+        keys = [(h['chunk_uid'], h['doc_id'], h['version_id']) for h in hits]
+        result['hits'] = authorized(db, user, args, keys)[:cfg.knowledge_final_top_k]
+        result['status'] = ('degraded' if result['warnings'] else 'available') if result['hits'] else 'no_match'

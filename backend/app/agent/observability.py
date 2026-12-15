@@ -28,7 +28,7 @@ def _safe(operation, *args, **kwargs):
         return None
 
 
-def create_trace(run_id, conversation_id, user_id, prompt_version):
+def create_trace(run_id, conversation_id, user_id, prompt_version=None):
     global _client
     if not settings.langfuse_public_key or not settings.langfuse_secret_key:
         return None
@@ -37,7 +37,10 @@ def create_trace(run_id, conversation_id, user_id, prompt_version):
                         host=settings.langfuse_base_url or None, timeout=3)
     if _client is None:
         return None
-    span = _safe(_client.start_span, name='agent_run', metadata={'run_id': run_id, 'prompt_version': prompt_version})
+    metadata = {'run_id': run_id}
+    if prompt_version:
+        metadata['prompt_version'] = prompt_version
+    span = _safe(_client.start_span, name='agent_run', metadata=metadata)
     if span:
         _safe(span.update_trace, name='agent_run', user_id=str(user_id), session_id=conversation_id)
     return span
@@ -47,8 +50,8 @@ class ObservedModel:
     def __init__(self, model, trace, model_name):
         self.model, self.trace, self.model_name = model, trace, model_name
 
-    async def ainvoke(self, messages):
-        generation = _safe(self.trace.start_generation, name='model_call', model=self.model_name) if self.trace else None
+    async def ainvoke(self, messages, *, generation_name='model_call'):
+        generation = _safe(self.trace.start_generation, name=generation_name, model=self.model_name) if self.trace else None
         try:
             result = await self.model.ainvoke(messages)
             if generation and result.usage_metadata:
@@ -154,31 +157,28 @@ def fetch_trace(trace_id, cursor=None):
         cached = _trace_cache.get(key)
         if cached and monotonic() - cached[0] < max(5, settings.langfuse_trace_cache_ttl_seconds):
             return cached[1]
-        params = {'traceId': trace_id, 'limit': 100, 'fields': 'basic,time,model,usage,metrics'}
-        if cursor:
-            params['cursor'] = cursor
-        try:
-            response = httpx.get(settings.langfuse_base_url.rstrip('/') + '/api/public/v2/observations',
-                params=params, headers={'Authorization': f'Bearer {settings.langfuse_secret_key}',
-                'langfuse-project-id': project_id}, timeout=5, follow_redirects=False)
-            response.raise_for_status()
-            payload = response.json()
-            allowed = {'id', 'traceId', 'parentObservationId', 'type', 'name', 'startTime', 'endTime',
-                       'latency', 'model', 'usageDetails', 'totalCost'}
-            result = {'status': 'available', 'items': [{k: v for k, v in row.items() if k in allowed}
-                      for row in payload['data']], 'cursor': payload.get('meta', {}).get('cursor'),
-                      'updated_at': datetime.now(timezone.utc).isoformat()}
-            if len(_trace_cache) >= 100:
-                _trace_cache.pop(next(iter(_trace_cache)))
-            _trace_cache[key] = (monotonic(), result)
-            return result
-        except Exception as error:
-            logger.warning('Langfuse trace unavailable: %s', type(error).__name__)
-            result = {**cached[1], 'status': 'stale' if cached[1]['updated_at'] else 'unavailable'} if cached else unavailable
-            if len(_trace_cache) >= 100 and key not in _trace_cache:
-                _trace_cache.pop(next(iter(_trace_cache)))
-            _trace_cache[key] = (monotonic(), result)
-            return result
+    params = {'traceId': trace_id, 'limit': 100, 'fields': 'basic,time,model,usage,metrics'}
+    if cursor:
+        params['cursor'] = cursor
+    try:
+        response = httpx.get(settings.langfuse_base_url.rstrip('/') + '/api/public/v2/observations',
+            params=params, headers={'Authorization': f'Bearer {settings.langfuse_secret_key}',
+            'langfuse-project-id': project_id}, timeout=5, follow_redirects=False)
+        response.raise_for_status()
+        payload = response.json()
+        allowed = {'id', 'traceId', 'parentObservationId', 'type', 'name', 'startTime', 'endTime',
+                   'latency', 'model', 'usageDetails', 'totalCost'}
+        result = {'status': 'available', 'items': [{k: v for k, v in row.items() if k in allowed}
+                  for row in payload['data']], 'cursor': payload.get('meta', {}).get('cursor'),
+                  'updated_at': datetime.now(timezone.utc).isoformat()}
+    except Exception as error:
+        logger.warning('Langfuse trace unavailable: %s', type(error).__name__)
+        result = {**cached[1], 'status': 'stale' if cached[1]['updated_at'] else 'unavailable'} if cached else unavailable
+    with _trace_lock:
+        if len(_trace_cache) >= 100 and key not in _trace_cache:
+            _trace_cache.pop(next(iter(_trace_cache)))
+        _trace_cache[key] = (monotonic(), result)
+    return result
 
 
 def trace_summary(trace_id, duration_ms):

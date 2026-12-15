@@ -1,12 +1,16 @@
 import asyncio
 import unittest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 from langchain_core.messages import AIMessageChunk, SystemMessage
 from app.agent.chat import RunCancelled, _run, event_stream
 from app.agent.tools.platform import build_registry
 
 
 class ChatTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch('app.agent.chat._set_prompt_version'))
+        self.enterContext(patch('app.agent.chat.route', return_value=()))
+
     async def test_event_stream_encodes_json_and_stops(self):
         queue = asyncio.Queue()
         await queue.put(('message_delta', {'content': '你好\n世界'}))
@@ -167,6 +171,9 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ApprovalChatTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch('app.agent.chat.route', return_value=('instance_write',)))
+
     @patch('app.agent.chat._set_prompt_version')
     @patch('app.agent.operation_workflow.prepare_agent_operation', return_value={'ok': True, 'operation_id': 'op-1'})
     @patch('app.agent.chat._pause_for_approval', return_value={'run_id': 'run', 'operation_id': 'op-1', 'approval_status': 'pending'})

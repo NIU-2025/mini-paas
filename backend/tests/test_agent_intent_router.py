@@ -1,0 +1,201 @@
+import asyncio
+import json
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import tiktoken
+from langchain_core.messages import AIMessage, AIMessageChunk
+from langgraph.checkpoint.memory import InMemorySaver
+
+from app.agent import chat
+from app.agent.prompts import intent_router
+from app.agent.prompts.manager import DOMAIN_FILES, load_prompt
+from app.core.config import settings
+
+
+def response(domains, ambiguous=False):
+    return AIMessage(content=json.dumps({'domains': domains, 'ambiguous': ambiguous}),
+                     usage_metadata={'input_tokens': 8, 'output_tokens': 2, 'total_tokens': 10})
+
+
+class IntentRouting(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.multiple(
+            settings, knowledge_retrieval_enabled=True, knowledge_report_enabled=True,
+            embedding_model='offline', embedding_dimensions=4096, qdrant_api_key='offline',
+            qdrant_url='http://mock', image_build_enabled=True, agent_context_token_budget=16000,
+            llm_max_output_tokens=2048, knowledge_context_max_tokens=8000,
+        ))
+        self.context = self.enterContext(patch.object(chat, '_context'))
+        self.version = self.enterContext(patch.object(chat, '_set_prompt_version'))
+        self.finish = self.enterContext(patch.object(chat, '_finish', return_value=True))
+        self.trace = MagicMock(trace_id='test')
+        self.enterContext(patch.object(chat, 'create_trace', return_value=self.trace))
+        for name in ('_check_cancel', '_set_trace'):
+            self.enterContext(patch.object(chat, name))
+        self.dispatch = self.enterContext(patch.object(chat, '_dispatch', return_value={
+            'ok': True, 'tool_name': 'search_knowledge', 'data': {'status': 'no_data', 'hits': []}}))
+        self.model = self.enterContext(patch.object(chat, 'ChatOpenAI')).return_value
+        self.router = AsyncMock()
+        self.model.bind.return_value.ainvoke = self.router
+
+        async def stream(messages):
+            yield AIMessageChunk(content='回答', usage_metadata={'input_tokens': 20, 'output_tokens': 4,
+                                                            'total_tokens': 24})
+        self.model.bind_tools.return_value.astream.side_effect = stream
+
+    async def run_turn(self, question, domains, *, recent=(), role='admin', approval=True):
+        self.context.return_value = ({role}, [*recent, ('user', question)], None, ['private-memory'], [], 0)
+        self.router.reset_mock()
+        self.router.return_value = response(domains)
+        self.version.reset_mock()
+        self.trace.reset_mock()
+        queue = asyncio.Queue()
+        await chat._run(1, 'conversation', 'run', queue, InMemorySaver() if approval else None)
+        events = []
+        while (item := queue.get_nowait()) is not None:
+            events.append(item)
+        self.assertEqual(events[-1][0], 'run_completed', events)
+        self.assertNotIn('ambiguous', str(events))
+        self.messages = self.model.bind_tools.return_value.astream.call_args.args[0]
+        self.schemas = self.model.bind_tools.call_args.args[0]
+        self.tools = {s['function']['name'] for s in self.schemas}
+        metadata = self.trace.update_trace.call_args.kwargs['metadata']
+        actual = metadata['prompt_domains']
+        prompt, version = load_prompt(actual)
+        self.assertEqual(self.messages[0].content.split('\n\n【当前请求的服务端权限上下文】')[0], prompt)
+        self.assertEqual(metadata['prompt_version'], version)
+        self.version.assert_called_once_with('run', version)
+        return actual
+
+    async def test_scenarios(self):
+        for question, predicted, expected in [
+            ('查询目前集群有几个 Node', ['readonly'], ['readonly']),
+            ('查询我的实例列表', ['readonly'], ['readonly']),
+            ('某 Pod 为什么一直 Pending', ['monitoring', 'readonly'], ['readonly', 'monitoring']),
+            ('查询 Node 最近一小时 CPU 使用趋势', ['monitoring'], ['monitoring']),
+            ('查看某实例最近的日志', ['monitoring'], ['monitoring']),
+            ('帮我创建一个 Ubuntu 实例', [], ['instance_write']),
+            ('如何创建 Ubuntu 实例', ['instance_write'], []),
+            ('帮我重启实例 test-01', ['instance_write'], ['instance_write']),
+            ('帮我构建 Ubuntu 24.04 + SSH 镜像', [], ['image_build']),
+            ('镜像应该如何构建', ['image_build'], []),
+            ('总结我上传的面试题.docx', [], ['knowledge']),
+            ('LangChain 的核心组件有哪些', [], ['knowledge']),
+            ('上周平台运行情况怎么样', ['knowledge'], ['knowledge']),
+            ('查询上周报告并分析当前集群状态', ['knowledge', 'readonly'], ['readonly', 'knowledge']),
+            ('你好，介绍一下你自己', [], []),
+        ]:
+            with self.subTest(question=question):
+                self.assertEqual(await self.run_turn(question, predicted), expected)
+                if '上周' in question:
+                    self.assertIn('get_report_metrics', self.tools)
+                if question.startswith(('总结', 'LangChain')):
+                    self.router.assert_not_called()
+                    self.assertEqual(self.tools, {'search_knowledge'})
+                if 'Pending' in question:
+                    self.assertIn('list_cluster_pods', self.tools)
+
+    async def test_registry_gates_are_independent_of_route(self):
+        self.assertEqual(await self.run_turn('帮我构建镜像', ['image_build'], role='user'), [])
+        self.assertNotIn('prepare_image_build', self.tools)
+        self.assertNotIn('list_image_build_capabilities', self.tools)
+        self.assertIn('create_instance', self.tools)
+        self.assertEqual(await self.run_turn('请创建实例', ['instance_write'], approval=False), [])
+        self.assertNotIn('create_instance', self.tools)
+        self.assertNotIn('prepare_image_build', self.tools)
+        with patch.object(settings, 'image_build_enabled', False), patch.object(settings, 'knowledge_retrieval_enabled', False):
+            self.assertEqual(await self.run_turn('分析上传文档', ['image_build', 'knowledge']), [])
+            self.assertNotIn('search_knowledge', self.tools)
+            self.assertNotIn('get_report_metrics', self.tools)
+            self.assertNotIn('list_image_build_capabilities', self.tools)
+        self.assertEqual(await self.run_turn('你好', []), [])
+        self.assertTrue({'search_knowledge', 'create_instance', 'prepare_image_build'} <= self.tools)
+
+    async def test_reference_and_bounded_untrusted_history(self):
+        recent = [('user', 'discard-me'), ('user', 'password=private-password'),
+                  ('assistant', '实例 test-01 已运行'), ('user', '这个实例的名称是什么？')]
+
+        async def classify(messages):
+            payload = json.loads(messages[1].content)
+            if payload['question'] == '重启它' and any('test-01' in text for _, text in payload['recent']):
+                return response(['instance_write'])
+            return response([])
+
+        self.router.side_effect = classify
+        self.assertEqual(await self.run_turn('重启它', [], recent=recent), ['instance_write'])
+        messages = self.router.call_args.args[0]
+        self.assertEqual(len(messages), 2)
+        payload = json.loads(messages[1].content)
+        self.assertEqual(len(payload['recent']), 3)
+        for value in ('discard-me', 'private-password', 'private-memory', 'admin'):
+            self.assertNotIn(value, str(payload))
+        self.assertEqual(set(payload), {'recent', 'question', 'available'})
+        self.assertTrue(all(type(v) is bool for v in payload['available'].values()))
+
+    async def test_route_usage_reaches_run_and_separate_generation(self):
+        await self.run_turn('查看工作空间', ['readonly'])
+        self.assertEqual(self.finish.call_args.args[6], {'input_tokens': 28, 'output_tokens': 6, 'total_tokens': 34})
+        self.assertEqual([call.kwargs['name'] for call in self.trace.start_generation.call_args_list],
+                         ['prompt_router', 'model_call'])
+        self.trace.start_generation.return_value.update.assert_any_call(usage_details={'input': 8, 'output': 2})
+        self.model.bind.assert_called_with(max_tokens=96, temperature=0)
+        self.assertNotIn('查看工作空间', str(self.trace.mock_calls))
+
+    async def test_malformed_results_and_timeout_fall_back_without_leaking(self):
+        for invalid in ('bad-json', '{"domains":["../../private"],"ambiguous":false}',
+                        '{"domains":[],"ambiguous":"false"}', '{"domains":[],"ambiguous":false,"path":"x"}'):
+            with self.subTest(invalid=invalid), self.assertLogs(intent_router.log) as logs:
+                bad = response([])
+                bad.content = invalid
+                self.router.side_effect = [bad]
+                self.assertEqual(await self.run_turn('private-question', []), list(DOMAIN_FILES))
+                self.assertEqual(self.finish.call_args.args[6]['total_tokens'], 34)
+                self.assertNotIn('private', str(logs.output))
+
+        async def hang(messages):
+            await asyncio.sleep(1)
+        self.router.side_effect = hang
+        with patch.object(intent_router, 'ROUTE_TIMEOUT', 0.01), self.assertLogs(intent_router.log):
+            result = await self.run_turn('你好', [], role='user', approval=False)
+        self.assertEqual(result, ['readonly', 'monitoring', 'knowledge'])
+        self.assertEqual(self.finish.call_args.args[6]['total_tokens'], 24)
+        self.assertIn('search_knowledge', self.tools)
+        self.assertNotIn('prepare_image_build', self.tools)
+
+    async def test_input_cost_including_router(self):
+        enc = tiktoken.get_encoding('cl100k_base')
+
+        def tokens(messages):
+            return sum(len(enc.encode_ordinary(message.content)) + 8 for message in messages)
+
+        for question, predicted in [
+            ('你好，介绍一下你自己', []),
+            ('查询我的实例列表', ['readonly']),
+            ('某 Pod 为什么一直 Pending', ['readonly', 'monitoring']),
+            ('帮我创建一个 Ubuntu 实例', ['instance_write']),
+            ('帮我构建 Ubuntu 24.04 + SSH 镜像', ['image_build']),
+            ('总结我上传的面试题.docx', ['knowledge']),
+        ]:
+            actual = await self.run_turn(question, predicted)
+            self.assertEqual(actual, predicted)
+            # Compare identical templates, visible schemas, permissions, history and tool evidence.
+            before = list(DOMAIN_FILES)
+            if self.tools == {'search_knowledge'}:
+                before = ['knowledge']
+            elif 'search_knowledge' not in self.tools:
+                before.remove('knowledge')
+            old_messages = list(self.messages)
+            suffix = old_messages[0].content[len(load_prompt(actual)[0]):]
+            old_messages[0] = old_messages[0].model_copy(update={'content': load_prompt(before)[0] + suffix})
+            overhead = len(enc.encode_ordinary(json.dumps(self.schemas, ensure_ascii=False)))
+            overhead += sum(len(enc.encode_ordinary(json.dumps(m.tool_calls, ensure_ascii=False)))
+                            for m in self.messages if getattr(m, 'tool_calls', None))
+            old = tokens(old_messages) + overhead
+            main = tokens(self.messages) + overhead
+            routing = tokens(self.router.call_args.args[0]) if self.router.called else 0
+            print(f'{question} before={old} router={routing} main={main} combined={main + routing}')
+            if before == ['knowledge']:
+                self.assertEqual(main + routing, old)
+            else:
+                self.assertLess(main + routing, old)

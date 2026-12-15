@@ -5,7 +5,8 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 from app.api.auth_dependencies import require_admin
 from app.agent.tools.platform import build_registry
-from app.agent.observability import fetch_metrics, fetch_trace, trace_summary
+from app.agent.observability import fetch_metrics
+from app.agent.monitoring import run_info, run_page, trace_detail
 from app.core.config import settings
 from app.db.dependencies import get_db
 from app.models import User
@@ -74,20 +75,10 @@ def metrics(days: int = Query(7, ge=1, le=90), admin: User = Depends(require_adm
             'langfuse_status': external['status'], 'langfuse_updated_at': external['updated_at']}
 
 
-def _run_info(run):
-    return {'id': run.id, 'user_id': run.user_id, 'conversation_id': run.conversation_id, 'status': run.status,
-            'model_name': run.model_name, 'prompt_version': run.prompt_version, 'trace_id': run.trace_id,
-            'error_code': run.error_code, 'duration_ms': run.duration_ms, 'created_at': run.created_at}
-
-
 @router.get('/runs')
-def runs(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+def runs(page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=100),
          admin: User = Depends(require_admin), db: Session = Depends(get_db)):
-    rows = db.execute(select(AgentRun, User.username).outerjoin(User, User.id == AgentRun.user_id)
-                      .order_by(AgentRun.created_at.desc())
-                      .offset((page - 1) * page_size).limit(page_size)).all()
-    return {'items': [{**_run_info(run), 'username': username} for run, username in rows],
-            'page': page, 'page_size': page_size}
+    return run_page(db, page, page_size, owner_id=None)
 
 
 @router.get('/runs/{run_id}')
@@ -95,7 +86,7 @@ def run_detail(run_id: str, admin: User = Depends(require_admin), db: Session = 
     run = db.get(AgentRun, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail='任务不存在')
-    return _run_info(run)
+    return run_info(run)
 
 
 @router.get('/runs/{run_id}/trace')
@@ -104,10 +95,7 @@ def run_trace(run_id: str, cursor: str | None = Query(None, max_length=512),
     run = db.get(AgentRun, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail='任务不存在')
-    result = (fetch_trace(run.trace_id, cursor) if run.trace_id else
-              {'status': 'unavailable', 'items': [], 'cursor': None, 'updated_at': None})
-    summary_trace_id = run.trace_id if result['status'] == 'available' else None
-    return {**result, 'summary': trace_summary(summary_trace_id, run.duration_ms)}
+    return trace_detail(run, cursor)
 
 
 @router.get('/tool-executions')

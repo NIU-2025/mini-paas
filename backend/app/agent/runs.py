@@ -53,7 +53,7 @@ def begin_run(db, user_id, conversation_id, request_id, message, model_name, pro
 
 
 def finish_run(db, user_id, conversation_id, run_id, status, content=None, error_code=None, token_usage=None,
-               *, lease_owner=None, execution_epoch=None):
+               *, lease_owner=None, execution_epoch=None, sources=None):
     if status not in ('succeeded', 'failed', 'cancelled', 'interrupted'):
         raise ValueError('invalid terminal status')
     conversation = db.scalars(select(AgentConversation).where(AgentConversation.id == conversation_id,
@@ -81,6 +81,7 @@ def finish_run(db, user_id, conversation_id, run_id, status, content=None, error
             AgentMessage.conversation_id == conversation_id)) + 1
         db.add(AgentMessage(conversation_id=conversation_id, sequence_no=sequence, run_id=run_id,
                             role='assistant', message_type='text', content=content,
+                            message_metadata={'knowledge_sources': sources} if sources else None,
                             message_status='complete' if status == 'succeeded' else 'partial'))
         conversation.last_message_at = now
     run.status = status

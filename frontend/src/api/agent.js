@@ -1,5 +1,5 @@
-import api from './client'
-import { parseEventStream } from '../utils/agent-stream'
+import api from './client.js'
+import { parseEventStream } from '../utils/agent-stream.js'
 
 export const listConversations = () => api.get('/agent/conversations').then(r => r.data)
 export const createConversation = title => api.post('/agent/conversations', { title }).then(r => r.data)
@@ -17,8 +17,13 @@ export const decideOperation = (id, decision) => api.post(`/agent/operations/${i
 export const operationAudits = params => api.get('/agent/operation-audits', { params }).then(r => r.data)
 export const adminOperationAudits = params => api.get('/admin/agent/operation-audits', { params }).then(r => r.data)
 export const agentMetrics = () => api.get('/admin/agent/metrics').then(r => r.data)
-export const agentRuns = () => api.get('/admin/agent/runs').then(r => r.data)
+export const agentRuns = params => api.get('/admin/agent/runs', { params }).then(r => r.data)
 export const agentTrace = (id, cursor) => api.get(`/admin/agent/runs/${id}/trace`, { params: cursor ? { cursor } : {} }).then(r => r.data)
+export const personalRuns = params => api.get('/agent/runs', { params }).then(r => r.data)
+export const personalTrace = (id, cursor) => api.get(`/agent/runs/${id}/trace`, { params: cursor ? { cursor } : {} }).then(r => r.data)
+export const monitoringApi = admin => admin
+  ? { runs: agentRuns, trace: agentTrace }
+  : { runs: personalRuns, trace: personalTrace }
 export const agentTools = () => api.get('/admin/agent/tools').then(r => r.data)
 export const agentExecutions = params => api.get('/admin/agent/tool-executions', { params }).then(r => r.data)
 

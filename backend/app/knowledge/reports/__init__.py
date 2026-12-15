@@ -1,0 +1,1 @@
+"""Natural-period reporting."""

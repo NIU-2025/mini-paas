@@ -15,6 +15,7 @@ from app.models import User
 from app.models.agent import AgentConversation, AgentMemory, AgentMessage, AgentRun, OperationAudit, AgentToolExecution
 from app.services.operation_service import operation_info
 from app.agent.runs import begin_run, ConversationNotFound, RunConflict, utcnow
+from app.agent.monitoring import run_page, trace_detail
 from app.core.config import settings
 
 router = APIRouter(prefix='/agent')
@@ -105,8 +106,19 @@ def list_messages(conversation_id: str, before_sequence: int | None = Query(None
     if before_sequence is not None:
         query = query.where(AgentMessage.sequence_no < before_sequence)
     messages = db.scalars(query.order_by(AgentMessage.sequence_no.desc()).limit(limit)).all()
+    from app.knowledge.permission_service import visible
+    from app.models.knowledge import KnowledgeDocument, KnowledgeVersion
+    refs = {m.id: (m.message_metadata or {}).get('knowledge_sources', []) for m in messages}
+    ids = {s['version_id'] for group in refs.values() for s in group}
+    allowed = set(db.execute(visible(user).join(KnowledgeVersion,
+        KnowledgeVersion.document_id == KnowledgeDocument.id).where(KnowledgeVersion.id.in_(ids))
+        .with_only_columns(KnowledgeDocument.id, KnowledgeVersion.id)).all()) if ids else set()
+    def authorized(item):
+        return all((s['doc_id'], s['version_id']) in allowed for s in refs[item.id])
     return [{'id': item.id, 'sequence_no': item.sequence_no, 'role': item.role, 'message_type': item.message_type,
-             'content': item.content, 'message_status': item.message_status, 'created_at': item.created_at}
+             'content': item.content if authorized(item) else '关联知识已删除或访问权限发生变化。',
+             'sources': refs[item.id] if authorized(item) else [],
+             'message_status': item.message_status, 'created_at': item.created_at}
             for item in reversed(messages)]
 
 
@@ -170,6 +182,18 @@ def _owned_run(db, user, run_id, lock=False):
     if run is None:
         raise HTTPException(status_code=404, detail='任务不存在')
     return run
+
+
+@router.get('/runs')
+def personal_runs(page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=100),
+                  user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+    return run_page(db, page, page_size, owner_id=user.id)
+
+
+@router.get('/runs/{run_id}/trace')
+def personal_trace(run_id: str, cursor: str | None = Query(None, max_length=512),
+                   user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+    return trace_detail(_owned_run(db, user, run_id), cursor)
 
 
 @router.get('/runs/{run_id}')

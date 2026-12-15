@@ -291,4 +291,6 @@ def build_registry(*, enable_writes=False):
     if settings.image_build_enabled:
         from app.agent.tools.image_build import register
         register(registry, EmptyInput, _write_requires_workflow, enable_writes)
+    from app.agent.tools.knowledge import register as register_knowledge
+    register_knowledge(registry)
     return registry

@@ -127,10 +127,11 @@ class AgentApiTests(unittest.TestCase):
         response = self.client.get('/admin/agent/metrics')
         self.assertEqual(response.status_code, 403)
 
-    def test_run_list_includes_username_and_retains_identifiers_and_order(self):
+    @patch('app.agent.monitoring.trace_summary', return_value={'cost_available': False})
+    def test_run_list_includes_username_and_retains_identifiers_and_order(self, summary):
         run = SimpleNamespace(id='run-id', user_id=1, conversation_id='conversation', status='succeeded',
             model_name='model', prompt_version='version', trace_id='trace-id', error_code=None,
-            duration_ms=1000, created_at=None)
+            duration_ms=1000, created_at=None, token_usage=None)
         self.db.execute.return_value.all.return_value = [(run, 'alice')]
         result = runs(page=2, page_size=10, admin=self.user, db=self.db)
         self.assertEqual(result['items'][0]['username'], 'alice')
@@ -140,7 +141,7 @@ class AgentApiTests(unittest.TestCase):
         self.assertIn('agent_runs.created_at DESC', statement)
         self.assertIn('users', statement)
 
-    @patch('app.api.admin_agent.fetch_trace')
+    @patch('app.agent.monitoring.fetch_trace')
     def test_trace_endpoint_uses_run_duration_when_langfuse_unavailable(self, fetch):
         self.user.roles[0].role_code = 'admin'
         self.db.get.return_value = SimpleNamespace(trace_id='trace-id', duration_ms=4597)
