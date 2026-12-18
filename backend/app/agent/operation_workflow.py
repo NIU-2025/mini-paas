@@ -9,7 +9,7 @@ from app.agent.tools.platform import build_registry
 from app.agent.tools.authorization import allowed_for_user
 from app.core.config import settings
 from app.db.session import SessionLocal
-from app.models import User, ContainerImage, Role
+from app.models import User, ContainerImage, Role, Instance
 from app.models.user import user_roles
 from app.models.agent import AgentConversation, AgentRun, AgentToolExecution, OperationAudit
 from app.services import image_build_service as builds
@@ -29,10 +29,10 @@ def _current_authorized(db, user, tool):
     return bool(roles.intersection(tool.allowed_roles))
 
 
-def prepare_agent_operation(user_id, conversation_id, run_id, call):
+def prepare_agent_operation(user_id, conversation_id, run_id, call, *, fence=None):
     registry = build_registry(enable_writes=True)
     tool = registry.get(call.get('name'))
-    if tool is None or not tool.enabled or tool.risk_level != 'write' or not tool.requires_approval:
+    if tool is None or tool.name == 'plan_instance_operations' or not tool.enabled or tool.risk_level != 'write' or not tool.requires_approval:
         return {'ok': False, 'message': '操作不可用'}
     action = 'image_build' if tool.name == 'prepare_image_build' else tool.name.removesuffix('_instance')
     with SessionLocal() as db:
@@ -57,6 +57,9 @@ def prepare_agent_operation(user_id, conversation_id, run_id, call):
                     run.cancel_requested_at or not _current_authorized(db, user, tool) or
                     (action != 'image_build' and (user.namespace_name != snapshot['namespace'] or user.namespace_status != 'ready'))):
                 raise OperationConflict('authorization or run changed')
+            if fence and (run.lease_owner != fence[0] or run.execution_epoch != fence[1]
+                          or not run.lease_until or run.lease_until <= utcnow()):
+                raise OperationConflict('lease changed')
             if action == 'image_build':
                 result = builds.plan(db, user, args, run=run, call_id=call.get('id'), inputs=inputs)
                 if result['result'] != 'new_build':
@@ -74,7 +77,7 @@ def prepare_agent_operation(user_id, conversation_id, run_id, call):
             else:
                 operation = prepare_operation(db, user=user, run=run, tool_call_id=call.get('id'), action=action,
                     payload=snapshot, resource_name=snapshot['resource_name'], namespace=snapshot['namespace'],
-                    ttl_seconds=settings.agent_approval_ttl_seconds)
+                    ttl_seconds=settings.agent_approval_ttl_seconds, plan_item_id=call['id'] if fence else None)
                 operation_id = operation.operation_id
             db.add(AgentToolExecution(run_id=run_id, conversation_id=conversation_id, user_id=user_id,
                 tool_call_id=call['id'], operation_id=operation_id, tool_name=tool.name,
@@ -99,7 +102,7 @@ def prepare_agent_operation(user_id, conversation_id, run_id, call):
 def execute_agent_operation(user_id, conversation_id, run_id, operation_id, lease_owner, epoch):
     """Execute a lifecycle intent after rechecking identity, snapshot and fencing token."""
     from fastapi import HTTPException
-    from app.services.instance_application_service import (_set_lifecycle, delete_instance_intent,
+    from app.services.instance_application_service import (_set_lifecycle, delete_instance_intent, inspect_lifecycle,
         create_instance_intent, provision_created_instance)
     from app.services.instance_service import make_instance_clients
     from app.schemas.instance import InstanceCreate
@@ -120,6 +123,11 @@ def execute_agent_operation(user_id, conversation_id, run_id, operation_id, leas
             if action != 'image_build' and check_operation(db, user, action, snapshot['arguments']) != snapshot:
                 raise OperationConflict('operation target changed')
             core, apps = make_instance_clients() if action == 'create' else (None, None)
+            inspected = None
+            if getattr(initial, 'plan_item_id', None) and action in ('start', 'stop', 'restart'):
+                # Do Kubernetes reads before taking shared conversation/run locks.
+                target = db.get(Instance, snapshot['arguments']['instance_id'])
+                inspected = inspect_lifecycle(target, action, user)
             conversation = db.scalars(select(AgentConversation).where(AgentConversation.id == conversation_id,
                 AgentConversation.user_id == user_id).with_for_update()).first()
             run = db.scalars(select(AgentRun).where(AgentRun.id == run_id, AgentRun.user_id == user_id,
@@ -137,6 +145,15 @@ def execute_agent_operation(user_id, conversation_id, run_id, operation_id, leas
                 raise OperationConflict('authorization or lease changed')
             if operation.intent_committed_at is not None:
                 return {'ok': True, 'message': '该操作已提交，请查看操作记录'}
+            if operation.request_payload != snapshot or operation.action_type != action:
+                raise OperationConflict('approved payload changed')
+            if getattr(run, 'graph_version', None) == 'multi-op-v1' or getattr(operation, 'plan_item_id', None):
+                from app.models.agent import AgentOperationPlan as Plan, AgentOperationPlanItem as Item
+                item = db.scalar(select(Item).join(Plan).where(Plan.run_id == run_id, Plan.user_id == user_id,
+                    Plan.status == 'executing', Item.id == operation.plan_item_id, Item.operation_id == operation_id,
+                    Item.action_type == action, Item.status == 'executing').with_for_update())
+                if not item or run.graph_version != 'multi-op-v1':
+                    raise OperationConflict('plan is not executing this item')
             if action == 'image_build':
                 task = builds.enqueue(db, user, operation)
                 message = f'镜像构建任务 #{task.id} 已排队，可在镜像管理查看进度、扫描和登记结果。'
@@ -164,16 +181,17 @@ def execute_agent_operation(user_id, conversation_id, run_id, operation_id, leas
             if action == 'delete':
                 result = delete_instance_intent(snapshot['arguments']['instance_id'], user, db, operation)
             else:
-                result = _set_lifecycle(snapshot['arguments']['instance_id'], action, user, db, operation)
+                result = _set_lifecycle(snapshot['arguments']['instance_id'], action, user, db, operation, inspected=inspected)
             return {'ok': True, 'message': result['message']}
         except (PreflightError, ValidationError, QuotaError, IntegrityError, OperationConflict, OperationNotFound, KeyError, TypeError, ValueError):
             db.rollback()
             _record_outcome(db, run_id, operation_id, lease_owner, epoch, uncertain=False)
             return {'ok': False, 'message': '操作条件已变化，请重新发起'}
-        except HTTPException:
+        except HTTPException as error:
             # A timed-out Kubernetes request may have been accepted; never retry the intent here.
             db.rollback()
-            _record_outcome(db, run_id, operation_id, lease_owner, epoch, uncertain=True)
+            _record_outcome(db, run_id, operation_id, lease_owner, epoch, uncertain=True,
+                            reason='Kubernetes API 暂不可用' if error.status_code == 503 else '操作条件已变化')
             return {'ok': False, 'message': '操作未完成或结果待确认，请查看操作记录'}
         except Exception:
             db.rollback()
@@ -181,7 +199,7 @@ def execute_agent_operation(user_id, conversation_id, run_id, operation_id, leas
             return {'ok': False, 'message': '操作未完成或结果待确认，请查看操作记录'}
 
 
-def _record_outcome(db, run_id, operation_id, owner, epoch, *, uncertain):
+def _record_outcome(db, run_id, operation_id, owner, epoch, *, uncertain, reason='操作条件已变化，请重新发起'):
     """Record only a still-fenced result; never reissue a committed intent."""
     run = db.scalars(select(AgentRun).where(AgentRun.id == run_id).with_for_update()).first()
     if not run or run.lease_owner != owner or run.execution_epoch != epoch or not run.lease_until or run.lease_until <= utcnow():
@@ -199,6 +217,7 @@ def _record_outcome(db, run_id, operation_id, owner, epoch, *, uncertain):
     elif operation.approval_status == 'approved' and operation.execution_status == 'pending':
         operation.execution_status = 'blocked'
         operation.error_code = 'CONDITIONS_CHANGED'
+        operation.result_summary = reason
         operation.finished_at = utcnow()
         db.execute(update(AgentToolExecution).where(AgentToolExecution.operation_id == operation_id)
                    .values(execution_status='failed', error_code='CONDITIONS_CHANGED', finished_at=utcnow()))

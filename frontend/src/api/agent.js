@@ -5,8 +5,8 @@ export const listConversations = () => api.get('/agent/conversations').then(r =>
 export const createConversation = title => api.post('/agent/conversations', { title }).then(r => r.data)
 export const updateConversation = (id, changes) => api.patch(`/agent/conversations/${id}`, changes).then(r => r.data)
 export const deleteConversation = id => api.delete(`/agent/conversations/${id}`)
-export const listMessages = (id, beforeSequence) => api.get(`/agent/conversations/${id}/messages`, {
-  params: beforeSequence ? { before_sequence: beforeSequence } : {},
+export const listMessages = (id, beforeSequence, signal) => api.get(`/agent/conversations/${id}/messages`, {
+  signal, params: beforeSequence ? { before_sequence: beforeSequence } : {},
 }).then(r => r.data)
 export const listMemories = () => api.get('/agent/memories').then(r => r.data)
 export const updateMemory = (id, memory_value) => api.patch(`/agent/memories/${id}`, { memory_value }).then(r => r.data)

@@ -114,11 +114,46 @@ class AgentToolExecution(Base):
     created_at = mapped_column(DateTime, nullable=False, server_default=func.utc_timestamp())
 
 
+class AgentOperationPlan(Base):
+    __tablename__ = 'agent_operation_plans'
+    __table_args__ = (UniqueConstraint('run_id', name='uq_agent_plan_run'),
+                      Index('ix_agent_plan_status_updated', 'status', 'updated_at'))
+    id = mapped_column(String(36), primary_key=True)
+    run_id = mapped_column(String(36), ForeignKey('agent_runs.id', ondelete='CASCADE'), nullable=False)
+    user_id = mapped_column(BIGINT(unsigned=True), ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
+    status = mapped_column(String(24), nullable=False)
+    total_items = mapped_column(Integer, nullable=False)
+    created_at = mapped_column(DateTime, nullable=False, server_default=func.utc_timestamp())
+    updated_at = mapped_column(DateTime, nullable=False, server_default=func.utc_timestamp(), onupdate=func.utc_timestamp())
+    finished_at = mapped_column(DateTime)
+
+
+class AgentOperationPlanItem(Base):
+    __tablename__ = 'agent_operation_plan_items'
+    __table_args__ = (UniqueConstraint('plan_id', 'sequence_no', name='uq_agent_plan_sequence'),
+                      UniqueConstraint('operation_id', name='uq_agent_plan_operation'))
+    id = mapped_column(String(36), primary_key=True)
+    plan_id = mapped_column(String(36), ForeignKey('agent_operation_plans.id', ondelete='CASCADE'), nullable=False)
+    sequence_no = mapped_column(Integer, nullable=False)
+    action_type = mapped_column(String(16), nullable=False)
+    arguments = mapped_column(JSON, nullable=False)
+    depends_on = mapped_column(JSON, nullable=False)
+    status = mapped_column(String(24), nullable=False)
+    operation_id = mapped_column(String(36))
+    resource_key = mapped_column(String(128), nullable=False)
+    resource_name = mapped_column(String(128), nullable=False)
+    error_code = mapped_column(String(64))
+    result_summary = mapped_column(Text)
+    created_at = mapped_column(DateTime, nullable=False, server_default=func.utc_timestamp())
+    updated_at = mapped_column(DateTime, nullable=False, server_default=func.utc_timestamp(), onupdate=func.utc_timestamp())
+    finished_at = mapped_column(DateTime)
+
+
 class OperationAudit(Base):
     __tablename__ = 'operation_audits'
     __table_args__ = (
         UniqueConstraint('operation_id', name='uq_operation_audit_operation'),
-        UniqueConstraint('run_id', name='uq_operation_audit_run'),
+        UniqueConstraint('plan_item_id', name='uq_operation_audit_plan_item'),
         UniqueConstraint('run_id', 'tool_call_id', name='uq_operation_audit_tool'),
         Index('ix_operation_actor_created', 'actor_user_id', 'created_at'),
         Index('ix_operation_target_created', 'target_user_id', 'created_at'),
@@ -128,6 +163,7 @@ class OperationAudit(Base):
         {'mysql_engine': 'InnoDB', 'mysql_charset': 'utf8mb4'},
     )
     id = mapped_column(BIGINT(unsigned=True), primary_key=True, autoincrement=True)
+    plan_item_id = mapped_column(String(36), ForeignKey('agent_operation_plan_items.id', name='fk_audit_plan_item', ondelete='SET NULL'))
     operation_id = mapped_column(String(36), nullable=False)
     run_id = mapped_column(String(36), ForeignKey('agent_runs.id', ondelete='SET NULL'))
     tool_call_id = mapped_column(String(64))

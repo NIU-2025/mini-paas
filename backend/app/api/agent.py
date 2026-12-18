@@ -36,7 +36,7 @@ def _owned(db, user, conversation_id, lock=False):
     query = select(AgentConversation).where(AgentConversation.id == conversation_id,
                                             AgentConversation.user_id == user.id)
     if lock:
-        query = query.with_for_update()
+        query = query.with_for_update().execution_options(populate_existing=True)
     conversation = db.scalars(query).first()
     if conversation is None:
         raise HTTPException(status_code=404, detail='对话不存在')
@@ -177,7 +177,7 @@ async def chat(conversation_id: str, body: ChatRequest, request: Request, user: 
 def _owned_run(db, user, run_id, lock=False):
     query = select(AgentRun).where(AgentRun.id == run_id, AgentRun.user_id == user.id)
     if lock:
-        query = query.with_for_update()
+        query = query.with_for_update().execution_options(populate_existing=True)
     run = db.scalars(query).first()
     if run is None:
         raise HTTPException(status_code=404, detail='任务不存在')
@@ -199,11 +199,13 @@ def personal_trace(run_id: str, cursor: str | None = Query(None, max_length=512)
 @router.get('/runs/{run_id}')
 def get_run(run_id: str, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
     run = _owned_run(db, user, run_id)
-    operation = db.scalars(select(OperationAudit).where(OperationAudit.run_id == run_id,
+    from app.agent.operation_plans import VERSION, plan_info
+    plan = plan_info(db, run) if getattr(run, 'graph_version', None) == VERSION else None
+    operation = None if plan else db.scalars(select(OperationAudit).where(OperationAudit.run_id == run_id,
         OperationAudit.actor_user_id == user.id)).first()
     return {'id': run.id, 'conversation_id': run.conversation_id, 'status': run.status,
             'error_code': run.error_code, 'started_at': run.started_at, 'finished_at': run.finished_at,
-            'operation': operation_info(operation) if operation else None}
+            'operation_plan': plan, 'operation': operation_info(operation) if operation else None}
 
 
 @router.get('/operation-audits')
@@ -249,8 +251,15 @@ async def decide(operation_id: str, body: OperationDecision, request: Request,
     if getattr(operation, 'action_type', None) == 'image_build' and not any(role.role_code == 'admin' for role in user.roles):
         raise HTTPException(status_code=403, detail='仅管理员可以审批构建')
     run = db.get(AgentRun, operation.run_id) if operation.run_id else None
-    if not run or run.graph_version not in ('phase2-v1', 'phase4-v1'):
+    if not run or run.graph_version not in ('phase2-v1', 'phase4-v1', 'multi-op-v1'):
         raise HTTPException(status_code=409, detail='审批版本不可恢复')
+    plan_id = None
+    if run.graph_version == 'multi-op-v1':
+        from app.models.agent import AgentOperationPlan as Plan, AgentOperationPlanItem as Item
+        plan_id = db.scalar(select(Plan.id).join(Item).where(Plan.user_id == user_id, Plan.run_id == run.id,
+            Item.id == operation.plan_item_id, Item.operation_id == operation_id, Item.status == 'awaiting_approval'))
+        if not plan_id or operation.approval_status != 'pending':
+            raise HTTPException(status_code=409, detail='该项已处理或无法审批')
     checkpoint_run_id = operation.run_id
     approval_status = operation.approval_status
     # End the MySQL read transaction before waiting on PostgreSQL.  The decision
@@ -266,7 +275,11 @@ async def decide(operation_id: str, body: OperationDecision, request: Request,
             graph = build_graph(None, None, max_iterations=1, max_tool_calls=1, checkpointer=saver)
             state = await graph.aget_state({'configurable': {'thread_id': checkpoint_run_id}})
             interrupts = [entry.value for task in state.tasks for entry in task.interrupts]
-            if ((state.values or {}).get('operation_id') != operation_id or len(interrupts) != 1 or
+            if plan_id:
+                from app.agent.plan_scheduler import matches_interrupt
+                if not matches_interrupt(state, plan_id):
+                    raise HTTPException(status_code=409, detail='计划检查点不匹配')
+            elif ((state.values or {}).get('operation_id') != operation_id or len(interrupts) != 1 or
                     not isinstance(interrupts[0], dict) or interrupts[0].get('operation_id') != operation_id):
                 raise HTTPException(status_code=409, detail='审批状态不可恢复')
         op = decide_operation(db, user_id, operation_id, body.decision)
@@ -275,7 +288,8 @@ async def decide(operation_id: str, body: OperationDecision, request: Request,
         locked_run = db.get(AgentRun, run_id)
         if not locked_run:
             raise OperationConflict('run unavailable')
-        stop_approval_wait(locked_run)
+        if not plan_id:
+            stop_approval_wait(locked_run)
         run_status = locked_run.status
         db.commit()
     except OperationNotFound:
@@ -299,7 +313,12 @@ def cancel_run(run_id: str, user: User = Depends(authenticated_user), db: Sessio
     locator = _owned_run(db, user, run_id)
     conversation = _owned(db, user, locator.conversation_id, lock=True) if locator.conversation_id else None
     run = _owned_run(db, user, run_id, lock=True)
-    if run.status in ('preparing_approval', 'awaiting_approval', 'resume_pending'):
+    if getattr(run, 'graph_version', None) == 'multi-op-v1':
+        if conversation and conversation.active_run_id == run_id and not run.finished_at:
+            from app.agent.operation_plans import cancel_plan
+            if not cancel_plan(db, run):
+                raise HTTPException(status_code=409, detail='计划状态已变化')
+    elif run.status in ('preparing_approval', 'awaiting_approval', 'resume_pending'):
         operation = db.scalars(select(OperationAudit).where(OperationAudit.run_id == run_id).with_for_update()).first()
         if operation and operation.intent_committed_at:
             raise HTTPException(status_code=409, detail='操作已受理，无法取消')
@@ -339,7 +358,7 @@ def _memory_info(item):
 def _owned_memory(db, user, memory_id, lock=False):
     query = select(AgentMemory).where(AgentMemory.id == memory_id, AgentMemory.user_id == user.id)
     if lock:
-        query = query.with_for_update()
+        query = query.with_for_update().execution_options(populate_existing=True)
     item = db.scalars(query).first()
     if item is None:
         raise HTTPException(status_code=404, detail='记忆不存在')

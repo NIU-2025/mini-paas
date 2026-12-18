@@ -46,6 +46,7 @@ class AgentState(TypedDict):
     tool_count: int
     limit_reached: bool
     stop_reason: str
+    plan_id: str
     operation_id: str
     pending_tool_call_id: str
     operation_result: dict
@@ -85,6 +86,8 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
         if state['iterations'] >= max_iterations or state.get('tool_count', 0) + len(calls) > max_tool_calls:
             return 'limit'
         if any(call['name'] in write_tools for call in calls):
+            if any(call['name'] not in write_tools for call in calls):
+                return 'tools'
             if len(calls) != 1 or not prepare_operation or not execute_approved or not checkpointer:
                 return 'reject_mixed'
             return 'prepare_operation'
@@ -94,10 +97,17 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
         calls = state['messages'][-1].tool_calls
         messages = []
         stop_reason = ''
-        results = await parallel_reads(calls, dispatch_tool, parallel_limit, check_cancel)
+        reads = [call for call in calls if call['name'] not in write_tools]
+        results = await parallel_reads(reads, dispatch_tool, parallel_limit, check_cancel)
         if budget_results:
             results = budget_results(results)
-        for call, result in zip(calls, results):
+        responses = iter(results)
+        for call in calls:
+            if call['name'] in write_tools:
+                result = {'ok': False, 'status': 'deferred', 'error': {'code': 'WRITE_DEFERRED',
+                    'message': '未产生写操作，请依据本轮只读结果，单独重新提交完整操作计划。'}}
+            else:
+                result = next(responses)
             code = (result.get('error') or {}).get('code')
             if code in ('FORBIDDEN', 'INVALID_ARGUMENTS'):
                 stop_reason = code
@@ -116,20 +126,25 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
 
     async def reject_mixed(state: AgentState):
         calls = state['messages'][-1].tool_calls
-        results = [ToolMessage(content='写操作需单独请求，或当前不可用。', tool_call_id=call['id']) for call in calls]
-        return {'messages': [*results, AIMessage(content='请将写操作拆分为单独请求，或稍后重试。')]}
+        results = [ToolMessage(content='未产生写操作。请将实例操作合并到同一个计划，镜像构建需单独申请。', tool_call_id=call['id']) for call in calls]
+        return {'messages': [*results, AIMessage(content='未提交写操作，请确认审批服务可用，实例操作需合并为一个计划，镜像构建单独申请。')]}
 
     async def prepare_write(state: AgentState):
         call = state['messages'][-1].tool_calls[0]
         result = await prepare_operation(call)
+        if result.get('plan_id'):
+            return {'plan_id': result['plan_id'], 'pending_tool_call_id': call['id']}
         if not result.get('operation_id'):
             return {'operation_result': result, 'pending_tool_call_id': call['id']}
         return {'operation_id': result['operation_id'], 'pending_tool_call_id': call['id']}
 
     def route_prepared(state: AgentState):
-        return 'wait_approval' if state.get('operation_id') else 'finalize'
+        return 'wait_approval' if state.get('operation_id') or state.get('plan_id') else 'finalize'
 
     async def wait_approval(state: AgentState):
+        if state.get('plan_id'):
+            interrupt({'plan_id': state['plan_id']})
+            return {}
         interrupt({'operation_id': state['operation_id']})
         return {}
 
@@ -174,7 +189,8 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
     builder.add_edge('limit', END)
     builder.add_edge('reject_mixed', END)
     builder.add_conditional_edges('prepare_operation', route_prepared, {'wait_approval': 'wait_approval', 'finalize': 'finalize'})
-    builder.add_edge('wait_approval', 'execute_approved')
+    builder.add_conditional_edges('wait_approval', lambda state: END if state.get('plan_id') else 'execute_approved',
+                                  {END: END, 'execute_approved': 'execute_approved'})
     builder.add_edge('execute_approved', 'finalize')
     builder.add_edge('finalize', END)
     return builder.compile(checkpointer=checkpointer)

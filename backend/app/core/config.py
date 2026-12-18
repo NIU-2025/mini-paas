@@ -141,6 +141,7 @@ class Settings(BaseSettings):
     langfuse_project_id: str = ''
     usd_to_cny_rate: float = Field(default=6.67, gt=0, allow_inf_nan=False)
     agent_max_tool_calls: int = 10
+    agent_max_parallel_write_operations: int = Field(default=2, ge=1, le=3)
     agent_max_parallel_read_tools: int = Field(default=3, ge=1, le=3)
     prometheus_base_url: AnyHttpUrl = 'http://monitoring-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090'
     prometheus_timeout_seconds: int = Field(default=5, ge=1, le=30)

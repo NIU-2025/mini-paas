@@ -172,7 +172,8 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
 
 class ApprovalChatTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.enterContext(patch('app.agent.chat.route', return_value=('instance_write',)))
+        self.enterContext(patch('app.agent.chat.route', return_value=('image_build',)))
+        self.enterContext(patch('app.agent.chat.settings.image_build_enabled', True))
 
     @patch('app.agent.chat._set_prompt_version')
     @patch('app.agent.operation_workflow.prepare_agent_operation', return_value={'ok': True, 'operation_id': 'op-1'})
@@ -180,13 +181,13 @@ class ApprovalChatTests(unittest.IsolatedAsyncioTestCase):
     @patch('app.agent.chat._finish')
     @patch('app.agent.chat._check_cancel')
     @patch('app.agent.chat.create_trace', return_value=None)
-    @patch('app.agent.chat._context', return_value=({'user'}, [('user', '启动实例')], None, [], [], 0))
+    @patch('app.agent.chat._context', return_value=({'admin'}, [('user', '构建镜像')], None, [], [], 0))
     @patch('app.agent.chat.ChatOpenAI')
     async def test_approval_is_emitted_only_after_saved_interrupt(self, model_class, context, trace, cancel, finish, pause, prepare, prompt_version):
         from langgraph.checkpoint.memory import InMemorySaver
         model = MagicMock()
         async def stream(messages):
-            yield AIMessageChunk(content='', tool_calls=[{'name': 'start_instance', 'args': {'instance_id': 1}, 'id': 'call-1'}])
+            yield AIMessageChunk(content='', tool_calls=[{'name': 'prepare_image_build', 'args': {}, 'id': 'call-1'}])
         model.astream.side_effect = stream
         model_class.return_value.bind_tools.return_value = model
         queue = asyncio.Queue()

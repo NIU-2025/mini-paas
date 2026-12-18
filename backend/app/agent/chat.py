@@ -53,7 +53,7 @@ def build_permission_context(registry, roles, visible_tools=None):
     if any(tool.risk_level == 'write' for tool in available):
         scope = '实例操作仅限本人实例，平台镜像构建仅限管理员' if any(
             tool.resource_scope == 'platform' for tool in available) else '写操作只能操作本人实例'
-        lines.append(scope + '，必须由用户在确认卡片中批准；每次请求最多一项写操作。')
+        lines.append(scope + '，实例计划限 1 至 5 项，每项必须在确认卡片中单独批准，镜像构建单独申请。')
     lines.append('只能使用本次实际提供的工具；不得绕过权限或用个人资源数据代替集群级查询。'
                  '当前请求未提供某项工具，不代表平台整体不存在该功能。')
     return '\n'.join(lines)
@@ -263,6 +263,8 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
         await emit(event, {'tool': display_name, 'tool_call_id': call['id'], 'duration_ms': result.get('duration_ms')})
         return result
 
+    observations = {'instances': {}, 'images': set()}
+
     def budget_results(results):
         nonlocal remaining_tool_bytes, knowledge_bytes, knowledge_tokens, search_status
         # Share the remaining context in call order, independently of completion order.
@@ -291,6 +293,20 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
             share = remaining_tool_bytes // (len(results) - i)
             limited[idx] = bounded_result(results[idx], share)
             remaining_tool_bytes -= min(share, sizes[idx])
+        for result in limited:
+            data, name = result.get('data'), result.get('tool_name')
+            if not result.get('ok') or not data or (isinstance(data, dict) and data.get('truncated')):
+                continue
+            if name == 'list_my_instances' and isinstance(data, list):
+                observations['instances'].update({r['id']: r['name'] for r in data if 'id' in r and 'name' in r})
+            elif name == 'get_instance_detail' and isinstance(data, dict):
+                detail = data.get('data') or {}
+                if 'id' in detail and 'name' in detail:
+                    observations['instances'][detail['id']] = detail['name']
+            elif name == 'list_available_images' and isinstance(data, list):
+                observations['images'].update(r['id'] for r in data if 'id' in r)
+            elif name in ('get_instance_options', 'get_my_resource_quota'):
+                observations[name] = True
         return limited
 
     status, content, error_code = 'failed', '', 'AGENT_ERROR'
@@ -414,6 +430,11 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
                 if call['name'] == 'prepare_image_build' and not image_build:
                     return {'ok': False, 'message': '镜像构建不可用'}
                 await emit('status', {'stage': 'prechecking', 'message': '正在检查操作条件'})
+                if call['name'] == 'plan_instance_operations':
+                    from app.agent.operation_plans import propose
+                    return await asyncio.to_thread(propose, user_id, conversation_id, run_id, call['args'], observations)
+                if call['name'] != 'prepare_image_build':
+                    return {'ok': False, 'message': '请先查询目标，再通过统一实例计划申请操作。'}
                 return await asyncio.to_thread(prepare_agent_operation, user_id, conversation_id, run_id, call)
 
             async def never_execute_in_initial_segment(operation_id):
@@ -445,7 +466,17 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
             if writes_enabled:
                 snapshot = await graph.aget_state(config)
                 interrupts = [item.value for task in snapshot.tasks for item in task.interrupts]
-                if interrupts:
+                if interrupts and snapshot.values.get('plan_id'):
+                    from app.agent.plan_scheduler import matches_interrupt, activate, current_plan
+                    from app.agent.recovery import resume_run
+                    plan_id = snapshot.values['plan_id']
+                    if not matches_interrupt(snapshot, plan_id):
+                        raise RuntimeError('checkpoint interrupt does not match plan')
+                    await asyncio.to_thread(activate, run_id, plan_id, usage if usage_recorded else None)
+                    status, error_code = 'awaiting_approval', None
+                    await resume_run(run_id, checkpointer)
+                    await emit('operation_plan_required', await asyncio.to_thread(current_plan, run_id))
+                elif interrupts:
                     operation_id = snapshot.values.get('operation_id')
                     if (len(interrupts) != 1 or not isinstance(interrupts[0], dict) or
                             interrupts[0].get('operation_id') != operation_id):

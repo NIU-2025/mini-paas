@@ -7,6 +7,6 @@ from app.models.container_image import ContainerImage
 from app.models.instance import Instance
 from app.models.user_resource_quota import UserResourceQuota
 from app.models.instance_resource_allocation import InstanceResourceAllocation
-from app.models.agent import AgentConversation, AgentMessage, AgentMemory, AgentRun, AgentToolExecution, OperationAudit
+from app.models.agent import AgentConversation, AgentMessage, AgentMemory, AgentRun, AgentToolExecution, OperationAudit, AgentOperationPlan, AgentOperationPlanItem
 
 __all__ = ['ImageBuildTask', 'User', 'Role', 'EmailVerificationCode', 'ContainerImage', 'Instance', 'user_roles', 'UserResourceQuota', 'InstanceResourceAllocation']

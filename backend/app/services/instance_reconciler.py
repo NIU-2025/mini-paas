@@ -33,11 +33,16 @@ def _finish_operation(db, instance, status, error_code=None):
     if audit is None or (audit.execution_status not in ('accepted', 'executing', 'unknown')
                          and not (audit.execution_status == 'failed' and status == 'failed')):
         return
+    was_unknown = audit.execution_status == 'unknown'
     audit.execution_status = status
     audit.error_code = error_code
     audit.finished_at = getattr(audit, 'finished_at', None) or utcnow()
     audit.after_state = {'creation_status': instance.creation_status,
                          'desired_state': instance.desired_state, 'operation_status': instance.operation_status}
+    if was_unknown and getattr(audit, 'plan_item_id', None):
+        # A later observation may resolve the audit, but never unlock a dependency
+        # after an uncertain submission, even if the scheduler was offline.
+        audit.after_state = {**audit.after_state, 'was_unknown': True}
     # Repeated UI requests point to the original operation; close them when
     # the reconciler observes that operation's terminal state.
     db.execute(update(OperationAudit).where(OperationAudit.resource_id == instance.id,
@@ -74,6 +79,12 @@ def _mark_operation_unknown(db, instance, error_code):
 
 def reconcile_one(db, user, instance, core, apps, now):
     if instance.operation_status in ('deleting', 'cleanup_pending'):
+        if instance.cleanup_action == 'user_delete' and getattr(instance, 'active_operation_id', None):
+            uncertain = db.scalar(select(OperationAudit.plan_item_id).where(
+                OperationAudit.operation_id == instance.active_operation_id,
+                OperationAudit.execution_status == 'unknown'))
+            if uncertain:
+                return
         if instance.cleanup_action not in ('user_delete', 'creation_failure') or (instance.cleanup_action == 'creation_failure' and instance.creation_status != 'failed'):
             instance.operation_error_code = 'invalid_cleanup_state'
             return
@@ -104,6 +115,11 @@ def reconcile_one(db, user, instance, core, apps, now):
         except Exception:
             instance.operation_status = 'cleanup_pending'
             instance.operation_error_code = 'cleanup_retry'
+            if instance.cleanup_action == 'user_delete' and getattr(instance, 'active_operation_id', None):
+                if db.scalar(select(OperationAudit.plan_item_id).where(
+                        OperationAudit.operation_id == instance.active_operation_id)):
+                    instance.operation_error_code = 'EXTERNAL_RESULT_UNKNOWN'
+                    _mark_operation_unknown(db, instance, instance.operation_error_code)
         return
 
     if instance.creation_status == 'provisioning':
@@ -145,21 +161,29 @@ def reconcile_one(db, user, instance, core, apps, now):
         return
     deployment = _deployment(user, instance, apps)
     pods = instance_pods(core, user, instance)
+    # Plan requests are submitted exactly once. A crash or timeout after the intent
+    # commit must never turn a read of stale replicas into a second mutation.
+    operation_id = getattr(instance, 'active_operation_id', None)
+    observe_only = operation_id and db.scalar(select(OperationAudit.plan_item_id).where(
+        OperationAudit.operation_id == operation_id, OperationAudit.resource_id == instance.id))
     if instance.operation_status == 'stopping':
         if deployment.spec.replicas != 0:
-            scale_instance(user, instance, apps, 0)
+            if not observe_only:
+                scale_instance(user, instance, apps, 0)
         elif not pods:
             instance.operation_status = 'idle'
     elif instance.operation_status == 'starting':
         if deployment.spec.replicas != 1:
-            scale_instance(user, instance, apps, 1)
+            if not observe_only:
+                scale_instance(user, instance, apps, 1)
         elif any(pod_ready(pod) for pod in pods):
             instance.operation_status = 'idle'
     else:
         stamp = instance.operation_started_at.replace(tzinfo=timezone.utc).isoformat()
         annotations = deployment.spec.template.metadata.annotations or {}
         if annotations.get('mini-paas.io/restarted-at') != stamp:
-            restart_instance(user, instance, apps, stamp)
+            if not observe_only:
+                restart_instance(user, instance, apps, stamp)
         elif any(pod_ready(p) and p.metadata.creation_timestamp and
                  (p.metadata.annotations or {}).get('mini-paas.io/restarted-at') == stamp and
                  p.metadata.creation_timestamp.replace(tzinfo=None) >= instance.operation_started_at for p in pods):
@@ -167,7 +191,7 @@ def reconcile_one(db, user, instance, core, apps, now):
     if instance.operation_status == 'idle':
         instance.operation_error_code = None
         _finish_operation(db, instance, 'succeeded')
-    elif instance.operation_status in ('starting', 'restarting') and instance.operation_started_at and (now - instance.operation_started_at).total_seconds() >= settings.instance_provisioning_timeout_seconds:
+    elif (observe_only or instance.operation_status in ('starting', 'restarting')) and instance.operation_started_at and (now - instance.operation_started_at).total_seconds() >= settings.instance_provisioning_timeout_seconds:
         instance.operation_error_code = 'operation_timeout'
         _mark_operation_unknown(db, instance, 'operation_timeout')
         if not getattr(instance, 'active_operation_id', None):

@@ -133,7 +133,7 @@ spec:
               resources: *fetchResources
           containers:
             - name: sync
-              image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.2.9
+              image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.3.1
               command: ["python", "-B", "-u", "-m", "app.services.package_catalog_sync"]
               volumeMounts:
                 - {name: catalog, mountPath: /catalog, readOnly: true}

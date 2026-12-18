@@ -76,7 +76,7 @@ def create_resources(user, instance, image, core=None, apps=None):
             storage_class_name=settings.k8s_storage_class_name,
             resources=client.V1VolumeResourceRequirements(requests={'storage': f'{instance.storage_gib}Gi'})))
     amounts = {'cpu': f'{instance.cpu_millicores}m', 'memory': f'{instance.memory_mib}Mi'}
-    container = client.V1Container(name='workload', image=instance.image_ref, image_pull_policy=image.image_pull_policy,
+    container = client.V1Container(name='workload', image=instance.image_ref, image_pull_policy=image.image_p9ull_policy,
         command=image.startup_command, args=image.startup_args,
         resources=client.V1ResourceRequirements(requests=amounts, limits=amounts.copy()),
         volume_mounts=[client.V1VolumeMount(name='workspace', mount_path='/workspace')])

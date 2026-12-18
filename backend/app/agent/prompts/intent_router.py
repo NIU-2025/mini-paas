@@ -40,8 +40,7 @@ def available_domains(tools, *, writes_enabled, image_build):
                                              'get_image_build_status', 'get_image_build_logs'}:
                 available.add('image_build')
         elif tool.risk_level == 'write':
-            if writes_enabled and tool.name in {'create_instance', 'start_instance', 'stop_instance',
-                                                'restart_instance', 'delete_instance'}:
+            if writes_enabled and tool.name == 'plan_instance_operations':
                 available.add('instance_write')
         else:
             available.update(('readonly', 'monitoring'))

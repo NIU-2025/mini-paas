@@ -18,6 +18,21 @@ class FakeModel:
 
 
 class AgentGraphTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mixed_batch_only_dispatches_reads_and_defers_plan(self):
+        read = {'name': 'list_my_instances', 'args': {}, 'id': 'read'}
+        write = {'name': 'plan_instance_operations', 'args': {}, 'id': 'plan'}
+        model = FakeModel([AIMessageChunk(content='', tool_calls=[write, read])], [AIMessageChunk(content='done')])
+        dispatch = AsyncMock(return_value={'ok': True, 'data': [{'id': 2}]})
+        prepare = AsyncMock()
+        graph = build_graph(model, dispatch, max_iterations=3, max_tool_calls=3,
+                            write_tools={write['name']}, prepare_operation=prepare)
+        result = await graph.ainvoke({'messages': [HumanMessage(content='stop')]})
+        dispatch.assert_awaited_once()
+        self.assertEqual(dispatch.await_args.args[0]['id'], 'read')
+        prepare.assert_not_awaited()
+        self.assertIn('WRITE_DEFERRED', result['messages'][2].content)
+        self.assertEqual(result['messages'][3].tool_call_id, 'read')
+
     async def test_write_interrupt_resumes_with_same_operation_id(self):
         call = AIMessageChunk(content='', tool_calls=[{'name': 'start_instance', 'args': {'instance_id': 1}, 'id': 'id-1'}])
         prepare = AsyncMock(return_value={'operation_id': 'operation-1'})

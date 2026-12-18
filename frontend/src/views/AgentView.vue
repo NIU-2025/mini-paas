@@ -8,6 +8,7 @@ import BuildProgress from '../components/image-build/BuildProgress.vue'
 import ConversationList from '../components/ConversationList.vue'
 import { useMobileViewport } from '../composables/useMobileViewport'
 import * as agent from '../api/agent'
+import { activeRun, completedCount, itemLabels, pendingCards } from '../utils/operationPlan'
 import KnowledgeDetail from '../components/KnowledgeDetail.vue'
 import { locator } from '../utils/knowledge'
 const source = ref(null)
@@ -17,11 +18,11 @@ const hasOlder = ref(false)
 const busy = ref(false), runId = ref(null), stage = ref(''), memories = ref([]), memoryOpen = ref(false)
 const pendingRequest = ref(null)
 const operationOpen = ref(false), operations = ref([]), operationPage = ref(1)
-const operationAction = ref(''), operationStatus = ref(''), approval = ref(null), deciding = ref(false), now = ref(Date.now())
+const operationAction = ref(''), operationStatus = ref(''), approvals = ref([]), plan = ref(null), deciding = ref(''), now = ref(Date.now())
 const compact = useMobileViewport(1024)
 const historyOpen = ref(false)
 const creating = ref(false), loading = ref(false), loadingOlder = ref(false)
-const locked = computed(() => busy.value || creating.value || deciding.value)
+const locked = computed(() => busy.value || creating.value || !!deciding.value)
 const composerDisabled = computed(() => locked.value || loading.value || !!runId.value)
 const messageList = ref(null), messageStack = ref(null)
 const lifetime = new AbortController()
@@ -47,7 +48,7 @@ function handleComposerKeydown(event) {
   send(false)
 }
 
-const runLabels = { queued: '排队中', running: '执行中', preparing_approval: '准备确认', awaiting_approval: '等待确认', resume_pending: '等待恢复', succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' }
+const runLabels = { queued: '排队中', running: '执行中', preparing_approval: '准备确认', awaiting_approval: '等待确认', resume_pending: '等待恢复', waiting_external: '等待外部确认', partial: '部分完成', succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' }
 const buildTaskId = ref(null)
 const actionLabel = { image_build: '构建镜像', create: '创建', start: '启动', stop: '停止', restart: '重启', delete: '删除' }
 const previewLabel = { instance_id: '实例 ID', name: '名称', image_id: '镜像 ID', image_ref: '镜像', cpu_millicores: 'CPU (m)', memory_mib: '内存 (MiB)', storage_gib: '磁盘 (GiB)', ssh_enabled: '启用 SSH' }
@@ -68,10 +69,13 @@ function resetConversation(item) {
   loadingOlder.value = false
   loading.value = false
   pendingRequest.value = null
-  approval.value = null
+  approvals.value = []
+  plan.value = null
   runId.value = item?.active_run_id || null
   stage.value = ''
   current.value = item
+  if (item) sessionStorage.setItem('mini-paas-agent-conversation', item.id)
+  else sessionStorage.removeItem('mini-paas-agent-conversation')
   messages.value = []
   hasOlder.value = false
   followLatest = true
@@ -164,6 +168,7 @@ async function send(retry = false) {
     nextTick(scrollToLatest)
     const answer = messages.value[messages.value.length - 1]
     if (retry) answer.content = ''
+    plan.value = null; approvals.value = []
     input.value = ''; busy.value = true; runId.value = null; stage.value = '正在连接'
     if (!retry) pendingRequest.value = { request_id: requestId(), message: text }
     let terminalEvent = false, existingRun = false
@@ -177,7 +182,16 @@ async function send(retry = false) {
       if (event === 'run_cancelled') { terminalEvent = true; stage.value = '已取消'; runId.value = null; pendingRequest.value = null }
       if (event === 'run_completed') { answer.sources = data.sources; terminalEvent = true; stage.value = '已完成'; runId.value = null; pendingRequest.value = null }
       if (event === 'error') { terminalEvent = true; stage.value = data.message; runId.value = null; pendingRequest.value = null; ElMessage.error(data.message) }
-      if (event === 'approval_required') { terminalEvent = true; approval.value = data; runId.value = data.run_id; pendingRequest.value = null; stage.value = '等待确认' }
+      if (event === 'approval_required') { terminalEvent = true; approvals.value = [data]; runId.value = data.run_id; pendingRequest.value = null; stage.value = '等待确认' }
+      if (event === 'operation_plan_required') {
+        terminalEvent = true
+        plan.value = data
+        runId.value = data.run_id
+        approvals.value = pendingCards({ status: data.status, operation_plan: data })
+        stage.value = runLabels[data.status] || '正在更新操作计划'
+        pendingRequest.value = null
+        existingRun = true
+      }
       if (event === 'existing_run') { existingRun = true; runId.value = data.run_id; stage.value = `任务状态：${data.status}` }
     }, lifetime.signal)
     if (lifetime.signal.aborted) return
@@ -189,16 +203,19 @@ async function send(retry = false) {
     stage.value = '连接中断，任务可能仍在执行，请刷新对话或查询状态'
     ElMessage.error(error.message || '请求失败')
   }
-  finally { busy.value = false }
+  finally { busy.value = false; scheduleCheck() }
 }
 async function stop() {
   if (!runId.value) return
   const id = runId.value
   await agent.cancelRun(id)
-  if (runId.value === id) stage.value = '已请求停止，正在等待当前操作结束'
+  if (runId.value !== id) return
+  stage.value = plan.value ? '已请求取消，已提交操作仍将继续协调' : '已请求停止，正在等待当前操作结束'
+  if (!busy.value) { cancelStatusCheck(); await checkRun() }
 }
 
 function cancelStatusCheck() {
+  clearTimeout(timer)
   statusController?.abort()
   statusController = null
 }
@@ -212,14 +229,16 @@ async function checkRun() {
     const run = await agent.getRun(id, controller.signal)
     if (controller.signal.aborted || runId.value !== id) return
     stage.value = `任务状态：${runLabels[run.status] || run.status}`
-    approval.value = run.status === 'awaiting_approval' && run.operation?.approval_status === 'pending' ? run.operation : null
-    if (!['queued', 'running', 'preparing_approval', 'awaiting_approval', 'resume_pending'].includes(run.status)) {
-      const loaded = await agent.listMessages(conversationId)
+    plan.value = run.operation_plan || null
+    approvals.value = pendingCards(run)
+    if (!activeRun(run.status)) {
+      const loaded = await agent.listMessages(conversationId, undefined, controller.signal)
       if (controller.signal.aborted || runId.value !== id) return
       if (run.operation?.action_type === 'image_build' && run.operation.approval_status === 'approved') {
         buildTaskId.value = run.operation.resource_id
       }
       runId.value = null
+      plan.value = null
       pendingRequest.value = null
       // Keep any pages the user opened while this task was running.
       const previous = loaded.length === 100
@@ -232,21 +251,22 @@ async function checkRun() {
   } catch (error) {
     if (!controller.signal.aborted) throw error
   } finally {
-    if (statusController === controller) statusController = null
+    if (statusController === controller) { statusController = null; scheduleCheck() }
   }
 }
-async function decide(decision) {
-  if (!approval.value || deciding.value || remaining(approval.value.expires_at) <= 0) return
-  deciding.value = true
+async function decide(approval, decision) {
+  if (!approval || deciding.value || remaining(approval.expires_at) <= 0) return
+  deciding.value = approval.operation_id
   cancelStatusCheck()
-  const operationId = approval.value.operation_id, conversationId = current.value?.id
+  const operationId = approval.operation_id, conversationId = current.value?.id
   try {
     await agent.decideOperation(operationId, decision)
     if (current.value?.id !== conversationId) return
-    approval.value = null; stage.value = '决定已提交，正在恢复任务'
+    approvals.value = approvals.value.filter(card => card.operation_id !== operationId)
+    stage.value = '决定已提交，正在更新状态'
     await checkRun()
   } catch (error) { ElMessage.error(typeof error.response?.data?.detail === 'string' ? error.response.data.detail : '提交决定失败，请刷新状态后重试'); if (current.value?.id === conversationId) await checkRun() }
-  finally { deciding.value = false }
+  finally { deciding.value = ''; scheduleCheck() }
 }
 async function openMemories() { memories.value = await agent.listMemories(); memoryOpen.value = true }
 async function editMemory(item) {
@@ -259,19 +279,33 @@ async function removeMemory(item) {
   await ElMessageBox.confirm('删除后该记忆不会再次用于对话。', '删除记忆', { type: 'warning' })
   await agent.deleteMemory(item.id); memories.value = await agent.listMemories()
 }
+function scheduleCheck() {
+  clearTimeout(timer)
+  if (runId.value && !lifetime.signal.aborted) {
+    timer = setTimeout(() => {
+      if (locked.value || loading.value) scheduleCheck()
+      else checkRun().catch(() => {})
+    }, 3000)
+  }
+}
+
+let countdown
 onMounted(() => {
   observer = new ResizeObserver(scrollToLatest)
   observer.observe(messageStack.value)
   observer.observe(messageList.value)
-  refresh().catch(() => ElMessage.error('无法加载对话'))
-  timer = setInterval(() => {
-    now.value = Date.now()
-    if (!locked.value && !loading.value && runId.value) checkRun().catch(() => {})
-  }, 3000)
+  const initial = selection
+  refresh().then(() => {
+    if (selection !== initial || lifetime.signal.aborted) return
+    const lastId = sessionStorage.getItem('mini-paas-agent-conversation')
+    const item = conversations.value.find(c => c.id === lastId) || conversations.value.find(c => c.active_run_id)
+    if (item) select(item)
+  }).catch(() => ElMessage.error('无法加载对话'))
+  countdown = setInterval(() => { if (approvals.value.length) now.value = Date.now() }, 1000)
 })
 onUnmounted(() => {
   selection++
-  clearInterval(timer)
+  clearInterval(countdown)
   observer.disconnect()
   cancelStatusCheck()
   lifetime.abort()
@@ -324,22 +358,35 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div v-if="approval" class="approval-card" role="region" aria-label="操作确认">
+        <section v-if="plan || approvals.length" class="plan-panel" aria-label="操作计划与审批">
+          <div v-if="plan" class="plan-summary" aria-live="polite">
+            <strong>操作计划 · {{ completedCount(plan) }}/{{ plan.total_items }} 项已结束</strong>
+            <div v-for="item in plan.items" :key="item.id" class="plan-row">
+              <span>{{ item.sequence_no + 1 }}. {{ actionLabel[item.action_type] }} {{ item.resource_name }}</span>
+              <span>{{ itemLabels[item.status] || item.status }}</span>
+              <small v-if="item.depends_on.length && item.status === 'planned'">等待第 {{ plan.items.filter(i => item.depends_on.includes(i.id)).map(i => i.sequence_no + 1).join('、') }} 项成功</small>
+              <small v-if="item.result_summary">{{ item.result_summary }}</small>
+            </div>
+            <p v-if="approvals.length > 1">请逐项确认或拒绝。本批全部决定后执行已确认的操作。</p>
+          </div>
+          <div v-for="approval in approvals" :key="approval.operation_id" class="approval-card" role="region" aria-label="操作确认">
           <div class="approval-details">
             <strong>请确认操作：{{ actionLabel[approval.action_type] || approval.action_type }}</strong>
             <ImageBuildPreview v-if="approval.preview?.build" :plan="approval.preview.build" />
             <p v-else>实例：{{ approval.resource_name }}　工作空间：{{ approval.namespace }}</p>
             <dl v-if="approval.preview"><template v-for="(value, key) in approval.preview" :key="key"><template v-if="previewLabel[key]"><dt>{{ previewLabel[key] }}</dt><dd>{{ typeof value === 'boolean' ? (value ? '是' : '否') : value }}</dd></template></template></dl>
             <p v-if="approval.preview?.image">镜像：{{ approval.preview.image.display_name || approval.preview.image.image_id }}（{{ approval.preview.image.image_ref }}）；支持 SSH：{{ approval.preview.image.ssh_supported ? '是' : '否' }}</p>
-            <p v-if="approval.action_type === 'delete'">删除将清理实例工作空间及持久化数据。</p>
+            <p v-if="approval.action_type === 'delete'">删除将清理该实例的工作空间、PVC 和持久化数据，无法通过取消计划恢复。</p>
+            <p v-if="approval.action_type === 'stop'">将停止该实例的工作负载，保留工作空间。</p>
           </div>
           <div class="approval-actions">
             <span v-if="remaining(approval.expires_at) > 0">剩余 {{ remaining(approval.expires_at) }} 秒</span>
             <span v-else>申请已到期，等待更新</span>
-            <el-button type="primary" :loading="deciding" :disabled="remaining(approval.expires_at) <= 0" @click="decide('approved')">确认</el-button>
-            <el-button :disabled="deciding || remaining(approval.expires_at) <= 0" @click="decide('rejected')">拒绝</el-button>
+            <el-button type="primary" :loading="deciding === approval.operation_id" :disabled="!!deciding || remaining(approval.expires_at) <= 0" @click="decide(approval, 'approved')">确认</el-button>
+            <el-button :disabled="!!deciding || remaining(approval.expires_at) <= 0" @click="decide(approval, 'rejected')">拒绝</el-button>
           </div>
-        </div>
+          </div>
+        </section>
 
         <div class="chat-input">
           <BuildProgress v-if="buildTaskId" :key="buildTaskId" :task-id="buildTaskId" @close="buildTaskId = null" />
@@ -349,8 +396,8 @@ onUnmounted(() => {
           <div class="actions">
             <span>Enter 发送 · Shift + Enter 换行</span>
             <div class="page-actions">
-              <el-button v-if="!busy && runId" :disabled="deciding" @click="checkRun">查询状态</el-button>
-              <el-button v-if="busy || runId" :disabled="!runId || deciding" @click="stop">停止生成</el-button>
+              <el-button v-if="!busy && runId" :disabled="!!deciding" @click="checkRun">查询状态</el-button>
+              <el-button v-if="busy || runId" :disabled="!runId || !!deciding" @click="stop">{{ plan ? '取消计划' : '停止生成' }}</el-button>
               <el-button v-if="!busy && pendingRequest && !runId" @click="send(true)">重试请求</el-button>
               <el-button v-if="!busy" type="primary" :disabled="composerDisabled || !input.trim()" @click="send(false)">发送</el-button>
             </div>
@@ -450,10 +497,14 @@ onUnmounted(() => {
   min-width: 6em;
 }
 .message-content :deep(th) { background: var(--track); }
+.plan-panel { max-height: 50%; overflow: auto; min-height: 0; }
+.plan-summary { margin: 0 var(--panel-gap) 10px; padding: 12px; border: 1px solid var(--border); border-radius: var(--panel-radius); font-size: 13px; }
+.plan-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; margin-top: 8px; overflow-wrap: anywhere; }
+.plan-row small { grid-column: 1 / -1; color: var(--text-secondary); }
+.plan-summary p { margin: 10px 0 0; color: var(--text-secondary); }
 .approval-card {
   display: flex;
   flex-direction: column;
-  max-height: 36%;
   min-height: 0;
   margin: 0 var(--panel-gap) var(--panel-gap);
   padding: 12px;
@@ -522,6 +573,6 @@ onUnmounted(() => {
   .chat-input :deep(.el-textarea__inner) { height: 34px; padding-block: 5px; }
   .actions, .approval-actions { margin-top: 4px; }
   .stage { margin-bottom: 4px; }
-  .approval-card { max-height: 48%; }
+  .plan-panel { max-height: 48%; }
 }
 </style>

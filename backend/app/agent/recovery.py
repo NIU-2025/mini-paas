@@ -20,10 +20,12 @@ logger = logging.getLogger(__name__)
 def claim_resume(db, run_id, owner, lease_seconds):
     now = utcnow()
     run = db.scalars(select(AgentRun).where(AgentRun.id == run_id).with_for_update()).first()
-    if run is None or run.status != 'resume_pending':
+    if run is None or not (run.status == 'resume_pending' or
+            (run.status == 'waiting_external' and run.graph_version == 'multi-op-v1')):
         return None
     if run.lease_until and run.lease_until > now:
         return None
+    run.status = 'resume_pending'
     run.execution_epoch = (run.execution_epoch or 0) + 1
     run.lease_owner = owner
     run.lease_until = now + timedelta(seconds=lease_seconds)
@@ -194,6 +196,10 @@ async def resume_run(run_id, checkpointer):
         await asyncio.to_thread(_finish_recovery, run_id, user_id, conversation_id, operation_id, owner, epoch,
                                 snapshot.values.get('operation_result'), text)
     async def resume_graph(run_id, owner, epoch):
+        from app.agent.plan_scheduler import plan_identity, schedule
+        plan_id = await asyncio.to_thread(plan_identity, run_id)
+        if plan_id:
+            return await schedule(run_id, plan_id, owner, epoch, checkpointer)
         from app.agent.observability import create_trace, _safe
         identity = await asyncio.to_thread(_run_identity, run_id)
         if not identity:
@@ -252,11 +258,15 @@ def stop_approval_wait(run):
 def expire_approvals():
     from app.models.agent import AgentConversation, OperationAudit, AgentToolExecution
     with SessionLocal() as db:
-        ids = list(db.execute(select(AgentRun.id, AgentRun.conversation_id, AgentRun.user_id).join(
+        ids = list(db.execute(select(AgentRun.id, AgentRun.conversation_id, AgentRun.user_id, AgentRun.graph_version).distinct().join(
             OperationAudit, OperationAudit.run_id == AgentRun.id).where(
             AgentRun.status == 'awaiting_approval', OperationAudit.approval_status == 'pending',
             OperationAudit.expires_at <= utcnow()).limit(settings.agent_recovery_batch_size)).all())
-    for run_id, conversation_id, user_id in ids:
+    for run_id, conversation_id, user_id, version in ids:
+        if version == 'multi-op-v1':
+            from app.agent.plan_scheduler import expire_plan
+            expire_plan(run_id)
+            continue
         with SessionLocal() as db:
             conversation = db.scalars(select(AgentConversation).where(AgentConversation.id == conversation_id,
                 AgentConversation.user_id == user_id).with_for_update()).first()
@@ -282,10 +292,17 @@ def terminate_stale_preparations():
     from app.models.agent import AgentConversation, OperationAudit, AgentToolExecution
     cutoff = utcnow() - timedelta(seconds=settings.agent_run_timeout_seconds + 60)
     with SessionLocal() as db:
-        rows = list(db.execute(select(AgentRun.id, AgentRun.conversation_id, AgentRun.user_id).where(
+        rows = list(db.execute(select(AgentRun.id, AgentRun.conversation_id, AgentRun.user_id, AgentRun.graph_version).where(
             AgentRun.status == 'preparing_approval', AgentRun.heartbeat_at < cutoff)
             .limit(settings.agent_recovery_batch_size)).all())
-    for run_id, conversation_id, user_id in rows:
+    for run_id, conversation_id, user_id, version in rows:
+        if version == 'multi-op-v1':
+            # Recover the durable proposal even if the process died just before the interrupt.
+            with SessionLocal() as db:
+                db.execute(update(AgentRun).where(AgentRun.id == run_id, AgentRun.status == 'preparing_approval',
+                    AgentRun.cancel_requested_at.is_(None)).values(status='resume_pending'))
+                db.commit()
+            continue
         with SessionLocal() as db:
             conversation = db.scalars(select(AgentConversation).where(AgentConversation.id == conversation_id,
                 AgentConversation.user_id == user_id).with_for_update()).first()
@@ -311,7 +328,7 @@ async def cleanup_checkpoints(saver):
     cutoff = utcnow() - timedelta(days=settings.agent_checkpoint_retention_days)
     with SessionLocal() as db:
         ids = list(db.scalars(select(AgentRun.id).where(
-            AgentRun.status.in_(['succeeded', 'failed', 'cancelled', 'interrupted']),
+            AgentRun.status.in_(['succeeded', 'partial', 'failed', 'cancelled', 'interrupted']),
             AgentRun.finished_at < cutoff, AgentRun.checkpoint_deleted_at.is_(None))
             .order_by(AgentRun.finished_at, AgentRun.id).limit(settings.agent_recovery_batch_size)).all())
     for run_id in ids:
@@ -321,14 +338,14 @@ async def cleanup_checkpoints(saver):
                     continue
                 with SessionLocal() as db:
                     run = db.get(AgentRun, run_id)
-                    eligible = (run and run.status in ('succeeded', 'failed', 'cancelled', 'interrupted') and
+                    eligible = (run and run.status in ('succeeded', 'partial', 'failed', 'cancelled', 'interrupted') and
                         run.finished_at and run.finished_at < cutoff and not run.checkpoint_deleted_at and
                         (not run.lease_until or run.lease_until <= utcnow()))
                 if eligible:
                     await saver.adelete_thread(run_id)
                     with SessionLocal() as db:
                         run = db.scalars(select(AgentRun).where(AgentRun.id == run_id).with_for_update()).first()
-                        if run and run.status in ('succeeded', 'failed', 'cancelled', 'interrupted'):
+                        if run and run.status in ('succeeded', 'partial', 'failed', 'cancelled', 'interrupted'):
                             run.checkpoint_deleted_at = utcnow()
                         db.commit()
         except Exception as error:
@@ -347,6 +364,8 @@ async def recover_agent_runs():
     with SessionLocal() as db:
         ids = list(db.scalars(select(AgentRun.id).where(AgentRun.status == 'resume_pending')
                               .limit(settings.agent_recovery_batch_size)).all())
+    from app.agent.plan_scheduler import pending_plans
+    ids = dict.fromkeys([*ids, *await asyncio.to_thread(pending_plans)])
     async with checkpoint_pool() as saver:
         await cleanup_checkpoints(saver) # 清理过期的检查点，超过 agent_checkpoint_retention_days(默认3天) 的检查点将被删除
         for run_id in ids:

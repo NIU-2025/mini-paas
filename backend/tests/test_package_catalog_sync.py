@@ -109,5 +109,6 @@ class CatalogSyncTests(TestCase):
         for container in pod['initContainers']:
             self.assertEqual([m['name'] for m in container['volumeMounts']], ['catalog'])
         backend = yaml.safe_load((path / 'deployment.yaml').read_text(encoding='utf8'))
-        sources = backend['spec']['template']['spec']['volumes'][0]['projected']['sources']
+        volumes = backend['spec']['template']['spec']['volumes']
+        sources = next(v for v in volumes if v['name'] == 'package-catalog')['projected']['sources']
         self.assertEqual({s['configMap']['name'] for s in sources}, names)

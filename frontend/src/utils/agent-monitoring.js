@@ -9,7 +9,7 @@ const traceTypes = { GENERATION: '模型调用', SPAN: '执行步骤' }
 const runStatuses = {
   queued: '排队中', running: '运行中', preparing_approval: '准备审批',
   awaiting_approval: '等待确认', resume_pending: '等待恢复', succeeded: '已成功',
-  failed: '失败', cancelled: '已取消', interrupted: '已中断',
+  partial: '部分完成', waiting_external: '等待外部确认', failed: '失败', cancelled: '已取消', interrupted: '已中断',
 }
 
 export const traceName = name => Object.hasOwn(traceNames, name) ? traceNames[name] : '其他处理步骤'
@@ -20,7 +20,7 @@ export const runSequence = (total, page, index) => `第 ${total - ((page - 1) * 
 export const formatTokens = value => Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString('zh-CN') : '暂不可用'
 
 export function runCost(row, formatCost) {
-  if (['queued', 'running', 'preparing_approval', 'awaiting_approval', 'resume_pending'].includes(row.status)) return '统计中'
+  if (['queued', 'running', 'preparing_approval', 'awaiting_approval', 'resume_pending', 'waiting_external'].includes(row.status)) return '统计中'
   return row.cost_available ? formatCost(row.total_cost_usd) : '暂不可用'
 }
 

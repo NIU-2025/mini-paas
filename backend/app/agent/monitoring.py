@@ -8,7 +8,7 @@ from app.models import User
 from app.models.agent import AgentRun
 
 _cost_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='agent-cost')
-_FINAL = {'succeeded', 'failed', 'cancelled', 'interrupted'}
+_FINAL = {'succeeded', 'partial', 'failed', 'cancelled', 'interrupted'}
 
 
 def total_tokens(usage):

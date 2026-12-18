@@ -1,5 +1,6 @@
 from types import SimpleNamespace
-from typing import Annotated
+from typing import Annotated, Literal
+from graphlib import TopologicalSorter
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy import select
 from app.models import ContainerImage, Instance, User, UserResourceQuota
@@ -26,6 +27,52 @@ class EmptyInput(Input):
 
 class InstanceInput(Input):
     instance_id: int = Field(gt=0)
+
+
+class PlannedOperation(Input):
+    action: Literal['create', 'start', 'stop', 'restart', 'delete']
+    arguments: InstanceCreate | InstanceInput
+    depends_on: list[int] = Field(default_factory=list, max_length=4,
+                                  description='本计划中须先成功的操作序号，从 0 开始')
+
+    @model_validator(mode='after')
+    def matching_arguments(self):
+        schema = InstanceCreate if self.action == 'create' else InstanceInput
+        if not isinstance(self.arguments, schema):
+            raise ValueError('arguments do not match action')
+        return self
+
+    @property
+    def key(self):
+        if self.action == 'create':
+            return 'name:' + self.arguments.name
+        return f'instance:{self.arguments.instance_id}'
+
+
+class OperationPlanInput(Input):
+    operations: list[PlannedOperation] = Field(min_length=1, max_length=5)
+
+    def dependencies(self):
+        edges = {}
+        for index, item in enumerate(self.operations):
+            deps = set(item.depends_on)
+            if len(deps) != len(item.depends_on) or any(d < 0 or d >= len(self.operations) or d == index for d in deps):
+                raise ValueError('invalid dependency')
+            for j, previous in enumerate(self.operations[:index]):
+                if previous.key == item.key:
+                    if previous.action == item.action or previous.action == 'delete':
+                        raise ValueError('duplicate operation or deleted target')
+                    deps.add(j)
+                if {item.action, previous.action} <= {'create', 'delete'} and 'create' in (item.action, previous.action):
+                    deps.add(j)
+            edges[index] = sorted(deps)
+        TopologicalSorter(edges).prepare()
+        return edges
+
+    @model_validator(mode='after')
+    def valid_graph(self):
+        self.dependencies()
+        return self
 
 
 class LogInput(InstanceInput):
@@ -279,6 +326,9 @@ def build_registry(*, enable_writes=False):
         registry.register(Tool(name, description, schema, handler,
             frozenset({'admin'} if admin_only else {'user', 'admin'}), resource_scope='cluster' if admin_only else 'own',
             admin_input_schema=AdminEventInput if name == 'get_pod_events' else None))
+    registry.register(Tool('plan_instance_operations', '按用户顺序一次申请 1 至 5 项本人实例操作。先查询真实 ID，每项独立审批。',
+        OperationPlanInput, _write_requires_workflow, frozenset({'user', 'admin'}),
+        enabled=enable_writes, risk_level='write', requires_approval=True))
     for name, description, schema in [
         ('create_instance', '创建自己的实例，需要确认', InstanceCreate),
         ('start_instance', '启动自己的实例，需要确认', InstanceInput),
@@ -287,7 +337,7 @@ def build_registry(*, enable_writes=False):
         ('delete_instance', '删除自己的实例及其数据，需要确认', InstanceInput),
     ]:
         registry.register(Tool(name, description, schema, _write_requires_workflow, frozenset({'user', 'admin'}),
-            enabled=enable_writes, risk_level='write', requires_approval=True))
+            internal=True, enabled=enable_writes, risk_level='write', requires_approval=True))
     if settings.image_build_enabled:
         from app.agent.tools.image_build import register
         register(registry, EmptyInput, _write_requires_workflow, enable_writes)

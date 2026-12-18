@@ -16,7 +16,7 @@ from app.services.operation_service import record_ui_intent, bind_approved_inten
 
 
 def _mark_tool_accepted(db, operation):
-    if operation is not None:
+    if operation is not None and not getattr(operation, 'plan_item_id', None):
         db.execute(update(AgentToolExecution).where(AgentToolExecution.operation_id == operation.operation_id)
                    .values(execution_status='succeeded', result_summary='操作请求已受理', finished_at=utcnow()))
 
@@ -82,7 +82,7 @@ def create_instance_intent(db, user, body, quota, image, operation=None):
 def provision_created_instance(db, user, instance_id, image_snapshot, core, apps, *, create_fn=None):
     """Submit the committed intent once; uncertain results are reconciled, never replayed here."""
     instance = db.scalars(select(Instance).where(Instance.id == instance_id, Instance.user_id == user.id)
-                          .with_for_update()).first()
+                          .with_for_update().execution_options(populate_existing=True)).first()
     if instance is None or instance.creation_status != 'provisioning' or instance.operation_status != 'idle':
         db.rollback()
         raise HTTPException(status_code=409, detail='实例状态已变化，请刷新')
@@ -111,7 +111,7 @@ def provision_created_instance(db, user, instance_id, image_snapshot, core, apps
 
 def _owned_locked(db, instance_id, user):
     instance = db.scalars(select(Instance).where(Instance.id == instance_id, Instance.user_id == user.id)
-                          .with_for_update()).first()
+                          .with_for_update().execution_options(populate_existing=True)).first()
     if instance is None:
         raise HTTPException(status_code=404, detail='实例不存在')
     return instance
@@ -128,7 +128,25 @@ def _check_approved_target(instance, operation):
         raise HTTPException(status_code=409, detail='实例状态已变化，请重新发起')
 
 
-def _set_lifecycle(instance_id, action, user, db, operation=None):
+def inspect_lifecycle(instance, action, user):
+    try:
+        core, apps = make_instance_clients()
+        deployment = read_optional(apps.read_namespaced_deployment, instance.deployment_name, user.namespace_name)
+        if deployment is None:
+            raise WorkloadNotFound()
+        verify_ownership(deployment, user, instance)
+        if action == 'restart' and not any(pod_ready(p) for p in instance_pods(core, user, instance)):
+            raise HTTPException(status_code=409, detail='实例尚未就绪，不能重启')
+    except HTTPException:
+        raise
+    except (WorkloadNotFound, OwnershipError):
+        raise HTTPException(status_code=409, detail='实例工作负载不存在或归属异常') from None
+    except Exception:
+        raise HTTPException(status_code=503, detail='Kubernetes API 暂不可用') from None
+    return apps, deployment.spec.replicas
+
+
+def _set_lifecycle(instance_id, action, user, db, operation=None, *, inspected=None):
     instance = _owned_locked(db, instance_id, user)
     _check_approved_target(instance, operation)
     if instance.creation_status != 'created':
@@ -144,22 +162,9 @@ def _set_lifecycle(instance_id, action, user, db, operation=None):
         raise HTTPException(status_code=409, detail='实例正在执行其他操作')
     if action == 'restart' and instance.desired_state != 'running':
         raise HTTPException(status_code=409, detail='已停止的实例不能重启')
-    try:
-        core, apps = make_instance_clients()
-        deployment = read_optional(apps.read_namespaced_deployment, instance.deployment_name, user.namespace_name)
-        if deployment is None:
-            raise WorkloadNotFound()
-        verify_ownership(deployment, user, instance)
-        if operation is None and action in ('start', 'stop') and instance.desired_state == target and deployment.spec.replicas == (1 if action == 'start' else 0):
-            return {'message': '请求已受理'}
-        if action == 'restart' and not any(pod_ready(p) for p in instance_pods(core, user, instance)):
-            raise HTTPException(status_code=409, detail='实例尚未就绪，不能重启')
-    except HTTPException:
-        raise
-    except (WorkloadNotFound, OwnershipError):
-        raise HTTPException(status_code=409, detail='实例工作负载不存在或归属异常') from None
-    except Exception:
-        raise HTTPException(status_code=503, detail='Kubernetes API 暂不可用') from None
+    apps, replicas = inspected or inspect_lifecycle(instance, action, user)
+    if operation is None and action in ('start', 'stop') and instance.desired_state == target and replicas == (1 if action == 'start' else 0):
+        return {'message': '请求已受理'}
     instance.desired_state = instance.desired_state if action == 'restart' else target
     instance.operation_status = 'restarting' if action == 'restart' else pending
     # MySQL DATETIME stores whole seconds; use the same value in the rollout annotation.

@@ -50,10 +50,11 @@ def _period(days):
 @router.get('/metrics')
 def metrics(days: int = Query(7, ge=1, le=90), admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     since = _period(days)
-    total, succeeded, failed, average, samples = db.execute(select(
+    total, succeeded, failed, partial, average, samples = db.execute(select(
         func.count(AgentRun.id),
         func.coalesce(func.sum(case((AgentRun.status == 'succeeded', 1), else_=0)), 0),
         func.coalesce(func.sum(case((AgentRun.status == 'failed', 1), else_=0)), 0),
+        func.coalesce(func.sum(case((AgentRun.status == 'partial', 1), else_=0)), 0),
         func.avg(AgentRun.duration_ms), func.count(AgentRun.duration_ms))
         .where(AgentRun.created_at >= since)).one()
     p95 = None
@@ -67,7 +68,7 @@ def metrics(days: int = Query(7, ge=1, le=90), admin: User = Depends(require_adm
     tool_succeeded = db.scalar(select(func.count()).select_from(AgentToolExecution).where(
         AgentToolExecution.created_at >= since, AgentToolExecution.execution_status == 'succeeded'))
     external = fetch_metrics(days)
-    return {'period_days': days, 'runs': total, 'succeeded': succeeded, 'failed': failed,
+    return {'period_days': days, 'runs': total, 'succeeded': succeeded, 'failed': failed, 'partial': partial,
             'average_duration_ms': float(average) if average is not None else None,
             'p95_duration_ms': p95,
             'tool_calls': tool_count, 'tool_succeeded': tool_succeeded, 'tool_denied': denied,

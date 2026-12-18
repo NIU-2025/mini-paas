@@ -53,20 +53,25 @@ def begin_run(db, user_id, conversation_id, request_id, message, model_name, pro
 
 
 def finish_run(db, user_id, conversation_id, run_id, status, content=None, error_code=None, token_usage=None,
-               *, lease_owner=None, execution_epoch=None, sources=None):
-    if status not in ('succeeded', 'failed', 'cancelled', 'interrupted'):
+               *, lease_owner=None, execution_epoch=None, sources=None, plan_cancel=False):
+    if status not in ('succeeded', 'partial', 'failed', 'cancelled', 'interrupted'):
         raise ValueError('invalid terminal status')
     conversation = db.scalars(select(AgentConversation).where(AgentConversation.id == conversation_id,
         AgentConversation.user_id == user_id).with_for_update()).first()
     run = db.scalars(select(AgentRun).where(AgentRun.id == run_id, AgentRun.user_id == user_id).with_for_update()).first()
     if (run is None or conversation is None or conversation.active_run_id != run_id or
-            (execution_epoch is None and run.status not in ('queued', 'running', 'preparing_approval')) or
+            (plan_cancel and (run.graph_version != 'multi-op-v1' or not run.cancel_requested_at or status != 'cancelled')) or
+            (execution_epoch is None and not plan_cancel and run.status not in ('queued', 'running', 'preparing_approval')) or
             (execution_epoch is not None and (run.execution_epoch != execution_epoch or
              run.lease_owner != lease_owner or not run.lease_until or run.lease_until <= utcnow()))):
         db.rollback()
         return False
     now = utcnow()
-    if run.status == 'preparing_approval':
+    if run.status == 'preparing_approval' and getattr(run, 'graph_version', None) == 'multi-op-v1' and not plan_cancel:
+        # A durable proposal is recovered separately, even if its SSE stream disconnected.
+        db.rollback()
+        return False
+    if run.status == 'preparing_approval' and not plan_cancel:
         operation = db.scalars(select(OperationAudit).where(OperationAudit.run_id == run_id).with_for_update()).first()
         if operation and operation.approval_status == 'pending' and not operation.intent_committed_at:
             operation.approval_status = 'cancelled'
@@ -82,7 +87,7 @@ def finish_run(db, user_id, conversation_id, run_id, status, content=None, error
         db.add(AgentMessage(conversation_id=conversation_id, sequence_no=sequence, run_id=run_id,
                             role='assistant', message_type='text', content=content,
                             message_metadata={'knowledge_sources': sources} if sources else None,
-                            message_status='complete' if status == 'succeeded' else 'partial'))
+                            message_status='complete' if status == 'succeeded' or getattr(run, 'graph_version', None) == 'multi-op-v1' else 'partial'))
         conversation.last_message_at = now
     run.status = status
     run.error_code = error_code

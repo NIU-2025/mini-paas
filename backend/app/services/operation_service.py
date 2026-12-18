@@ -11,7 +11,7 @@ from uuid import uuid4
 from sqlalchemy import select
 
 from app.agent.runs import utcnow
-from app.models.agent import AgentConversation, AgentRun, OperationAudit
+from app.models.agent import AgentConversation, AgentRun, OperationAudit, AgentOperationPlan, AgentOperationPlanItem
 
 
 class OperationConflict(Exception):
@@ -33,6 +33,7 @@ def operation_info(operation):
     if isinstance(image, dict):
         preview['image'] = {key: image[key] for key in ('image_id', 'image_ref', 'display_name', 'ssh_supported') if key in image}
     return {'operation_id': operation.operation_id, 'run_id': operation.run_id, 'source': operation.source,
+            'plan_item_id': getattr(operation, 'plan_item_id', None),
             'action_type': operation.action_type, 'resource_type': operation.resource_type,
             'resource_id': operation.resource_id, 'resource_name': operation.resource_name,
             'namespace': operation.namespace_snapshot, 'approval_status': operation.approval_status,
@@ -83,15 +84,27 @@ def bind_approved_intent(operation, user, instance, action):
     instance.active_operation_id = operation.operation_id
 
 
-def prepare_operation(db, *, user, run, tool_call_id, action, payload, resource_name, namespace, ttl_seconds):
+def prepare_operation(db, *, user, run, tool_call_id, action, payload, resource_name, namespace, ttl_seconds, plan_item_id=None):
     if not tool_call_id or len(tool_call_id) > 64:
         raise ValueError('invalid tool call id')
     if action not in ('create', 'start', 'stop', 'restart', 'delete', 'image_build'):
         raise ValueError('invalid action')
-    if run.user_id != user.id or run.status != 'running':
+    if run.user_id != user.id or getattr(run, 'cancel_requested_at', None):
         raise OperationConflict('run is not eligible')
-    if db.scalars(select(OperationAudit.id).where(OperationAudit.run_id == run.id)).first() is not None:
-        raise OperationConflict('run already has an operation')
+    item = None
+    if plan_item_id:
+        item = db.scalar(select(AgentOperationPlanItem).join(AgentOperationPlan).where(
+            AgentOperationPlan.run_id == run.id, AgentOperationPlan.user_id == user.id,
+            AgentOperationPlanItem.id == plan_item_id).with_for_update().execution_options(populate_existing=True))
+        if (run.graph_version != 'multi-op-v1' or run.status != 'resume_pending' or not item or
+                item.status != 'preparing' or item.operation_id or item.id != tool_call_id or
+                item.action_type != action or item.resource_name != resource_name or
+                item.arguments != payload.get('arguments') or namespace != user.namespace_name or
+                db.scalar(select(OperationAudit.id).where(OperationAudit.plan_item_id == item.id))):
+            raise OperationConflict('invalid plan item')
+    elif (run.status != 'running' or getattr(run, 'graph_version', None) == 'multi-op-v1' or
+            db.scalars(select(OperationAudit.id).where(OperationAudit.run_id == run.id)).first() is not None):
+        raise OperationConflict('run already has an operation or is not eligible')
     now = utcnow()
     operation = OperationAudit(operation_id=str(uuid4()), run_id=run.id, tool_call_id=tool_call_id,
         actor_user_id=user.id, target_user_id=user.id, actor_name_snapshot=user.username,
@@ -101,7 +114,12 @@ def prepare_operation(db, *, user, run, tool_call_id, action, payload, resource_
         payload_hash=payload_hash(payload), approval_status='pending', execution_status='pending',
         expires_at=now + timedelta(seconds=ttl_seconds))
     db.add(operation)
-    run.status = 'preparing_approval'
+    if item:
+        operation.plan_item_id = item.id
+        item.operation_id = operation.operation_id
+        item.status = 'awaiting_approval'
+    else:
+        run.status = 'preparing_approval'
     db.flush()
     return operation
 
@@ -144,16 +162,21 @@ def decide_operation(db, user_id, operation_id, decision):
         OperationAudit.actor_user_id == user_id).with_for_update().execution_options(populate_existing=True)).first()
     if conversation is None or run is None or operation is None:
         raise OperationNotFound()
-    if operation.approval_status == decision:
+    plan_item_id = getattr(operation, 'plan_item_id', None)
+    if not plan_item_id and operation.approval_status == decision:
         return operation
     if (operation.approval_status != 'pending' or run.status != 'awaiting_approval' or
             conversation.active_run_id != run.id or operation.expires_at is None or operation.expires_at <= utcnow() or
             payload_hash(operation.request_payload) != operation.payload_hash):
         raise OperationConflict('operation cannot be decided')
+    if plan_item_id:
+        from app.agent.operation_plans import apply_decision
+        apply_decision(db, run, operation, decision)
     operation.approval_status = decision
     operation.approved_by_user_id = user_id
     operation.decision_at = utcnow()
     if decision == 'approved':
         operation.approved_at = operation.decision_at
-    run.status = 'resume_pending'
+    if not plan_item_id:
+        run.status = 'resume_pending'
     return operation

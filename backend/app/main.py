@@ -42,6 +42,23 @@ def _recover_agent_runs():
         recover_stale_runs(db, settings.agent_run_timeout_seconds)
 
 
+async def _plan_recovery_loop(saver):
+    from app.agent.plan_scheduler import pending_plans
+    from app.agent.recovery import expire_approvals, terminate_stale_preparations, resume_run
+    while True:
+        try:
+            await asyncio.to_thread(expire_approvals)
+            await asyncio.to_thread(terminate_stale_preparations)
+            for run_id in await asyncio.to_thread(pending_plans):
+                try:
+                    await resume_run(run_id, saver)
+                except Exception as error:
+                    logger.warning('Plan recovery failed for %s: %s', run_id, type(error).__name__)
+        except Exception as error:
+            logger.warning('Plan scan unavailable: %s', type(error).__name__)
+        await asyncio.sleep(5)
+
+
 async def _agent_recovery_loop():
     while True:
         try:
@@ -73,6 +90,7 @@ async def lifespan(app: FastAPI):
         log_database_error(error)
         logger.warning('应用继续启动；数据库恢复后就绪检查会自动重试')
     recovery = asyncio.create_task(_agent_recovery_loop())
+    plans = asyncio.create_task(_plan_recovery_loop(app.state.checkpointer)) if app.state.checkpointer else None
     if settings.image_build_enabled:
         from app.services.image_build_reconciler import worker
         builds = asyncio.create_task(worker())
@@ -83,6 +101,10 @@ async def lifespan(app: FastAPI):
             builds.cancel()
             with suppress(asyncio.CancelledError):
                 await builds
+        if plans:
+            plans.cancel()
+            with suppress(asyncio.CancelledError):
+                await plans
         recovery.cancel()
         with suppress(asyncio.CancelledError):
             await recovery

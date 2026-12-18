@@ -100,7 +100,7 @@ data:  # 以下各项以字符串形式注入容器环境。
 
   # 文档入库 Worker。
   # 每个入库 Worker 同时处理的文档任务数。OCR 较耗内存，当前建议保持 1。
-  KNOWLEDGE_WORKER_CONCURRENCY: "1"
+  KNOWLEDGE_WORKER_CONCURRENCY: "2"
   # 入库任务租约秒数。心跳中断且租约过期后，任务可被重新领取。
   KNOWLEDGE_LEASE_SECONDS: "120"
   # 入库任务最大执行次数，包含首次执行。达到上限后可从页面手动重试。

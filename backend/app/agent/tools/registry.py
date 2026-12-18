@@ -16,6 +16,7 @@ class Tool:
     requires_approval: bool = False
     timeout_seconds: int = 15
     admin_input_schema: type[BaseModel] | None = None
+    internal: bool = False
 
 
 class ToolRegistry:
@@ -39,4 +40,4 @@ class ToolRegistry:
         return [tool for tool in self._tools.values() if tool.enabled]
 
     def visible(self, roles):
-        return [tool for tool in self.enabled_tools() if tool.allowed_roles.intersection(roles)]
+        return [tool for tool in self.enabled_tools() if not tool.internal and tool.allowed_roles.intersection(roles)]

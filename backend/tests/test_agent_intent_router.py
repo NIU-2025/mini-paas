@@ -100,9 +100,9 @@ class IntentRouting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.run_turn('帮我构建镜像', ['image_build'], role='user'), [])
         self.assertNotIn('prepare_image_build', self.tools)
         self.assertNotIn('list_image_build_capabilities', self.tools)
-        self.assertIn('create_instance', self.tools)
+        self.assertIn('plan_instance_operations', self.tools)
         self.assertEqual(await self.run_turn('请创建实例', ['instance_write'], approval=False), [])
-        self.assertNotIn('create_instance', self.tools)
+        self.assertNotIn('plan_instance_operations', self.tools)
         self.assertNotIn('prepare_image_build', self.tools)
         with patch.object(settings, 'image_build_enabled', False), patch.object(settings, 'knowledge_retrieval_enabled', False):
             self.assertEqual(await self.run_turn('分析上传文档', ['image_build', 'knowledge']), [])
@@ -110,7 +110,7 @@ class IntentRouting(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('get_report_metrics', self.tools)
             self.assertNotIn('list_image_build_capabilities', self.tools)
         self.assertEqual(await self.run_turn('你好', []), [])
-        self.assertTrue({'search_knowledge', 'create_instance', 'prepare_image_build'} <= self.tools)
+        self.assertTrue({'search_knowledge', 'plan_instance_operations', 'prepare_image_build'} <= self.tools)
 
     async def test_reference_and_bounded_untrusted_history(self):
         recent = [('user', 'discard-me'), ('user', 'password=private-password'),
