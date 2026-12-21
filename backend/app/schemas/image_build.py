@@ -55,13 +55,13 @@ class ShellStep(Strict):
 
 Package = Annotated[str, Field(pattern=r'^[a-z0-9][a-z0-9.+-]{0,79}(=[A-Za-z0-9.+:~_-]{1,100})?$')]
 
-
+# 镜像构建规范，用于描述构建一个镜像所需的基础镜像、系统包、运行时、依赖、构建步骤等信息。
 class BuildSpec(Strict):
-    schema_version: Literal['1'] = '1'
-    base_image: BaseImage = Field(default_factory=BaseImage)
-    target_platform: Literal['linux/amd64'] = 'linux/amd64'
-    features: Features = Field(default_factory=Features)
-    system_packages: list[Package] = Field(default_factory=list, max_length=60)
+    schema_version: Literal['1'] = '1' # 版本号
+    base_image: BaseImage = Field(default_factory=BaseImage) # 基础镜像
+    target_platform: Literal['linux/amd64'] = 'linux/amd64' # 目标平台
+    features: Features = Field(default_factory=Features) # 功能特性
+    system_packages: list[Package] = Field(default_factory=list, max_length=60) # 系统包列表
     runtimes: list[Runtime] = Field(default_factory=list, max_length=2)
     python_packages: list[Dependency] = Field(default_factory=list, max_length=32)
     npm_packages: list[Dependency] = Field(default_factory=list, max_length=32)

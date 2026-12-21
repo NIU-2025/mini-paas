@@ -639,3 +639,9 @@ npm run build
 Mini-PaaS 通过 Vue 3、FastAPI 和 Kubernetes 构建完整的容器实例管理流程，将用户管理、资源配额、容器实例生命周期、持久化工作空间、远程终端及集群监控整合在统一的平台中。
 
 项目重点在于利用 Kubernetes 原生资源实现多用户工作空间隔离和容器实例自动化管理，形成从用户申请资源到容器创建、运行、监控和释放的完整管理闭环。
+
+## RAG 检索配置
+
+`KNOWLEDGE_DENSE_SCORE_THRESHOLD` 控制向量检索的 Cosine 相似度下限，范围为 0 到 1。 `KNOWLEDGE_BM25_SCORE_THRESHOLD` 控制 BM25 原始分数下限，范围为非负数。两者默认均为 0.75，分数尺度不同，应分别基于语料评估和调整。两个通道分别过滤，再按 RRF 融合。设置保存在 `backend/.env.example` 和 `deploy/kubernetes/knowledge/configmap.yaml`。
+
+检索评测使用 `backend/eval/knowledge/run.py`，集成评测要求隔离的评测数据库、文档目录和 Qdrant 集合。比较调整前后的 Recall、Precision 和误召回后再部署阈值。

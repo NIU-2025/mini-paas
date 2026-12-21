@@ -20,13 +20,14 @@ def now():
 def require_builder(db, user):
     if not settings.image_build_enabled:
         raise BuildError('镜像构建尚未启用')
+    # 检查用户是否为管理员
     authorized = db.scalar(select(User.id).join(user_roles, user_roles.c.user_id == User.id)
         .join(Role, user_roles.c.role_id == Role.id).where(User.id == user.id, User.status == 'active',
         Role.role_code == 'admin').with_for_update(read=True))
     if authorized is None:
         raise BuildError('仅管理员可以操作构建任务')
 
-
+# 获取任务信息
 def task_info(task, detail=False):
     result = {name: getattr(task, name) for name in (
         'id', 'created_by', 'creator', 'source', 'status', 'operation_id', 'build_fingerprint',
@@ -82,7 +83,8 @@ def check_plan(task, op):
 def busy(db, fp):
     return db.scalar(select(ImageBuildTask).where(ImageBuildTask.active_fingerprint == fp).with_for_update())
 
-
+#在真正创建构建任务之前，准备并检查镜像构建所需的信息：解析配置、计算内容指纹、检查是否已有可复用镜像；
+# 如果没有，就为新镜像挑选一个目标地址。
 def prepare_inputs(db, spec):
     if not settings.image_build_enabled:
         raise BuildError('镜像构建尚未启用')
@@ -96,7 +98,7 @@ def prepare_inputs(db, spec):
             raise BuildError('已登记镜像与仓库不一致，请检查 Digest')
         return {'result': 'reusable', 'image_id': existing.id, 'target_image_ref': existing.image_ref,
                 'is_active': existing.is_active, 'build_fingerprint': fp, 'image_digest': digest}
-    for length in (12, 20, 32, 64):
+    for length in (12, 20, 32, 64): # 尝试不同长度的镜像标签，确保唯一性
         target = image_ref(resolved, fp, length)
         if not db.scalar(select(ContainerImage.id).where(
                 ContainerImage.image_ref.startswith(target.rsplit(':', 1)[0] + ':', autoescape=True))):
@@ -124,7 +126,7 @@ def plan(db, user, spec, *, run=None, call_id=None, inputs=None):
     npm = json.loads(resolved.get('npm_lock') or '{}').get('packages', {})
     deps = [line.split()[0] for line in resolved.get('requirements', '').splitlines() if '==' in line]
     deps += [name + '@' + item['version'] for name, item in npm.items() if name]
-    if len(json.dumps(deps)) > 48000:
+    if len(json.dumps(deps)) > 48000: # 超过 48KB 的依赖清单无法完整展示审批方案
         raise BuildError('依赖清单过大，无法完整展示审批方案，请减少依赖')
     resolved.update(policy=policy(), dependencies=deps,
                     dockerfile=files['Dockerfile'].replace('__FINGERPRINT__', fp))

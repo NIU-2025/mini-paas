@@ -1,6 +1,6 @@
 import asyncio
 import json
-from contextlib import suppress
+from contextlib import suppress, aclosing
 from types import SimpleNamespace
 from threading import Event
 from uuid import uuid4
@@ -19,7 +19,7 @@ from app.agent.prompts.manager import load_prompt
 from app.agent.runs import finish_run, utcnow
 from app.agent.tools.dispatcher import bounded_result, dispatch
 from app.agent.tools.platform import build_registry
-from app.agent.tools.knowledge import TOOLS, grounded_answer, question_kind, search_arguments
+from app.agent.tools.knowledge import TOOLS, GroundedStream, grounded_answer, question_kind, search_arguments
 from app.knowledge.evidence import pack, size
 from app.core.config import settings
 from app.db.session import SessionLocal
@@ -257,7 +257,8 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
                 _safe(span.update, metadata=metadata)
                 if display_name in TOOLS:
                     _safe(span.update, metadata={'timings': payload.get('timings'), 'count': payload.get('candidate_count'),
-                                                'mode': payload.get('retrieval_mode'), 'rerank': payload.get('rerank_status')})
+                                                'mode': payload.get('retrieval_mode'), 'rerank': payload.get('rerank_status'),
+                                                'thresholds': payload.get('thresholds'), 'channel_stats': payload.get('channel_stats')})
                 _safe(span.end)
         event = 'tool_completed' if result.get('ok') else 'tool_failed'
         await emit(event, {'tool': display_name, 'tool_call_id': call['id'], 'duration_ms': result.get('duration_ms')})
@@ -417,11 +418,84 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
             current_stream = ''
             async def on_token(text):
                 nonlocal content, current_stream
-                if focused or search_status is not None:
+                if focused or 'knowledge' in domains or search_status is not None:
                     return
                 content += text
                 current_stream += text
                 await emit('message_delta', {'content': text})
+
+            async def plan_more(messages):
+                if (searches >= settings.knowledge_max_searches_per_run or not knowledge_bytes
+                        or knowledge_tokens < 128 or search_status == 'forbidden'):
+                    return []
+                schema = [item for item in schemas if item['function']['name'] in knowledge_tools]
+                if not schema:
+                    return []
+                schema.append({'type': 'function', 'function': {'name': 'finish_knowledge_search',
+                    'description': '检索充分或无需继续检索，开始回答', 'parameters': {
+                        'type': 'object', 'properties': {}, 'additionalProperties': False}}})
+                planner = raw_model.bind_tools(schema, tool_choice='required')
+                await check_cancel()
+                try:
+                    result = await ObservedModel(planner, trace, settings.llm_model).ainvoke(
+                        [*messages, SystemMessage(content='只判断是否需要补充知识检索。最多调用知识检索工具或 finish_knowledge_search，不要生成回答。')])
+                except RunCancelled:
+                    raise
+                except Exception:
+                    return []
+                await check_cancel()
+                record_usage(getattr(result, 'usage_metadata', None))
+                calls = getattr(result, 'tool_calls', None) or []
+                if any(c['name'] == 'finish_knowledge_search' for c in calls):
+                    return []
+                return calls
+
+            async def answer_knowledge(history_messages):
+                nonlocal content, current_stream
+                await check_cancel()
+                if search_status == 'forbidden' or (kind == 'document' and not evidence):
+                    answer = grounded_answer('', kind, search_status, evidence)
+                    await emit('message_delta', {'content': answer})
+                    content += answer
+                    current_stream += answer
+                    return answer
+                validator = GroundedStream(kind, search_status, evidence)
+                if not evidence:
+                    prefix = ('知识库中没有找到相关内容。' if search_status in ('no_data', 'no_match') else '知识库检索暂不可用。')
+                    prefix += '\n\n以下回答来自模型自身的通用知识。\n\n'
+                    await emit('message_delta', {'content': prefix})
+                    validator.emitted = prefix
+                    content += prefix
+                    current_stream += prefix
+                instruction = ('根据提供的证据回答，每个段落必须在末尾带对应来源标识，例如 [K1]，段落之间换行。'
+                               '只引用提供的标识，不得编造来源。' if evidence else
+                               '使用通用知识回答，不得声称参考了文档，也不要输出引用或文档名称。')
+                await emit('status', {'stage': 'answering', 'message': '正在生成回答'})
+                generated = False
+                async with aclosing(ObservedModel(raw_model, trace, settings.llm_model).astream(
+                        [*history_messages, SystemMessage(content=instruction)])) as stream:
+                    async for chunk in stream:
+                        await check_cancel()
+                        record_usage(getattr(chunk, 'usage_metadata', None))
+                        text = visible_text(chunk.content)
+                        piece = validator.feed(text)
+                        if piece:
+                            generated = True
+                            await emit('message_delta', {'content': piece})
+                            content += piece
+                            current_stream += piece
+                piece = validator.feed('', final=True)
+                if piece:
+                    generated = True
+                    await emit('message_delta', {'content': piece})
+                    content += piece
+                    current_stream += piece
+                if not generated:
+                    fallback = grounded_answer('', kind, search_status, evidence) if evidence else '无法确认相关内容。'
+                    await emit('message_delta', {'content': fallback})
+                    content += fallback
+                    current_stream += fallback
+                return current_stream
 
             from app.agent.operation_workflow import prepare_agent_operation
             async def prepare_write(call):
@@ -446,7 +520,8 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
                 write_tools={tool.name for tool in build_registry(enable_writes=True).enabled_tools() if tool.risk_level == 'write'},
                 prepare_operation=prepare_write if writes_enabled else None,
                 execute_approved=never_execute_in_initial_segment if writes_enabled else None,
-                checkpointer=checkpointer if writes_enabled else None)
+                checkpointer=checkpointer if writes_enabled else None,
+                final_knowledge=answer_knowledge, plan_knowledge=plan_more)
             config = {'configurable': {'thread_id': run_id}} if writes_enabled else None
             stream_options = {'config': config, 'durability': 'sync'} if writes_enabled else {}
             async for data in graph.astream({'messages': messages, 'iterations': 0, 'tool_count': 0},
@@ -458,7 +533,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
                             record_usage(last.usage_metadata)
                         if isinstance(last, AIMessage) and not last.tool_calls:
                             final = visible_text(last.content)
-                            if (focused or search_status is not None) and not update.get('limit_reached'):
+                            if (focused or search_status is not None) and not current_stream and not update.get('limit_reached'):
                                 final = grounded_answer(final, kind, search_status, evidence)
                             if final and not current_stream:
                                 await emit('message_delta', {'content': final})

@@ -26,6 +26,7 @@ class InstanceServiceTests(unittest.TestCase):
         self.assertEqual(pvc.metadata.namespace, 'alice')
         self.assertEqual(deployment.metadata.namespace, 'alice')
         container = deployment.spec.template.spec.containers[0]
+        self.assertEqual(container.image_pull_policy, self.image.image_pull_policy)
         self.assertEqual(container.resources.requests, container.resources.limits)
         self.assertFalse(deployment.spec.template.spec.automount_service_account_token)
         self.core.create_namespaced_pod.assert_not_called()

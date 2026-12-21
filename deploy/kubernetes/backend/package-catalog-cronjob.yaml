@@ -36,13 +36,14 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: mini-paas-packa
 subjects:
   - {kind: ServiceAccount, name: mini-paas-package-catalog-sync, namespace: niu-service}
 ---
+# 这个 CronJob 用于每月收集系统包列表，并将其存储在 ConfigMap 中，以便在构建镜像时使用。
 apiVersion: batch/v1
 kind: CronJob
 metadata: {name: mini-paas-package-catalog-sync, namespace: niu-service}
 spec:
-  schedule: "0 3 1 * *"
+  schedule: "0 3 1 * *" # 每月 1 日凌晨 3 点执行
   timeZone: Asia/Shanghai
-  concurrencyPolicy: Forbid
+  concurrencyPolicy: Forbid # 禁止并发执行，确保上一次任务完成后再执行下一次
   startingDeadlineSeconds: 86400
   successfulJobsHistoryLimit: 2
   failedJobsHistoryLimit: 3

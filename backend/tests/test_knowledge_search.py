@@ -32,6 +32,9 @@ class SearchTests(unittest.TestCase):
         from qdrant_client import models as m
         store = QdrantStore.__new__(QdrantStore)
         store.name, store.client = 'test', Mock()
+        store.dense_threshold = settings.knowledge_dense_score_threshold
+        store.bm25_threshold = settings.knowledge_bm25_score_threshold
+        store.candidate_stats = {}
         store.client.query_points.return_value.points = []
         filters = selector(visibility_scope='user',owner_user_id=1,is_current=True)
         store.candidates(filters,'reconcile-instances',20,5)

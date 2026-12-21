@@ -42,6 +42,7 @@ class KnowledgeChat(unittest.IsolatedAsyncioTestCase):
                 yield AIMessageChunk(content=answer)
 
         self.llm.bind_tools.return_value.astream.side_effect = stream
+        self.llm.astream.side_effect = stream
         queue = asyncio.Queue()
         await chat._run(1, 'conversation', 'run', queue, InMemorySaver())
         events = []
@@ -57,8 +58,8 @@ class KnowledgeChat(unittest.IsolatedAsyncioTestCase):
         text, seen, sources = await self.ask('Docker 镜像的原理是什么？', '分层存储 [K1] [K99]', data=data)
         self.dispatch.assert_called_once()
         self.assertEqual(self.dispatch.call_args.args[3]['name'], 'search_knowledge')
-        self.assertIsInstance(seen[0][-1], ToolMessage)
-        hit = json.loads(seen[0][-1].content)['data']['hits'][0]
+        self.assertIsInstance(seen[0][-2], ToolMessage)
+        hit = json.loads(seen[0][-2].content)['data']['hits'][0]
         self.assertEqual(hit['content'], '镜像使用分层存储')
         self.assertEqual(sources, [dict(doc_id=4, title='面试题', source_id='K1')])
         self.assertIn('[K1]', text)
@@ -101,6 +102,86 @@ class KnowledgeChat(unittest.IsolatedAsyncioTestCase):
             self.assertIn('暂不可用', text)
             self.assertFalse(sources)
         self.dispatch.assert_not_called()
+
+    async def test_stream_emits_valid_split_citations_before_generation_finishes(self):
+        self.context.return_value = ({'user'}, [('user', '解释上传的文档')], None, [], [], 0)
+        self.dispatch.return_value = dict(ok=True, tool_name='search_knowledge',
+            data=dict(status='available', hits=[dict(content='真实证据', doc_id=1, title='文档')]))
+        release = asyncio.Event()
+        started = asyncio.Event()
+
+        async def generate(messages):
+            yield AIMessageChunk(content='第一段 [K')
+            yield AIMessageChunk(content='1] [K99]\n')
+            started.set()
+            await release.wait()
+            yield AIMessageChunk(content='第二段 [K1]')
+
+        self.llm.astream.side_effect = generate
+        queue = asyncio.Queue()
+        task = asyncio.create_task(chat._run(1, 'conversation', 'run', queue, InMemorySaver()))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=15)
+            await asyncio.sleep(0)
+            events = list(queue._queue)
+            deltas = [data['content'] for event, data in events if event == 'message_delta']
+            self.assertEqual(''.join(deltas), '第一段 [K1] \n')
+            self.assertFalse(task.done())
+        finally:
+            release.set()
+            await task
+        events = [item for item in list(queue._queue) if item]
+        content = ''.join(data['content'] for event, data in events if event == 'message_delta')
+        self.assertIn('第二段 [K1]', content)
+        self.assertNotIn('[K99]', content)
+        self.assertEqual(self.finish.call_args.args[4], content)
+
+    async def test_no_valid_citation_uses_evidence_fallback(self):
+        data = dict(status='available', hits=[dict(content='真实证据', doc_id=1, title='文档')])
+        answer, _, _ = await self.ask('解释上传的文档', '虚构结论 [K99]', data=data)
+        self.assertNotIn('虚构结论', answer)
+        self.assertIn('[K1] 真实证据', answer)
+
+    async def test_can_make_multiple_searches_before_final_generation(self):
+        from langchain_core.messages import AIMessage
+        self.context.return_value = ({'user'}, [('user', '解释上传的文档')], None, [], [], 0)
+        self.dispatch.return_value = dict(ok=True, tool_name='search_knowledge',
+            data=dict(status='available', hits=[dict(content='证据', doc_id=1, title='文档')]))
+        self.llm.bind_tools.return_value.ainvoke = AsyncMock(return_value=AIMessage(content='', tool_calls=[
+            {'name': 'search_knowledge', 'args': {'query': '补充'}, 'id': 'second'}]))
+        async def generate(messages):
+            yield AIMessageChunk(content='内容 [K2]\n')
+        self.llm.astream.side_effect = generate
+        with patch.object(settings, 'knowledge_max_searches_per_run', 2):
+            queue = asyncio.Queue()
+            await chat._run(1, 'conversation', 'run', queue, InMemorySaver())
+        self.assertEqual(self.dispatch.call_count, 2)
+        text = ''.join(data['content'] for event, data in (item for item in list(queue._queue) if item) if event == 'message_delta')
+        self.assertIn('[K2]', text)
+        self.assertEqual(self.finish.call_args.args[4], text)
+
+    async def test_cancel_during_stream(self):
+        from app.agent.graph import RunCancelled
+        self.context.return_value = ({'user'}, [('user', '解释上传的文档')], None, [], [], 0)
+        self.dispatch.return_value = dict(ok=True, tool_name='search_knowledge',
+            data=dict(status='available', hits=[dict(content='证据', doc_id=1, title='文档')]))
+        cancelled = False
+        def check(*args):
+            if cancelled:
+                raise RunCancelled()
+        self.enterContext(patch.object(chat, '_check_cancel', side_effect=check))
+        async def generate(messages):
+            nonlocal cancelled
+            yield AIMessageChunk(content='第一段 [K1]\n')
+            cancelled = True
+            yield AIMessageChunk(content='不应发送 [K1]\n')
+        self.llm.astream.side_effect = generate
+        queue = asyncio.Queue()
+        await chat._run(1, 'conversation', 'run', queue, InMemorySaver())
+        events = [item for item in list(queue._queue) if item]
+        self.assertEqual(events[-1][0], 'run_cancelled')
+        self.assertNotIn('不应发送', ''.join(data.get('content', '') for _, data in events))
+        self.assertEqual(self.finish.call_args.args[3], 'cancelled')
 
     def test_unsupported_answer_falls_back_to_actual_excerpt(self):
         text = grounded_answer('没有依据的结论 [K3]', 'document', 'available',

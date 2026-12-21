@@ -66,6 +66,7 @@ def evaluate(db, users, cfg):
         mapping[key] = (doc.id,doc.current_version_id,uid)
     output = dict(dataset='v1', environment='integration', network=True, cache=False, model=cfg.embedding_model,
                   revision=cfg.embedding_revision, reranker=cfg.reranker_model, collection=cfg.qdrant_collection,
+                  thresholds={'dense': cfg.knowledge_dense_score_threshold, 'bm25': cfg.knowledge_bm25_score_threshold},
                   timestamp=datetime.now(timezone.utc).isoformat(), groups={})
     for mode in ('dense','bm25','hybrid'):
         results = []
@@ -90,7 +91,8 @@ def evaluate(db, users, cfg):
                 mrr20=1/rank if rank else 0, precision6=len(wanted.intersection(final))/6,
                 hit6=int(bool(wanted.intersection(final))), negative=not wanted, false_hit=int(not wanted and bool(final)),
                 leaks=leaks, ms=result.get('duration_ms',0), timings=retriever.timings, status=result['status'],
-                rerank=result['rerank_status'], requests=retriever.requests, errors=retriever.errors,
+                rerank=result['rerank_status'], channels=result.get('channel_stats', {}),
+                candidate_count=result.get('candidate_count', 0), requests=retriever.requests, errors=retriever.errors,
                 tokens=len(tokenizer.encode_ordinary(case['query'])) + (sum(len(tokenizer.encode_ordinary(h['content']))
                        for h in retriever.candidates) if 'reranker' in retriever.timings else 0)))
         latency = sorted(r['ms'] for r in results)

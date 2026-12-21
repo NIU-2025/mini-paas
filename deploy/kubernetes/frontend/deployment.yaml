@@ -15,7 +15,7 @@ spec:
         - name: frontend
           image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-frontend:v0.3.1
           ports: [{containerPort: 80}]
-          startupProbe:
+          startupProbe: # 启动探针，用于检测容器是否已启动并准备好接受流量
             httpGet: {path: /, port: 80}
             timeoutSeconds: 5
             failureThreshold: 30

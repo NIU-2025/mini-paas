@@ -8,10 +8,10 @@ from app.core.instance_options import CPU_OPTIONS_MILLICORES, MEMORY_OPTIONS_MIB
 from app.models import UserResourceQuota
 from app.services.resource_quota_service import build_namespace_resource_quota, quota_snapshot, quota_sync_guard
 
-logger = logging.getLogger('uvicorn.error')
-QUOTA_NAME = 'mini-paas-quota'
-LIMITS_NAME = 'mini-paas-limits'
-EXEC_BINDING_NAME = 'mini-paas-backend-pod-exec'
+logger = logging.getLogger('uvicorn.error') # 用于记录命名空间服务相关的日志信息
+QUOTA_NAME = 'mini-paas-quota' # 命名空间资源配额的名称
+LIMITS_NAME = 'mini-paas-limits' # 命名空间资源限制的名称
+EXEC_BINDING_NAME = 'mini-paas-backend-pod-exec' # 执行角色绑定的名称
 
 
 def provision_exec_rolebinding(namespace):
@@ -97,7 +97,7 @@ def provision_resource_limits(core, namespace, user_quota):
                     raise
         patch(name, namespace, body, _request_timeout=8)
 
-
+# 
 def provision_user_namespace(db, user) -> bool:
     user_id, username, namespace = user.id, user.username, user.namespace_name
     snapshot = None

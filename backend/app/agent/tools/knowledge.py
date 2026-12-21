@@ -77,6 +77,46 @@ def grounded_answer(text, kind, status, evidence):
     return f'{reason}\n\n{general}\n\n{text}'
 
 
+
+class GroundedStream:
+    """Buffer complete paragraphs and release only text carrying an authorized citation."""
+    def __init__(self, kind, status, evidence):
+        self.kind, self.status, self.evidence = kind, status, evidence
+        self.valid = {h['source_id'] for h in evidence}
+        self.buffer = ''
+        self.emitted = ''
+
+    def feed(self, text, final=False):
+        self.buffer += text
+        parts = self.buffer.split('\n')
+        self.buffer = '' if final else parts.pop()
+        output = ''
+        for part in parts:
+            if not part.strip():
+                continue
+            if self.valid:
+                # Reject malformed or unknown bracketed references, not only [K99].
+                clean = re.sub(r'\[[^\]\n]*\]', lambda m: m[0] if m[0][1:-1] in self.valid else '', part)
+                if re.search(r'\[[^\]]*$', clean):
+                    continue
+                if not any(f'[{key}]' in clean for key in self.valid):
+                    continue
+            else:
+                clean = part.strip()
+                if re.search(r'\[|\]|上传|文档|资料中|知识库|根据.{0,16}(?:文件|手册)|《.+》', clean):
+                    continue
+            output += clean + '\n'
+        self.emitted += output
+        return output
+
+    def finish(self):
+        output = self.feed('', final=True)
+        if not self.emitted.strip():
+            fallback = grounded_answer('', self.kind, self.status, self.evidence)
+            self.emitted += fallback
+            output += fallback
+        return output
+
 def search(db, user, args):
     from app.knowledge.retriever import KnowledgeRetriever
     return KnowledgeRetriever(db, user).search(args)

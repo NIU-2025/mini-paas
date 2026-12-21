@@ -6,7 +6,7 @@ from app.models.knowledge import KnowledgeDocument as Document
 def admin(user):
     return any(role.role_code == 'admin' for role in user.roles)
 
-
+# 检查用户是否可以访问某个文档
 def visible(user, include_deleted=False):
     query = select(Document)
     if not include_deleted:
@@ -15,7 +15,7 @@ def visible(user, include_deleted=False):
         query = query.where(Document.visibility_scope == 'user', Document.owner_user_id == user.id)
     return query
 
-
+# 要求用户必须可以访问某个文档
 def require_document(db, user, doc_id, *, lock=False, include_deleted=False):
     query = visible(user, include_deleted).where(Document.id == doc_id)
     if lock:

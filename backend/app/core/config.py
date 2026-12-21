@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     db_max_overflow: int = 5
     knowledge_storage_path: str = '/data/mini-paas/documents'
     knowledge_retrieval_enabled: bool = False
+    knowledge_dense_score_threshold: float = Field(default=0.75, ge=0, le=1)
+    knowledge_bm25_score_threshold: float = Field(default=0.75, ge=0)
     knowledge_dense_top_k: int = Field(20, ge=1, le=50)
     knowledge_bm25_top_k: int = Field(20, ge=1, le=50)
     knowledge_fusion_top_k: int = Field(20, ge=1, le=20)
@@ -82,8 +84,8 @@ class Settings(BaseSettings):
     smtp_password: str = ''
     smtp_from_email: str = ''
     smtp_from_name: str = 'Mini-PaaS'
-    smtp_use_ssl: bool = True
-    smtp_use_starttls: bool = False
+    smtp_use_ssl: bool = True # 是否使用SSL
+    smtp_use_starttls: bool = False # 是否使用STARTTLS
     smtp_timeout_seconds: int = 10
     smtp_api_key: str = ''
     email_code_expire_minutes: int = 5

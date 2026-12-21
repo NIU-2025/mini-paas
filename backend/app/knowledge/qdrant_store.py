@@ -1,4 +1,5 @@
 from functools import wraps
+from math import isfinite
 
 from qdrant_client import QdrantClient, models as m
 from qdrant_client.http.exceptions import UnexpectedResponse
@@ -43,6 +44,9 @@ class QdrantStore:
                                    timeout=timeout, check_compatibility=False)
         self.name = config.qdrant_collection
         self.dimension = config.embedding_dimensions
+        self.dense_threshold = config.knowledge_dense_score_threshold
+        self.bm25_threshold = config.knowledge_bm25_score_threshold
+        self.candidate_stats = {}
 
     def search_schema(self):
         info = self.client.get_collection(self.name)
@@ -54,12 +58,18 @@ class QdrantStore:
 
     def candidates(self, filters, query, limit, timeout):
         lexical = isinstance(query, str)
+        threshold = self.bm25_threshold if lexical else self.dense_threshold
         rows = self.client.query_points(collection_name=self.name,
             query=m.TextQuery(text=query) if lexical else query,
-            using='chunk_text' if lexical else 'dense', query_filter=filters, limit=limit,
+            using='chunk_text' if lexical else 'dense', query_filter=filters, limit=limit, score_threshold=threshold,
             with_payload=['doc_id', 'version_id', 'chunk_id'], with_vectors=False, timeout=timeout).points
+        valid = [p for p in rows if isinstance(getattr(p, 'score', None), (int, float))
+                 and not isinstance(p.score, bool) and isfinite(p.score) and p.score >= threshold
+                 and (p.payload or {}).get('chunk_id') == str(p.id)]
+        self.candidate_stats['bm25' if lexical else 'dense'] = {
+            'threshold': threshold, 'returned': len(rows), 'accepted': len(valid)}
         return [(str(p.id), (p.payload or {}).get('doc_id'), (p.payload or {}).get('version_id'))
-                for p in rows if (p.payload or {}).get('chunk_id') == str(p.id)]
+                for p in valid]
 
     @remote
     def ensure(self):

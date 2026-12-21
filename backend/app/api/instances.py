@@ -28,16 +28,18 @@ from app.services.resource_quota_service import (QuotaError, check_synced, get_u
 from datetime import timezone
 
 router = APIRouter(prefix='/instances')
+
+# 禁止在实例相关接口中指定工作空间或用户参数，以防止越权访问。
 _FORBIDDEN_QUERY = {'namespace', 'namespace_name', 'owner_user_id', 'user_id'}
 
-
+# 拒绝包含禁止查询参数的请求
 def reject_namespace_query(request: Request):
     if _FORBIDDEN_QUERY.intersection(request.query_params):
         raise HTTPException(status_code=422, detail='不允许指定工作空间或用户')
 
-
-def options():
-    return {'cpu_millicores': [v for v in CPU_OPTIONS_MILLICORES if v <= settings.instance_max_cpu_millicores],
+# 返回实例规格选项，包括 CPU、内存和存储的可选值，并根据系统配置限制最大值。
+def options(): 
+    return {'cpu_millicores': [v for v in CPU_OPTIONS_MILLICORES if v <= settings.instance_max_cpu_millicores], 
             'memory_mib': [v for v in MEMORY_OPTIONS_MIB if v <= settings.instance_max_memory_mib],
             'storage_gib': [v for v in STORAGE_OPTIONS_GIB if v <= settings.instance_max_storage_gib]}
 

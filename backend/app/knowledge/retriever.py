@@ -180,6 +180,8 @@ class KnowledgeRetriever:
             store.client.close()
         if not lanes:
             return
+        result['channel_stats'] = getattr(store, 'candidate_stats', {})
+        result['thresholds'] = {'dense': cfg.knowledge_dense_score_threshold, 'bm25': cfg.knowledge_bm25_score_threshold}
         result['retrieval_mode'] = 'hybrid' if len(lanes) == 2 else next(iter(lanes))
         start = monotonic()
         keys = fusion(lanes.values(), cfg.knowledge_fusion_top_k)

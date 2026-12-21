@@ -43,9 +43,14 @@ class IntentRouting(unittest.IsolatedAsyncioTestCase):
             yield AIMessageChunk(content='回答', usage_metadata={'input_tokens': 20, 'output_tokens': 4,
                                                             'total_tokens': 24})
         self.model.bind_tools.return_value.astream.side_effect = stream
+        self.model.astream.side_effect = stream
+        self.model.bind_tools.return_value.ainvoke = AsyncMock(return_value=AIMessage(
+            content='', tool_calls=[{'name': 'finish_knowledge_search', 'args': {}, 'id': 'done'}]))
 
     async def run_turn(self, question, domains, *, recent=(), role='admin', approval=True):
         self.context.return_value = ({role}, [*recent, ('user', question)], None, ['private-memory'], [], 0)
+        self.model.bind_tools.reset_mock()
+        self.model.astream.reset_mock()
         self.router.reset_mock()
         self.router.return_value = response(domains)
         self.version.reset_mock()
@@ -57,8 +62,14 @@ class IntentRouting(unittest.IsolatedAsyncioTestCase):
             events.append(item)
         self.assertEqual(events[-1][0], 'run_completed', events)
         self.assertNotIn('ambiguous', str(events))
-        self.messages = self.model.bind_tools.return_value.astream.call_args.args[0]
-        self.schemas = self.model.bind_tools.call_args.args[0]
+        bound = self.model.bind_tools.return_value
+        if bound.astream.call_args:
+            self.messages = bound.astream.call_args.args[0]
+        elif self.model.astream.call_args:
+            self.messages = self.model.astream.call_args.args[0]
+        else:
+            self.messages = bound.ainvoke.call_args.args[0]
+        self.schemas = self.model.bind_tools.call_args_list[0].args[0]
         self.tools = {s['function']['name'] for s in self.schemas}
         metadata = self.trace.update_trace.call_args.kwargs['metadata']
         actual = metadata['prompt_domains']

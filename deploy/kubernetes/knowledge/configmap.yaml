@@ -36,6 +36,8 @@ data:  # 以下各项以字符串形式注入容器环境。
   # 开启知识库检索和助手知识工具。关闭后仍可上传、入库和下载文档。
   KNOWLEDGE_RETRIEVAL_ENABLED: "true"
   # 每次按语义向量召回的候选分块数。
+  KNOWLEDGE_DENSE_SCORE_THRESHOLD: "0.75" # Cosine 相似度
+  KNOWLEDGE_BM25_SCORE_THRESHOLD: "0.75" # BM25 原始相关性分数
   KNOWLEDGE_DENSE_TOP_K: "20"
   # 每次用 BM25 全文检索召回的候选分块数。
   KNOWLEDGE_BM25_TOP_K: "20"
