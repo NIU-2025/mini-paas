@@ -298,7 +298,7 @@ def _write_requires_workflow(db, user, args):
     raise PermissionError('write tools require the approval workflow')
 
 
-def build_registry(*, enable_writes=False):
+def build_registry(*, enable_writes=False, catalog=False):
     registry = ToolRegistry()
     entries = [
         ('list_my_instances', '查询我的实例', EmptyInput, list_my_instances, False),
@@ -338,9 +338,9 @@ def build_registry(*, enable_writes=False):
     ]:
         registry.register(Tool(name, description, schema, _write_requires_workflow, frozenset({'user', 'admin'}),
             internal=True, enabled=enable_writes, risk_level='write', requires_approval=True))
-    if settings.image_build_enabled:
+    if settings.image_build_enabled or catalog:
         from app.agent.tools.image_build import register
-        register(registry, EmptyInput, _write_requires_workflow, enable_writes)
+        register(registry, EmptyInput, _write_requires_workflow, enable_writes, enabled=settings.image_build_enabled)
     from app.agent.tools.knowledge import register as register_knowledge
-    register_knowledge(registry)
+    register_knowledge(registry, catalog=catalog)
     return registry

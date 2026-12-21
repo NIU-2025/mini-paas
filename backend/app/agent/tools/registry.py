@@ -36,6 +36,9 @@ class ToolRegistry:
     def get(self, name):
         return self._tools.get(name)
 
+    def all_tools(self):
+        return list(self._tools.values())
+
     def enabled_tools(self):
         return [tool for tool in self._tools.values() if tool.enabled]
 

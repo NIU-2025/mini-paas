@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from math import ceil
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 from app.api.auth_dependencies import require_admin
@@ -121,7 +121,29 @@ def tool_executions(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1,
 
 
 @router.get('/tools')
-def tools(admin: User = Depends(require_admin)):
-    return [{'name': tool.name, 'description': tool.description, 'allowed_roles': sorted(tool.allowed_roles),
-             'resource_scope': tool.resource_scope, 'risk_level': tool.risk_level, 'enabled': tool.enabled}
-            for tool in build_registry().visible({'admin', 'user'})]
+def tools(request: Request, admin: User = Depends(require_admin)):
+    status = getattr(request.app.state, 'checkpoint_status', 'disabled')
+    enabled = getattr(request.app.state, 'checkpointer', None) is not None
+    runtime = build_registry(enable_writes=enabled)
+    catalog = build_registry(enable_writes=True, catalog=True)
+    result = []
+    for tool in catalog.all_tools():
+        if tool.internal:
+            continue
+        actual = runtime.get(tool.name)
+        available = bool(actual and actual.enabled)
+        reason = ''
+        if not available:
+            if tool.resource_scope == 'platform' and not settings.image_build_enabled:
+                reason = '镜像构建功能未启用'
+            elif tool.resource_scope == 'knowledge':
+                reason = '知识库或报告功能未启用，或配置不完整'
+            elif tool.risk_level == 'write' and not enabled:
+                reason = '检查点配置缺失' if status == 'disabled' else '检查点连接或迁移状态尚未就绪'
+            else:
+                reason = '功能未启用'
+        result.append({'name': tool.name, 'description': tool.description,
+                       'allowed_roles': sorted(tool.allowed_roles), 'resource_scope': tool.resource_scope,
+                       'risk_level': tool.risk_level, 'enabled': available, 'reason': reason,
+                       'checkpoint_status': status, 'state_scope': 'process'})
+    return result

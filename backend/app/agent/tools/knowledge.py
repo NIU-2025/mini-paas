@@ -127,14 +127,15 @@ def metrics(db, user, args):
     return metrics_for(db, user, args)
 
 
-def register(registry):
-    if not knowledge_available():
+def register(registry, *, catalog=False):
+    available = knowledge_available()
+    if not available and not catalog:
         return
     roles = frozenset({'user', 'admin'})
     registry.register(Tool('search_knowledge', '检索授权的上传文档、技术知识和历史报告', Search, search, roles,
-                           resource_scope='knowledge', admin_input_schema=AdminSearch,
+                           resource_scope='knowledge', enabled=available, admin_input_schema=AdminSearch,
                            timeout_seconds=settings.knowledge_search_timeout_seconds))
-    if settings.knowledge_report_enabled:
+    if settings.knowledge_report_enabled or catalog:
         registry.register(Tool('get_report_metrics', '按自然周期查询报告的精确统计和实例事实', Metrics, metrics, roles,
-                               resource_scope='knowledge', admin_input_schema=AdminMetrics,
+                               resource_scope='knowledge', enabled=available and settings.knowledge_report_enabled, admin_input_schema=AdminMetrics,
                                timeout_seconds=settings.knowledge_search_timeout_seconds))

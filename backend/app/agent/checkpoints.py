@@ -20,6 +20,19 @@ async def migrate_checkpoints():
         await saver.setup()
 
 
+async def check_checkpoint(saver):
+    """Check the installed migration version and read access without modifying schema."""
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+    async with saver.conn.connection() as connection:
+        async with connection.cursor() as cursor:
+            await cursor.execute('SELECT MAX(v) AS version FROM checkpoint_migrations')
+            row = await cursor.fetchone()
+            if row is None or row['version'] is None or row['version'] < len(AsyncPostgresSaver.MIGRATIONS) - 1:
+                raise RuntimeError('checkpoint migrations incomplete')
+            for table in ('checkpoints', 'checkpoint_blobs', 'checkpoint_writes'):
+                await cursor.execute(f'SELECT 1 FROM {table} LIMIT 0')
+
+
 @asynccontextmanager
 async def thread_lock(thread_id):
     from psycopg import AsyncConnection

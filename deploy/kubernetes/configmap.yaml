@@ -13,6 +13,7 @@ data:
   LLM_MAX_OUTPUT_TOKENS: "4096" # 最大输出 Token 数
   AGENT_MAX_TOOL_CALLS: "10"
   AGENT_MAX_PARALLEL_WRITE_OPERATIONS: "2" # 每个计划最多并发执行 1 至 3 项
+  CHECKPOINT_RETRY_INTERVAL_SECONDS: "5" # 检查点重连与健康检查间隔
   AGENT_MAX_PARALLEL_READ_TOOLS: "3"
 
   PROMETHEUS_BASE_URL: "http://monitoring-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090"

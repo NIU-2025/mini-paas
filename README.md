@@ -645,3 +645,16 @@ Mini-PaaS 通过 Vue 3、FastAPI 和 Kubernetes 构建完整的容器实例管�
 `KNOWLEDGE_DENSE_SCORE_THRESHOLD` 控制向量检索的 Cosine 相似度下限，范围为 0 到 1。 `KNOWLEDGE_BM25_SCORE_THRESHOLD` 控制 BM25 原始分数下限，范围为非负数。两者默认均为 0.75，分数尺度不同，应分别基于语料评估和调整。两个通道分别过滤，再按 RRF 融合。设置保存在 `backend/.env.example` 和 `deploy/kubernetes/knowledge/configmap.yaml`。
 
 检索评测使用 `backend/eval/knowledge/run.py`，集成评测要求隔离的评测数据库、文档目录和 Qdrant 集合。比较调整前后的 Recall、Precision 和误召回后再部署阈值。
+
+
+## 检查点恢复与定时任务依赖
+
+后端在后台连接 PostgreSQL，默认每 5 秒重试一次，可用 `CHECKPOINT_RETRY_INTERVAL_SECONDS` 调整。未配置 `CHECKPOINT_DB_PASSWORD` 时显示配置缺失，进程不会持续重试。环境变量和 Kubernetes Secret 的变更需要更新并重建使用它们的 Pod。检查点可用状态基于数据库连接、迁移版本以及相关表的只读查询，不能保证后续写入权限或运行中的所有请求成功。工具监控页展示处理当前请求的后端进程状态，多进程或多副本时各实例状态可能不同。
+
+实例对账任务先使用业务账号执行 MySQL `SELECT 1`，并使用 ServiceAccount 列出当前 Namespace 中最多一个 Pod。Agent 恢复任务先使用各自业务账号对 MySQL 和 PostgreSQL 执行 `SELECT 1`。这些检查不替代数据库迁移，也不能保证后续业务操作一定成功。单次检查有独立超时，所有依赖共用 120 秒等待预算，默认每 5 秒重新检查。任务的 `activeDeadlineSeconds: 420` 覆盖依赖等待、任务执行和 Job 重试，现有 `backoffLimit: 1` 不变。
+
+`concurrencyPolicy: Forbid` 继续生效。实例对账任务等待时，每分钟的新调度可能被跳过，避免任务积压并并发对账。日志会输出“正在等待 MySQL”“MySQL 已就绪”“依赖等待超时：Kubernetes API 不可用”等信息，失败时附安全的错误类型或 Kubernetes 状态码。
+
+部署时需重建前后端镜像并由运维人员自行选择标签，更新后端和前端 Deployment 以及两个 CronJob 的镜像引用。重新应用后端 ConfigMap、两个 CronJob 和两个 Deployment，滚动更新后端和前端。镜像标签及现有迁移 Job 保持由部署人员管理。
+
+在测试环境可先使用 `kubectl get cronjob -n niu-service` 检查两个 CronJob 的配置和镜像，随后通过 `kubectl create job -n niu-service --from=cronjob/mini-paas-instance-reconciler <测试任务名>` 和对应的 `mini-paas-agent-recovery` 创建一次性测试任务，使用 `kubectl logs -n niu-service job/<测试任务名>` 检查依赖就绪日志及任务结果。分别验证 PostgreSQL 启动延迟后无需重启后端即可恢复工具状态，并在管理员助手监控页刷新确认。故障和超时验证应在隔离环境进行。

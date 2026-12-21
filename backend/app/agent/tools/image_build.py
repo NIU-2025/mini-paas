@@ -28,7 +28,7 @@ def get_logs(db, user, args):
             'log_tail': '\n'.join((task.log_tail or '').splitlines()[-args.tail_lines:])[-6000:]}
 
 
-def register(registry, empty_schema, write_handler, enable_writes):
+def register(registry, empty_schema, write_handler, enable_writes, *, enabled=True):
     admin = frozenset({'admin'})
     for name, description, schema, handler in [
         ('list_image_build_capabilities', '查询平台镜像构建能力和可用版本', empty_schema,
@@ -36,7 +36,7 @@ def register(registry, empty_schema, write_handler, enable_writes):
         ('get_image_build_status', '查询构建任务状态、登记结果和扫描摘要', TaskInput, get_status),
         ('get_image_build_logs', '查询构建任务的脱敏日志', LogInput, get_logs),
     ]:
-        registry.register(Tool(name, description, schema, handler, admin, resource_scope='platform'))
+        registry.register(Tool(name, description, schema, handler, admin, resource_scope='platform', enabled=enabled))
     registry.register(Tool('prepare_image_build', '预览开发镜像 BuildSpec 并请求管理员确认构建',
-        BuildSpec, write_handler, admin, resource_scope='platform', enabled=enable_writes,
+        BuildSpec, write_handler, admin, resource_scope='platform', enabled=enable_writes and enabled,
         risk_level='write', requires_approval=True))

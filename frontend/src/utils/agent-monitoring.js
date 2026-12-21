@@ -57,3 +57,10 @@ export function traceCost(observation, formatCost) {
   const result = formatCost(observation.totalCost)
   return result === '未知' ? '暂不可用' : result
 }
+
+
+export async function loadToolCatalog(fetchTools) {
+  const data = await fetchTools()
+  if (!Array.isArray(data)) throw new Error('Invalid tool response')
+  return data
+}

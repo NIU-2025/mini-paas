@@ -42,11 +42,15 @@ def _recover_agent_runs():
         recover_stale_runs(db, settings.agent_run_timeout_seconds)
 
 
-async def _plan_recovery_loop(saver):
+async def _plan_recovery_loop(app):
     from app.agent.plan_scheduler import pending_plans
     from app.agent.recovery import expire_approvals, terminate_stale_preparations, resume_run
     while True:
         try:
+            saver = app.state.checkpointer
+            if saver is None:
+                await asyncio.sleep(settings.checkpoint_retry_interval_seconds)
+                continue
             await asyncio.to_thread(expire_approvals)
             await asyncio.to_thread(terminate_stale_preparations)
             for run_id in await asyncio.to_thread(pending_plans):
@@ -68,18 +72,64 @@ async def _agent_recovery_loop():
         await asyncio.sleep(60)
 
 
+async def _checkpoint_manager(app):
+    from app.agent.checkpoints import checkpoint_pool, check_checkpoint
+    context = None
+    saver = None
+    plans = None
+    last_status = None
+    if not settings.checkpoint_db_password:
+        app.state.checkpoint_status = 'disabled'
+        logger.info('Checkpoint disabled: configuration missing')
+        return
+    try:
+        while True:
+            if saver is None:
+                app.state.checkpoint_status = 'connecting'
+                try:
+                    candidate = checkpoint_pool()
+                    saver = await candidate.__aenter__()
+                    context = candidate
+                except Exception as error:
+                    app.state.checkpoint_status = 'unavailable'
+                    if last_status != 'unavailable':
+                        logger.warning('Checkpoint unavailable: %s', type(error).__name__)
+                    last_status = 'unavailable'
+                    await asyncio.sleep(settings.checkpoint_retry_interval_seconds)
+                    continue
+            try:
+                async with asyncio.timeout(settings.checkpoint_db_connect_timeout_seconds):
+                    await check_checkpoint(saver)
+            except Exception as error:
+                app.state.checkpointer = None
+                app.state.checkpoint_status = 'unavailable'
+                if last_status != 'unavailable':
+                    logger.warning('Checkpoint check failed: %s', type(error).__name__)
+                last_status = 'unavailable'
+            else:
+                app.state.checkpointer = saver
+                app.state.checkpoint_status = 'available'
+                if last_status != 'available':
+                    logger.info('Checkpoint available: connection and migration version verified')
+                last_status = 'available'
+                if plans is None:
+                    plans = asyncio.create_task(_plan_recovery_loop(app))
+            await asyncio.sleep(settings.checkpoint_retry_interval_seconds)
+    finally:
+        app.state.checkpointer = None
+        if plans:
+            plans.cancel()
+            with suppress(asyncio.CancelledError):
+                await plans
+        if context:
+            await context.__aexit__(None, None, None)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    from app.agent.checkpoints import checkpoint_pool
     app.state.checkpointer = None
-    checkpoint_context = None
-    if settings.checkpoint_db_password:
-        try:
-            checkpoint_context = checkpoint_pool()
-            app.state.checkpointer = await checkpoint_context.__aenter__()
-        except Exception as error:
-            checkpoint_context = None
-            logger.warning('Checkpoint unavailable: %s', type(error).__name__)
+    app.state.checkpoint_status = 'connecting' if settings.checkpoint_db_password else 'disabled'
+    checkpoint_task = asyncio.create_task(_checkpoint_manager(app))
     logger.info('正在检查 MySQL 连接：%s:%s/%s，用户=%s',
                 settings.db_host, settings.db_port, settings.db_name, settings.db_user)
     try:
@@ -90,7 +140,6 @@ async def lifespan(app: FastAPI):
         log_database_error(error)
         logger.warning('应用继续启动；数据库恢复后就绪检查会自动重试')
     recovery = asyncio.create_task(_agent_recovery_loop())
-    plans = asyncio.create_task(_plan_recovery_loop(app.state.checkpointer)) if app.state.checkpointer else None
     if settings.image_build_enabled:
         from app.services.image_build_reconciler import worker
         builds = asyncio.create_task(worker())
@@ -101,15 +150,12 @@ async def lifespan(app: FastAPI):
             builds.cancel()
             with suppress(asyncio.CancelledError):
                 await builds
-        if plans:
-            plans.cancel()
-            with suppress(asyncio.CancelledError):
-                await plans
+        checkpoint_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await checkpoint_task
         recovery.cancel()
         with suppress(asyncio.CancelledError):
             await recovery
-        if checkpoint_context:
-            await checkpoint_context.__aexit__(None, None, None)
 
 
 app = FastAPI(title='Mini-PaaS', lifespan=lifespan)

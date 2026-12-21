@@ -11,7 +11,7 @@ spec:
   jobTemplate: 
     spec:
       backoffLimit: 1 # 任务失败后最多重试 1 次
-      activeDeadlineSeconds: 180 # 任务最多运行 180 秒，超过时间则被终止
+      activeDeadlineSeconds: 420 # 覆盖依赖等待、执行和重试总时间
       template:
         metadata:
           labels: {app: agent-recovery}
@@ -21,8 +21,8 @@ spec:
           imagePullSecrets: [{name: registry-credentials}]
           containers:
             - name: agent-recovery
-              image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.3.1
-              command: ['python', '-m', 'app.cli', 'recover-agent-runs']
+              image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.3.2
+              command: ['python', '-m', 'app.dependency_wait', 'recover-agent-runs']
               envFrom:
                 - configMapRef: {name: backend-config}
                 - secretRef: {name: backend-db-secret}

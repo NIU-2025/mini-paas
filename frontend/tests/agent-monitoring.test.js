@@ -92,3 +92,16 @@ test('only known generation costs are converted', () => {
   assert.equal(traceCost({ type: 'GENERATION', totalCost: 1 }, formatCost), '¥6.67')
   assert.equal(traceCost({ type: 'other', totalCost: 1 }, formatCost), '-')
 })
+
+
+test('tool catalog accepts an array and distinguishes request failure', async () => {
+  const { loadToolCatalog } = await import('../src/utils/agent-monitoring.js')
+  const tools = [{ name: 'plan_instance_operations', enabled: false, reason: '检查点配置缺失' }]
+  assert.deepEqual(await loadToolCatalog(async () => tools), tools)
+  await assert.rejects(loadToolCatalog(async () => { throw new Error('unavailable') }))
+  await assert.rejects(loadToolCatalog(async () => ({ items: tools })))
+  const view = readFileSync(new URL('../src/views/admin/AgentMonitoringView.vue', import.meta.url), 'utf8')
+  assert.match(view, /v-if="toolsError"/)
+  assert.match(view, /v-loading="toolsLoading"/)
+  assert.match(view, /row.enabled/)
+})
