@@ -21,7 +21,7 @@ async function submit() {
 }
 </script>
 <template>
-  <AuthLayout title="欢迎登录" description="登录 Mini-PaaS 管理控制台">
+  <AuthLayout title="欢迎回来" description="登录 Mini-PaaS，继续管理你的云工作空间。">
     <el-form label-position="top" @submit.prevent="submit">
       <el-form-item label="用户名或邮箱" :error="errors.account">
         <el-input v-model="form.account" placeholder="请输入用户名或邮箱" autocomplete="username" @input="errors.account = ''" />
@@ -30,7 +30,7 @@ async function submit() {
         <el-input v-model="form.password" type="password" show-password placeholder="请输入密码" autocomplete="current-password" @input="errors.password = ''" @keyup.enter="submit" />
       </el-form-item>
       <router-link class="forgot-link" to="/forgot-password">忘记密码？</router-link>
-      <el-button class="auth-submit" type="primary" :loading="busy" @click="submit">登录</el-button>
+      <el-button class="auth-submit" type="primary" :loading="busy" @click="submit">登录控制台 <span aria-hidden="true">→</span></el-button>
     </el-form>
     <p class="form-foot">还没有账号？ <router-link to="/register">立即注册</router-link></p>
   </AuthLayout>

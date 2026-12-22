@@ -61,6 +61,7 @@ async function submit() {
 
 <template>
   <el-form label-position="top" :disabled="busy" @submit.prevent="submit" @input="issue = null" @change="issue = null">
+    <div class="build-step"><b>01</b><div><strong>基础镜像</strong><p>选择基础环境并填写构建后展示的信息。</p></div></div>
     <el-form-item label="展示名称"><el-input v-model="form.display" placeholder="留空时自动生成" maxlength="100" /></el-form-item>
     <div class="pair">
       <el-form-item label="基础镜像">
@@ -74,6 +75,7 @@ async function submit() {
         </el-select>
       </el-form-item>
     </div>
+    <div class="build-step"><b>02</b><div><strong>运行环境与依赖</strong><p>选择系统包、语言运行时和应用依赖。</p></div></div>
     <el-form-item label="系统依赖">
       <el-select v-model="form.system" multiple filterable allow-create default-first-option placeholder="选择或输入包名，按回车添加">
         <el-option v-for="item in ['git','curl','vim','wget','build-essential']" :key="item" :value="item" />
@@ -93,6 +95,7 @@ async function submit() {
                    :placeholder="runtime === 'python' ? '例如 fastapi 或 fastapi==0.115.12，按回车添加' : '例如 vite 或 vite@6.3.5，按回车添加'" />
       </el-form-item>
     </div>
+    <div class="build-step"><b>03</b><div><strong>构建配置与预览</strong><p>提交后查看解析后的方案，并按现有流程确认。</p></div></div>
     <el-collapse v-model="expanded">
       <el-collapse-item name="advanced" title="高级设置 · 自定义 Shell 与镜像说明">
         <el-input v-model="form.description" placeholder="镜像说明" maxlength="500" />
@@ -120,6 +123,10 @@ async function submit() {
 
 <style scoped>
 .pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: var(--panel-gap); }
+.build-step { display:flex; gap:12px; align-items:flex-start; margin:18px 0; }
+.build-step b { display:grid; place-items:center; flex:none; width:32px; height:32px; border-radius:9px; color:var(--primary); background:var(--primary-soft); font-size:12px; }
+.build-step strong { color:var(--text-primary); }
+.build-step p { margin:4px 0 0; color:var(--text-secondary); font-size:12px; }
 .version { margin-left: 12px; flex: 1; }
 section { display: grid; gap: 10px; margin-bottom: 12px; }
 .el-alert, .el-collapse { margin-bottom: var(--panel-gap); }

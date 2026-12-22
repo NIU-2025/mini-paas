@@ -15,6 +15,18 @@ const runStatuses = {
 export const traceName = name => Object.hasOwn(traceNames, name) ? traceNames[name] : '其他处理步骤'
 export const traceType = type => Object.hasOwn(traceTypes, type) ? traceTypes[type] : '其他类型'
 export const runStatus = status => Object.hasOwn(runStatuses, status) ? runStatuses[status] : '未知状态'
+
+const toneGroups = [
+  ['success', ['succeeded', 'success', 'available', 'enabled', 'active', 'granted', 'allowed', 'completed']],
+  ['danger', ['failed', 'error', 'denied', 'disabled', 'unavailable', 'rejected']],
+  ['warning', ['partial', 'warning', 'pending', 'preparing_approval', 'awaiting_approval', 'resume_pending', 'waiting_external']],
+  ['info', ['queued', 'running', 'processing', 'interrupted', 'cancelled']],
+]
+export function statusTone(value) {
+  for (const [tone, values] of toneGroups) if (values.includes(value)) return tone
+  return 'info'
+}
+
 export const runPageSize = 10
 export const runSequence = (total, page, index) => `第 ${total - ((page - 1) * runPageSize + index)} 次`
 export const formatTokens = value => Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString('zh-CN') : '暂不可用'
@@ -58,6 +70,12 @@ export function traceCost(observation, formatCost) {
   return result === '未知' ? '暂不可用' : result
 }
 
+
+export function filterToolsByRisk(tools, risk) {
+  if (risk === 'write') return tools.filter(tool => tool.risk_level === 'write')
+  if (risk === 'read') return tools.filter(tool => tool.risk_level !== 'write')
+  return tools
+}
 
 export async function loadToolCatalog(fetchTools) {
   const data = await fetchTools()

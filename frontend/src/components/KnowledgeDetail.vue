@@ -5,6 +5,7 @@ import { useUserStore } from '../stores/user'
 import { safeReport } from '../utils/reportPreview'
 import * as api from '../api/knowledge'
 import { labels, message, locator, newChunkState } from '../utils/knowledge'
+import { formatRunTime } from '../utils/agent-monitoring'
 
 const props = defineProps({ id: Number, job: Object, initialVersion: Number, manage: Boolean })
 const emit = defineEmits(['close','track'])
@@ -25,18 +26,21 @@ watch(() => version.value, async id => {
     if (id === version.value) report.value = safeReport(data)
   } catch { ElMessage.warning('暂时无法预览，请下载原件查看') }
 }, { flush:'post' })
-const doc = ref(null), history = ref([]), parts = ref(newChunkState())
+const doc = ref(null), history = ref([]), parts = ref(newChunkState()), loading = ref(false), loadError = ref(false)
 const selected = computed(() => history.value.find(v => v.id === version.value))
 const pages = computed(() => Object.values(selected.value?.processing_metadata?.ocr_pages || {}))
 let serial = 0
 async function refresh() {
+  loading.value = true
   try {
     const [info, versions] = await Promise.all([api.detail(props.id), api.versions(props.id)])
     doc.value = info.data
     history.value = versions.data
+    loadError.value = false
     version.value ??= props.initialVersion || info.data.current_version_id || versions.data[0]?.id
     await loadChunks()
-  } catch (error) { ElMessage.error(message(error)) }
+  } catch (error) { loadError.value = true; ElMessage.error(message(error)) }
+  finally { loading.value = false }
 }
 async function loadChunks() {
   const request = ++serial
@@ -57,10 +61,10 @@ onMounted(refresh)
 
 <template>
   <el-drawer :model-value="true" size="min(96vw, 790px)" title="文档详情" @closed="emit('close')">
+    <el-skeleton v-if="loading && !doc" :rows="6" animated />
+    <el-alert v-if="loadError" :title="doc ? '详情刷新失败，当前显示上次获取的数据' : '文档详情加载失败'" type="error" :closable="false"><el-button text @click="refresh">重试</el-button></el-alert>
     <template v-if="doc">
-      <h2>{{ doc.title }}</h2>
-      <p>{{ doc.description || '暂无说明' }}</p>
-      <p>当前生效版本 {{ doc.current_version ? 'V' + doc.current_version : '暂无' }} · {{ doc.chunk_count }} 个分块</p>
+      <div class="document-summary"><div><span class="summary-label">文档</span><h2>{{ doc.title }}</h2><p>{{ doc.description || '暂无说明' }}</p></div><div class="summary-meta"><span>当前生效版本 <b>{{ doc.current_version ? 'V' + doc.current_version : '暂无' }}</b></span><span>文档分块 <b>{{ doc.chunk_count ?? '暂无' }}</b></span></div></div>
       <el-alert v-if="doc.job?.error_message" type="warning" :closable="false" :title="doc.job.error_message" />
       <h3>版本记录</h3>
       <el-table :data="history" max-height="300">
@@ -70,18 +74,20 @@ onMounted(refresh)
         <el-table-column label="分块" prop="chunk_count" width="75" />
         <el-table-column label="操作" min-width="220">
           <template #default="{ row }">
+            <div class="table-actions">
             <el-button link type="primary" @click="version = row.id">{{ version === row.id ? '已选中' : '选择' }}</el-button>
             <el-button link type="primary" @click="download(row)">下载原件</el-button>
             <template v-if="manage && row.status === 'superseded' && doc.status !== 'processing'">
               <el-button v-if="admin || doc.source_type === 'upload'" link type="primary" @click="act(row,'restore')">回滚</el-button>
               <el-button v-if="admin" link type="danger" @click="act(row,'prune')">清理索引</el-button>
             </template>
+            </div>
           </template>
         </el-table-column>
       </el-table>
       <template v-if="selected">
         <h3>V{{ selected.version_number }} · {{ selected.original_filename }}</h3>
-        <p>{{ (selected.file_size / 1024).toFixed(1) }} KiB · {{ new Date(selected.created_at + 'Z').toLocaleString('zh-CN') }}</p>
+        <p>{{ selected.file_size == null ? '文件大小未知' : (selected.file_size / 1024).toFixed(1) + ' KiB' }} · {{ formatRunTime(selected.created_at) }}</p>
         <template v-if="doc.source_type === 'report'">
           <p>{{ doc.period_start }} 至 {{ doc.period_end }}（不含） · 覆盖 {{ selected.quality?.covered }}/{{ selected.quality?.days }} 天</p>
           <el-alert v-if="selected.generation_reason" type="warning" :title="selected.generation_reason" :closable="false"/>
@@ -109,6 +115,12 @@ onMounted(refresh)
 </template>
 <style scoped>
 .preview { overflow:auto }
+.document-summary { padding:18px; border:1px solid var(--border); border-radius:10px; background:var(--surface-muted); }
+.document-summary h2 { margin:6px 0; }
+.document-summary p { margin:6px 0 0; }
+.summary-label { color:var(--primary); font-size:12px; font-weight:600; }
+.summary-meta { display:flex; flex-wrap:wrap; gap:10px 24px; margin-top:16px; color:var(--text-secondary); font-size:12px; }
+.summary-meta b { color:var(--text-primary); }
 .preview :deep(td),.preview :deep(th) { padding:7px; border:1px solid var(--el-border-color) }
 h2,h3,article { overflow-wrap:anywhere }
 h3 { margin:24px 0 12px }

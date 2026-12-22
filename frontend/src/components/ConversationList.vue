@@ -9,6 +9,7 @@ defineEmits(['create', 'select', 'rename', 'remove'])
 
 <template>
   <div class="conversations">
+    <div class="history-heading"><div><strong>会话</strong><small>选择或管理历史对话</small></div><span>{{ conversations.length }}</span></div>
     <el-button type="primary" :disabled="disabled" @click="$emit('create')">新建对话</el-button>
     <div class="conversation-list">
       <p v-if="!conversations.length" class="empty-hint">暂无历史对话</p>
@@ -40,6 +41,11 @@ defineEmits(['create', 'select', 'rename', 'remove'])
   min-height: 0;
 }
 .conversations > .el-button { flex: none; height: 36px; }
+.history-heading { display: flex; align-items: center; justify-content: space-between; padding: 3px 2px; }
+.history-heading strong, .history-heading small { display: block; }
+.history-heading strong { font-size: 15px; color: var(--text-primary); }
+.history-heading small { margin-top: 5px; font-size: 12px; color: var(--text-secondary); }
+.history-heading > span { padding: 3px 8px; border-radius: 8px; color: var(--text-secondary); background: var(--surface-muted); font-size: 12px; }
 .conversation-list { overflow-y: auto; overscroll-behavior: contain; }
 .empty-hint { font-size: 13px; padding: 12px; }
 .conversation {

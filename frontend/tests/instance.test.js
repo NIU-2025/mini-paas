@@ -1,6 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { validInstanceName, instancePayload, validResourceSize } from '../src/utils/instances.js'
+import { instanceOperationUncertain, validInstanceName, instancePayload, validResourceSize } from '../src/utils/instances.js'
+
+test('network failures and service unavailability leave the operation outcome uncertain', () => {
+  assert.equal(instanceOperationUncertain({}), true)
+  assert.equal(instanceOperationUncertain({ response: { status: 503 } }), true)
+  assert.equal(instanceOperationUncertain({ response: { status: 409 } }), false)
+  assert.equal(instanceOperationUncertain({ response: { status: 422 } }), false)
+})
 
 test('instance name uses bounded DNS label format', () => {
   for (const name of ['', 'UPPER', '-a', 'a-', 'a'.repeat(41)]) assert.equal(validInstanceName(name), false)

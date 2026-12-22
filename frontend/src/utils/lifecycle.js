@@ -24,3 +24,9 @@ export function instancePresentation(row) {
   if (row.pod_phase === 'Pending') return { text, tone: 'warning', category: null }
   return { text, tone: 'neutral', category: null }
 }
+
+export const instanceFilter = value => ['running', 'stopped', 'error'].includes(value) ? value : 'all'
+export const filterInstances = (rows, value) => {
+  const category = instanceFilter(value)
+  return category === 'all' ? rows : rows.filter(row => instancePresentation(row).category === category)
+}

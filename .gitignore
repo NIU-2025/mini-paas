@@ -2,6 +2,7 @@
 .venv/
 node_modules/
 dist/
+dist-verify/
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -10,3 +11,5 @@ ex-file/
 deploy/kubernetes/secret.yaml
 docs/
 *.sql
+.workbuddy/*
+.ruff_cache/*

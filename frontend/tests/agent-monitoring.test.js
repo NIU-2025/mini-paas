@@ -6,7 +6,7 @@ import { renderToString } from 'vue/server-renderer'
 import { parse } from 'vue/compiler-sfc'
 import api from '../src/api/client.js'
 import { monitoringApi } from '../src/api/agent.js'
-import { formatRunTime, formatSeconds, formatTokens, loadRunPage, runCost, runPageSize, runSequence, runStatus, traceCost, traceName, traceType } from '../src/utils/agent-monitoring.js'
+import { filterToolsByRisk, formatRunTime, formatSeconds, formatTokens, loadRunPage, runCost, runPageSize, runSequence, runStatus, statusTone, traceCost, traceName, traceType } from '../src/utils/agent-monitoring.js'
 
 test('trace names and types use Chinese fallbacks', () => {
   assert.deepEqual(['agent_run', 'load_context', 'model_call', 'tool_dispatch', 'other'].map(traceName),
@@ -60,7 +60,10 @@ test('shared monitoring template shows audit sections and username only to admin
       template,
       setup: () => ({
         admin, metrics: { runs: 42, langfuse_status: 'available' }, formatCost: () => '¥0',
-        operationFilters: {}, filters: {}, executions: [], operationAudits: [], runPageSize, formatSeconds,
+        operationFilters: {}, filters: {}, executions: [], operationAudits: [],
+        tools: [], toolFilters: { risk: 'all' }, toolPage: 1, pagedTools: [], filteredTools: [],
+        readToolCount: 0, writeToolCount: 0, riskOptions: [],
+        operationTotal: 0, executionTotal: 0, statusTone, runPageSize, formatSeconds,
       }),
     })
     // Render the page without mounting browser-only Element Plus widgets.
@@ -71,7 +74,7 @@ test('shared monitoring template shows audit sections and username only to admin
     }
     const html = await renderToString(app)
     for (const text of ['最近运行', '总 Token', '成本', '链路详情']) assert.ok(html.includes(text))
-    for (const text of ['请求数', '用户名', '业务操作审计', '工具审计', '已注册工具']) assert.equal(html.includes(text), admin)
+    for (const text of ['请求数', '用户名', '业务操作审计', '工具审计', '工具状态']) assert.equal(html.includes(text), admin)
   }
 })
 
@@ -104,4 +107,32 @@ test('tool catalog accepts an array and distinguishes request failure', async ()
   assert.match(view, /v-if="toolsError"/)
   assert.match(view, /v-loading="toolsLoading"/)
   assert.match(view, /row.enabled/)
+})
+
+test('status tones and risk filters drive the new table tags', () => {
+  assert.deepEqual(['succeeded', 'failed', 'partial', 'running', 'other'].map(statusTone),
+    ['success', 'danger', 'warning', 'info', 'info'])
+  const tools = [{ name: 'a', risk_level: 'read' }, { name: 'b', risk_level: 'write' }]
+  assert.deepEqual(filterToolsByRisk(tools, 'all').map(t => t.name), ['a', 'b'])
+  assert.deepEqual(filterToolsByRisk(tools, 'read').map(t => t.name), ['a'])
+  assert.deepEqual(filterToolsByRisk(tools, 'write').map(t => t.name), ['b'])
+})
+
+test('monitoring tables paginate at ten rows and dialogs open centered', () => {
+  const view = readFileSync(new URL('../src/views/admin/AgentMonitoringView.vue', import.meta.url), 'utf8')
+  assert.match(view, /page_size: runPageSize/)
+  assert.match(view, /v-model:current-page="toolPage"/)
+  assert.match(view, /v-model:current-page="operationFilters\.page"/)
+  assert.match(view, /v-model:current-page="filters\.page"/)
+  assert.match(view, /toolFilters\.risk/)
+  assert.match(view, /align-center append-to-body title="链路详情"/)
+  const theme = readFileSync(new URL('../src/styles/theme.css', import.meta.url), 'utf8')
+  assert.match(theme, /\.el-overlay-dialog \{ display: flex; align-items: center; justify-content: center; \}/)
+  assert.doesNotMatch(theme, /margin: 16px auto !important/)
+  assert.match(theme, /\.table-actions \.el-button\.is-link/)
+})
+
+test('admin audit endpoints expose a total for real pagination', () => {
+  const source = readFileSync(new URL('../../backend/app/api/admin_agent.py', import.meta.url), 'utf8')
+  assert.equal((source.match(/'total': total/g) || []).length, 2)
 })

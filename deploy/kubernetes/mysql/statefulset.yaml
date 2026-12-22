@@ -35,11 +35,11 @@ spec:
             periodSeconds: 10
           livenessProbe:
             exec: {command: [sh, -c, 'mysqladmin ping -h 127.0.0.1 -u root -p"$MYSQL_ROOT_PASSWORD" --silent']}
-            periodSeconds: 20
-            failureThreshold: 3
+            periodSeconds: 20 # 每 20 秒执行一次健康检查 
+            failureThreshold: 15 # 如果连续 15 次检查失败，则认为容器不健康
           resources:
-            requests: {cpu: 250m, memory: 512Mi}
-            limits: {cpu: '1', memory: 1Gi}
+            requests: {cpu: 250m, memory: 512Mi} # 请求的资源量，确保 Pod 至少有这些资源可用
+            limits: {cpu: '1', memory: 1Gi} # 限制的资源量，确保 Pod 不会使用超过这些资源
   volumeClaimTemplates:
     - metadata: {name: mysql-data}
       spec:
