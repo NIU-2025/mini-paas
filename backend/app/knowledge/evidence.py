@@ -1,6 +1,7 @@
 import json
+import logging
 
-from app.core.config import settings
+from app.core.token_budget import count_text
 
 
 def size(value):
@@ -8,31 +9,20 @@ def size(value):
 
 
 def pack(data, offset, byte_limit, token_limit):
-    import tiktoken
-    tokenizer = tiktoken.get_encoding(settings.knowledge_tokenizer)
     result = {**data, 'hits': []}
 
     def fits(hit):
         encoded = json.dumps({**result, 'hits': [*result['hits'], hit]}, ensure_ascii=False, default=str)
-        return len(encoded.encode()) <= byte_limit and len(tokenizer.encode_ordinary(encoded)) <= token_limit
+        return len(encoded.encode()) <= byte_limit and count_text(encoded) <= token_limit
 
     for item in data['hits']:
         hit = dict(item, source_id='K' + str(offset + len(result['hits']) + 1))
         if not fits(hit):
-            text = hit['content']
-            hit['truncated'] = True
-            left, right = 0, len(text)
-            while left < right:
-                mid = (left + right + 1)//2
-                if fits(dict(hit, content=text[:mid])):
-                    left = mid
-                else:
-                    right = mid-1
-            if left < 24:
-                break
-            prefix = text[:left]
-            hit['content'] = prefix.rsplit('\n', 1)[0] if '\n' in prefix[24:] else prefix
+            continue
         result['hits'].append(hit)
+    dropped = len(data['hits']) - len(result['hits'])
+    if dropped:
+        logging.getLogger('uvicorn.error').info('internal_token_budget scene=evidence_pack removed=%s reason=token_or_byte_limit', dropped)
     if data['hits'] and not result['hits']:
         return dict(status='unavailable', warnings=['上下文预算不足'], hits=[])
     return result

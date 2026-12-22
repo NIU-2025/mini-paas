@@ -1,4 +1,5 @@
 import json
+from app.core.token_budget import count_object
 
 
 def partition_history(messages, summary_until, recent_turns):
@@ -14,7 +15,7 @@ def partition_history(messages, summary_until, recent_turns):
     return old, recent
 
 
-def summary_batch(messages, byte_budget):
+def summary_batch(messages, token_budget):
     groups = []
     for item in messages:
         if item.role == 'user' or not groups:
@@ -23,14 +24,13 @@ def summary_batch(messages, byte_budget):
     selected = []
     for group in groups:
         candidate = selected + group
-        encoded = json.dumps([{'role': item.role, 'content': item.content} for item in candidate], ensure_ascii=False).encode('utf-8')
-        if len(encoded) > byte_budget:
+        if count_object([{'role': item.role, 'content': item.content} for item in candidate]) > token_budget:
             break
         selected = candidate
     return selected
 
 
-def clip_history(history, byte_budget):
+def clip_history(history, token_budget):
     groups = []
     for role, content in history:
         if role == 'user' or not groups:
@@ -38,9 +38,8 @@ def clip_history(history, byte_budget):
         groups[-1].append((role, content))
     selected = []
     for group in reversed(groups):
-        size = sum(len(content.encode('utf-8')) for _, content in group)
-        if size > byte_budget:
+        candidate = group + selected
+        if selected and count_object(candidate) > token_budget:
             break
-        selected = group + selected
-        byte_budget -= size
+        selected = candidate
     return selected

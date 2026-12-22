@@ -4,7 +4,8 @@ from unittest.mock import MagicMock, patch
 
 from pydantic import BaseModel, ConfigDict
 from app.agent.tools.registry import Tool, ToolRegistry
-from app.agent.tools.dispatcher import bounded_result, dispatch
+from app.agent.tools.dispatcher import bounded_token_result, dispatch
+from app.core.token_budget import BudgetError
 from app.agent.tools.platform import InstanceInput, NamespaceInput, _redact, build_registry, get_instance_detail, get_namespace_detail, list_available_images, get_instance_options
 
 
@@ -103,10 +104,9 @@ class AgentToolTests(unittest.TestCase):
         result = dispatch(self.registry, self.db, self.user, 'run-1', 'conversation-1', 'call-1', 'admin_only', {})
         self.assertEqual(result['error']['code'], 'TOOL_TIMEOUT')
 
-    def test_large_tool_result_is_truncated(self):
-        result = bounded_result({'ok': True, 'data': 'A' * 10000}, 100)
-        self.assertTrue(result['data']['truncated'])
-        self.assertLessEqual(len(result['data']['preview'].encode('utf-8')), 100)
+    def test_large_scalar_result_is_not_silently_corrupted(self):
+        with self.assertRaises(BudgetError):
+            bounded_token_result({'ok': True, 'data': 'A' * 10000}, 100)
 
     def test_json_and_bearer_secrets_are_redacted_from_logs(self):
         result = _redact('{"password":"secret-value", "api_key": "abc123"} Authorization: Bearer example.token')

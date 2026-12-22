@@ -6,17 +6,55 @@ from sqlalchemy import update
 from app.models.agent import AgentToolExecution
 from app.agent.tools.executor import execute
 from app.agent.tools.authorization import allowed_for_user
+from app.core.token_budget import BudgetError, count_object
 
 
 def _now():
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-def bounded_result(result, byte_budget):
-    data = json.dumps(result.get('data'), ensure_ascii=False, default=str).encode('utf-8')
-    if len(data) <= max(0, byte_budget):
+def tool_result_view(result):
+    """Use the same string conversion as graph ToolMessage serialization."""
+    try:
+        return json.loads(json.dumps(result, ensure_ascii=False, default=str, allow_nan=False))
+    except (TypeError, ValueError):
+        raise BudgetError('UNSUPPORTED_INPUT', '工具结果无法安全计量，请缩小查询范围。') from None
+
+
+def bounded_token_result(result, token_budget):
+    """Trim list details only; retain all non-list fields and result status."""
+    if count_object(result) <= token_budget:
         return result
-    return {**result, 'data': {'truncated': True, 'preview': data[:max(0, byte_budget)].decode('utf-8', errors='ignore')}}
+    data = result.get('data')
+    if isinstance(data, list):
+        fixed = {**result, 'data': {'items': [], 'truncated': True}}
+        items, key = data, 'items'
+    elif isinstance(data, dict):
+        keys = [key for key, value in data.items() if isinstance(value, list)]
+        if not keys:
+            raise BudgetError('TOOL_BUDGET_EXCEEDED', '工具结果过大且无法安全裁剪，请缩小查询范围。')
+        fixed = {**result, 'data': {**data, 'truncated': True}}
+        for key in keys:
+            fixed['data'][key] = []
+        if count_object(fixed) > token_budget:
+            raise BudgetError('TOOL_BUDGET_EXCEEDED', '工具结果的关键字段超过预算，请缩小查询范围。')
+        for key in keys:
+            for item in data[key]:
+                fixed['data'][key].append(item)
+                if count_object(fixed) > token_budget:
+                    fixed['data'][key].pop()
+                    break
+        return fixed
+    else:
+        raise BudgetError('TOOL_BUDGET_EXCEEDED', '工具结果过大且无法安全裁剪，请缩小查询范围。')
+    if count_object(fixed) > token_budget:
+        raise BudgetError('TOOL_BUDGET_EXCEEDED', '工具结果的关键字段超过预算，请缩小查询范围。')
+    for item in items:
+        fixed['data'][key].append(item)
+        if count_object(fixed) > token_budget:
+            fixed['data'][key].pop()
+            break
+    return fixed
 
 
 def dispatch(registry, db, user, run_id, conversation_id, tool_call_id, name, arguments, cancelled=None):

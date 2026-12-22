@@ -23,8 +23,9 @@ class SearchTests(unittest.TestCase):
                 RerankerClient.parse([dict(index=i, relevance_score=0) for i in invalid], 2)
         with self.assertRaises(ValueError):
             RerankerClient.parse([dict(index=0, relevance_score=float('nan'))], 1)
-        packed = pack({'hits': [dict(content='技术知识'*2000)]}, 3, 600, 400)
+        packed = pack({'hits': [dict(content='技术知识'*2000), dict(content='完整片段')]}, 3, 600, 400)
         self.assertEqual(packed['hits'][0]['source_id'], 'K4')
+        self.assertEqual(packed['hits'][0]['content'], '完整片段')
         self.assertLessEqual(size(packed), 600)
 
     def test_native_bm25_and_no_payload_text(self):

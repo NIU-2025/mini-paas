@@ -160,6 +160,18 @@ class Settings(BaseSettings):
     agent_memory_token_budget: int = 1000
     agent_tool_result_token_budget: int = 4000
     agent_context_token_budget: int = 16000
+    # Internal cl100k_base estimates, independent of provider usage/output limits.
+    internal_budget_input_tokens: int = Field(default=42800, gt=0, le=1000000)
+    internal_budget_safety_tokens: int = Field(default=1500, ge=0, le=1000000)
+    # Existing prompt modules can exceed 5,500 tokens before permission context.
+    internal_budget_system_tokens: int = Field(default=8000, gt=0, le=1000000)
+    internal_budget_user_tokens: int = Field(default=1500, gt=0, le=1000000)
+    internal_budget_summary_tokens: int = Field(default=3000, ge=0, le=1000000)
+    internal_budget_history_tokens: int = Field(default=10000, ge=0, le=1000000)
+    internal_budget_memory_tokens: int = Field(default=800, ge=0, le=1000000)
+    internal_budget_tools_tokens: int = Field(default=3000, ge=0, le=1000000)
+    internal_budget_tool_results_tokens: int = Field(default=8000, ge=0, le=1000000)
+    internal_budget_evidence_tokens: int = Field(default=15000, ge=0, le=1000000)
     langfuse_metrics_cache_ttl_seconds: int = 60
     langfuse_trace_cache_ttl_seconds: int = 60
 
@@ -176,6 +188,8 @@ class Settings(BaseSettings):
             raise ValueError('Chunk overlap must be smaller than chunk size')
         if self.knowledge_final_top_k > self.knowledge_fusion_top_k:
             raise ValueError('Final top K exceeds fusion top K')
+        if self.internal_budget_input_tokens <= self.internal_budget_safety_tokens:
+            raise ValueError('Internal input budget must exceed its safety margin')
         return self
 
     def database_url(self):
@@ -185,3 +199,13 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+# These old names were inconsistently interpreted as bytes or characters.
+# Never reinterpret them as internal tokens; one startup warning suffices.
+_legacy_budget_fields = {'agent_summary_token_budget', 'agent_memory_token_budget',
+                         'agent_tool_result_token_budget', 'agent_context_token_budget'}
+_configured_legacy = sorted(_legacy_budget_fields.intersection(settings.model_fields_set))
+if _configured_legacy:
+    import logging
+    logging.getLogger('uvicorn.error').warning(
+        'Deprecated agent budget settings ignored for internal token budgets: %s', ', '.join(_configured_legacy))

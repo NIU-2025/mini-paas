@@ -10,6 +10,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import settings as cfg
+from app.core.token_budget import BudgetError, prepare_messages
 from .periods import TITLES, USER_WEEK, MONTH, zone
 
 
@@ -59,19 +60,17 @@ def analyse(data):
         if not prompt.strip() or not cfg.llm_model or not cfg.llm_api_key or not cfg.llm_base_url:
             return metadata
         metadata['prompt_version'] = sha256(prompt.encode()).hexdigest()
-        facts = {}
-        for key, fact in data['facts'].items():
-            if len(facts) >= 80:
-                break
-            facts[key] = fact
+        facts = dict(data['facts'])
         body = {k: data[k] for k in ('report_type','period','quality')}
         body['facts'] = facts
         content = json.dumps(body, ensure_ascii=False)
-        if len(content.encode()) > 32000:
-            raise ValueError
+        if len(content.encode()) > 32000:  # Independent HTTP payload hard limit, in UTF-8 bytes.
+            raise BudgetError('REPORT_BYTES_EXCEEDED', '报告材料超过传输字节上限，分析暂不可用')
+        messages = [{'role':'system','content':prompt}, {'role':'user','content':content}]
+        prepare_messages(messages, {'response_format': {'type':'json_object'}}, scene='report_analysis')
         response = httpx.post((cfg.llm_base_url or 'https://api.openai.com/v1').rstrip('/')+'/chat/completions',
             headers={'Authorization': 'Bearer '+cfg.llm_api_key}, timeout=60, json={
-                'model': cfg.llm_model, 'messages': [{'role':'system','content':prompt}, {'role':'user','content':content}],
+                'model': cfg.llm_model, 'messages': messages,
                 'max_tokens': cfg.knowledge_report_max_output_tokens, 'response_format': {'type':'json_object'}})
         response.raise_for_status()
         payload = response.json()
@@ -79,6 +78,16 @@ def analyse(data):
                              if k in ('prompt_tokens','completion_tokens','total_tokens') and type(v) is int} or None
         metadata['analysis'] = validate(payload['choices'][0]['message']['content'], facts, data['report_type']==USER_WEEK)
         metadata.update(status='available', reason=None)
+    except httpx.HTTPStatusError as error:
+        try:
+            payload = error.response.json()
+            detail = payload.get('error') or {}
+            code = detail.get('code') if isinstance(detail, dict) else None
+        except Exception:
+            code = None
+        metadata['reason'] = '模型上下文超限，请联系管理员调低内部预算' if code == 'context_length_exceeded' else '模型服务暂不可用'
+    except BudgetError as error:
+        metadata['reason'] = error.public_message
     except (OSError, UnicodeError):
         metadata['reason'] = '缺少可用的报告 Prompt'
     except Exception:

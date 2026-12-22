@@ -102,7 +102,7 @@ class KnowledgeChat(unittest.IsolatedAsyncioTestCase):
             text, _, sources = await self.ask('解释 LangChain', '不应执行')
             self.assertIn('上限', text)
             self.assertFalse(sources)
-        with patch.object(settings, 'agent_context_token_budget', 64):
+        with patch.object(settings, 'internal_budget_evidence_tokens', 0):
             text, _, sources = await self.ask('总结这份文档', '编造的回答 [K1]')
             self.assertIn('暂不可用', text)
             self.assertFalse(sources)
@@ -201,6 +201,25 @@ class KnowledgeChat(unittest.IsolatedAsyncioTestCase):
                                               dict(content='二', doc_id=2, title='二')])
         answer, _, sources = await self.ask('总结上传文档', '一 [K1]', data=data)
         self.assertEqual([s['source_id'] for s in sources], ['K1'])
+
+    async def test_final_budget_removes_low_ranked_evidence_from_context_and_sources(self):
+        from app.core.token_budget import BudgetError, prepare_messages
+        data = dict(status='available', hits=[dict(content='依据一', doc_id=1, title='一'),
+                                              dict(content='依据二', doc_id=2, title='二')])
+        attempts = 0
+        def preflight(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise BudgetError('INPUT_BUDGET_EXCEEDED', 'too large')
+            return prepare_messages(*args, **kwargs)
+        with patch.object(chat, 'prepare_messages', side_effect=preflight):
+            text, seen, sources = await self.ask('总结上传文档', '依据一 [K1] [K2]\n', data=data)
+        self.assertGreaterEqual(attempts, 2)
+        self.assertNotIn('[K2]', text)
+        self.assertEqual([source['source_id'] for source in sources], ['K1'])
+        tool = next(message for message in seen[-1] if isinstance(message, ToolMessage) and message.name == 'search_knowledge')
+        self.assertEqual([hit['source_id'] for hit in json.loads(tool.content)['data']['hits']], ['K1'])
 
     def test_unsupported_answer_falls_back_to_actual_excerpt(self):
         text = grounded_answer('没有依据的结论 [K3]', 'document', 'available',

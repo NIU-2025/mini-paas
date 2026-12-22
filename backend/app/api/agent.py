@@ -18,6 +18,7 @@ from app.services.operation_service import operation_info
 from app.agent.runs import begin_run, ConversationNotFound, RunConflict, utcnow
 from app.agent.monitoring import run_page, trace_detail
 from app.core.config import settings
+from app.core.token_budget import BudgetError, count_text
 
 router = APIRouter(prefix='/agent')
 
@@ -163,8 +164,11 @@ async def chat(conversation_id: str, body: ChatRequest, request: Request, user: 
     message = body.message.strip()
     if not message:
         raise HTTPException(status_code=422, detail='消息不能为空')
-    if len(message.encode('utf-8')) > max(1, settings.agent_context_token_budget):
-        raise HTTPException(status_code=422, detail='消息过长')
+    try:
+        if count_text(message) > settings.internal_budget_user_tokens:
+            raise HTTPException(status_code=422, detail='问题超过内部输入预算，请缩短后重试')
+    except BudgetError as error:
+        raise HTTPException(status_code=422, detail=error.public_message) from None
     from app.agent.prompts.manager import load_prompt
     from app.agent.chat import event_stream, start_chat
     _, version = load_prompt()

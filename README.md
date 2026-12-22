@@ -642,6 +642,8 @@ Mini-PaaS 通过 Vue 3、FastAPI 和 Kubernetes 构建完整的容器实例管�
 
 ## RAG 检索配置
 
+Agent、RAG 和报告模型请求的内部 Token 预算、调用入口及旧配置迁移，见 [内部输入 Token 预算](backend/TOKEN_BUDGET.md)。内部计数不是模型供应商的计费 Token，部署时需按实际模型窗口调整。
+
 `KNOWLEDGE_DENSE_SCORE_THRESHOLD` 控制向量检索的 Cosine 相似度下限，范围为 0 到 1。 `KNOWLEDGE_BM25_SCORE_THRESHOLD` 控制 BM25 原始分数下限，范围为非负数。两者默认均为 0.75，分数尺度不同，应分别基于语料评估和调整。两个通道分别过滤，再按 RRF 融合。设置保存在 `backend/.env.example` 和 `deploy/kubernetes/knowledge/configmap.yaml`。
 
 检索评测使用 `backend/eval/knowledge/run.py`，集成评测要求隔离的评测数据库、文档目录和 Qdrant 集合。比较调整前后的 Recall、Precision 和误召回后再部署阈值。

@@ -4,6 +4,7 @@ from hashlib import sha256
 from sqlalchemy import or_, select
 from app.agent.runs import utcnow
 from app.models.agent import AgentMemory
+from app.core.token_budget import count_object
 
 
 _SENSITIVE = re.compile(r'(?i)password|passwd|secret|token|api[_ -]?key|密码|密钥|凭据|私钥|\bsk-[a-z0-9_-]+')
@@ -21,7 +22,7 @@ def explicit_memory(message):
 
 def select_relevant_memories(memories, question, token_budget):
     terms = set(re.findall(r'[\u4e00-\u9fff]|[a-z0-9]{3,}', question.lower()))
-    result, remaining = [], max(0, token_budget * 4)
+    result = []
     for memory in memories:
         if memory['status'] != 'active':
             continue
@@ -29,9 +30,8 @@ def select_relevant_memories(memories, question, token_budget):
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         if _SENSITIVE.search(text) or not terms.intersection(re.findall(r'[\u4e00-\u9fff]|[a-z0-9]{3,}', text.lower())):
             continue
-        if len(text) <= remaining:
+        if count_object(result + [text]) <= token_budget:
             result.append(text)
-            remaining -= len(text)
     return result
 
 

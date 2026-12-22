@@ -16,7 +16,7 @@ class ContextTests(unittest.TestCase):
                 SimpleNamespace(sequence_no=2, role='assistant', content='ok'),
                 SimpleNamespace(sequence_no=3, role='user', content='X' * 500),
                 SimpleNamespace(sequence_no=4, role='assistant', content='large')]
-        batch = summary_batch(rows, byte_budget=100)
+        batch = summary_batch(rows, token_budget=20)
         self.assertEqual([item.sequence_no for item in batch], [1, 2])
 
     def test_context_budget_keeps_latest_user_message(self):

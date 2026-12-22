@@ -14,7 +14,7 @@ class ObservedModelStreamTests(unittest.IsolatedAsyncioTestCase):
         chunks = [chunk async for chunk in ObservedModel(model, trace, 'model').astream([])]
         self.assertEqual([chunk.content for chunk in chunks], ['a', 'b'])
         generation = trace.start_generation.return_value
-        generation.update.assert_called_once_with(usage_details={'input': 5, 'output': 2})
+        generation.update.assert_any_call(usage_details={'input': 5, 'output': 2})
         generation.end.assert_called_once()
 
     async def test_exception_and_cancel_close_generation(self):

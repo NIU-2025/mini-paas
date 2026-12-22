@@ -9,6 +9,7 @@ from time import monotonic
 import httpx
 from langfuse import Langfuse
 from app.core.config import settings
+from app.core.token_budget import BudgetError, count_object, prepare_messages, request_payload
 
 logger = logging.getLogger('uvicorn.error')
 _client = None
@@ -50,10 +51,42 @@ class ObservedModel:
     def __init__(self, model, trace, model_name):
         self.model, self.trace, self.model_name = model, trace, model_name
 
+    def _prepare(self, messages, scene):
+        bound = getattr(self.model, 'kwargs', None)
+        options = {key: bound[key] for key in ('tools', 'tool_choice', 'functions', 'function_call', 'response_format')
+                   if isinstance(bound, dict) and key in bound}
+        try:
+            return prepare_messages(messages, options, scene=scene)
+        except BudgetError as error:
+            try:
+                estimated = count_object(request_payload(messages, options))
+            except BudgetError:
+                estimated = None
+            logger.warning('internal_token_budget rejected scene=%s code=%s before=%s input_limit=%s safety_margin=%s',
+                           scene, error.code, estimated, settings.internal_budget_input_tokens, settings.internal_budget_safety_tokens)
+            raise
+
+    @staticmethod
+    def _provider_error(error):
+        code = getattr(error, 'code', None)
+        body = getattr(error, 'body', None)
+        if not code and isinstance(body, dict):
+            nested = body.get('error')
+            code = body.get('code') or (nested.get('code') if isinstance(nested, dict) else None)
+        if code == 'context_length_exceeded':
+            raise BudgetError('PROVIDER_CONTEXT_EXCEEDED', '模型上下文超限，请缩短问题或联系管理员调低内部预算。') from None
+        raise error
+
     async def ainvoke(self, messages, *, generation_name='model_call'):
+        messages, stats = self._prepare(messages, 'agent' if generation_name == 'model_call' else generation_name)
         generation = _safe(self.trace.start_generation, name=generation_name, model=self.model_name) if self.trace else None
         try:
-            result = await self.model.ainvoke(messages)
+            if generation:
+                _safe(generation.update, metadata={'internal_budget': stats})
+            try:
+                result = await self.model.ainvoke(messages)
+            except Exception as error:
+                self._provider_error(error)
             if generation and result.usage_metadata:
                 usage = result.usage_metadata
                 _safe(generation.update, usage_details={'input': usage.get('input_tokens', 0),
@@ -63,10 +96,13 @@ class ObservedModel:
             if generation:
                 _safe(generation.end)
 
-    async def astream(self, messages):
+    async def astream(self, messages, *, generation_name='model_call'):
+        messages, stats = self._prepare(messages, 'agent' if generation_name == 'model_call' else generation_name)
         generation = _safe(self.trace.start_generation, name='model_call', model=self.model_name) if self.trace else None
         usage = {}
         try:
+            if generation:
+                _safe(generation.update, metadata={'internal_budget': stats})
             async with aclosing(self.model.astream(messages)) as stream:
                 async for chunk in stream:
                     for source, target in (('input_tokens', 'input'), ('output_tokens', 'output')):
@@ -74,6 +110,8 @@ class ObservedModel:
                         if value is not None:
                             usage[target] = usage.get(target, 0) + value
                     yield chunk
+        except Exception as error:
+            self._provider_error(error)
         finally:
             if generation:
                 if usage:
