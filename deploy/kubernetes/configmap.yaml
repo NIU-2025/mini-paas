@@ -27,8 +27,8 @@ data:
   AGENT_RUN_TIMEOUT_SECONDS: "120" # 最大运行时间（秒）
   AGENT_TOOL_TIMEOUT_SECONDS: "15" # 工具调用超时（秒）
   AGENT_RECENT_TURNS: "10" # 最近对话轮数
-  AGENT_SUMMARY_TOKEN_BUDGET: "2000" # 对话摘要的 Token 预算
-  AGENT_MEMORY_TOKEN_BUDGET: "1000" # 对话记忆的 Token 预算
+  AGENT_SUMMARY_TOKEN_BUDGET: "3000" # 对话摘要的 Token 预算
+  AGENT_MEMORY_TOKEN_BUDGET: "5000" # 对话记忆的 Token 预算
   AGENT_TOOL_RESULT_TOKEN_BUDGET: "8000" # 工具调用结果的 Token 预算
   AGENT_CONTEXT_TOKEN_BUDGET: "20000" # 对话上下文的 Token 预算
   LANGFUSE_METRICS_CACHE_TTL_SECONDS: "60" # Langfuse 指标缓存的 TTL（秒）
