@@ -47,7 +47,7 @@ def check(name, timeout):
 
 
 def _probe(name, timeout):
-    # Separate process makes even a stuck DNS resolver obey the remaining deadline.
+    # 独立进程让即使卡住的 DNS 解析器也遵守剩余截止时间.
     result = subprocess.run([sys.executable, '-m', 'app.dependency_wait', '--check', name, str(timeout)],
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                             timeout=timeout, check=False)
@@ -58,25 +58,33 @@ def wait_for(names, *, budget=120, interval=5, probe=_probe, clock=time.monotoni
     deadline = clock() + budget
     remaining = set(names)
     errors = {}
+    last_success = set()
+    checked = set()
     while True:
         remaining = set(names)
+        checked = set()
         for name in names:
             left = deadline - clock()
             if left <= 0:
                 break
             print(f'正在等待 {LABEL[name]}', flush=True)
+            checked.add(name)
+            limit = settings.dependency_kubernetes_probe_timeout_seconds if name == 'kubernetes' else 10.0
             try:
-                ok, reason = probe(name, min(5.0, left))
+                ok, reason = probe(name, min(limit, left))
             except subprocess.TimeoutExpired:
                 ok, reason = False, 'Timeout'
             except Exception as error:
                 ok, reason = False, type(error).__name__
             if ok and clock() <= deadline:
                 remaining.remove(name)
+                last_success.add(name)
+                errors.pop(name, None)
                 print(f'{LABEL[name]} 已就绪', flush=True)
             else:
                 # Only the child probe's fixed-format error category is accepted.
                 errors[name] = reason if reason and reason.replace('_', '').isalnum() and len(reason) <= 64 else 'Unavailable'
+                print(f'{LABEL[name]} 检查未通过（{errors[name]}）', flush=True)
         left = deadline - clock()
         if not remaining:
             return True
@@ -85,7 +93,17 @@ def wait_for(names, *, budget=120, interval=5, probe=_probe, clock=time.monotoni
         sleep(min(interval, left))
     for name in names:
         if name in remaining:
-            print(f'依赖等待超时：{LABEL[name]} 不可用（{errors.get(name, "Timeout")}）', flush=True)
+            if name not in checked:
+                detail = '本轮未检查'
+                if name in errors:
+                    detail += f'，上次检查未通过：{errors[name]}'
+                elif name in last_success:
+                    detail += '，之前检查成功'
+            else:
+                detail = f'本轮未确认：{errors.get(name, "Timeout")}'
+                if name in last_success:
+                    detail += '，之前检查成功'
+            print(f'依赖等待超时：{LABEL[name]} {detail}', flush=True)
     return False
 
 

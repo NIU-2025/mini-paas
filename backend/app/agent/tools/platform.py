@@ -2,7 +2,7 @@ from types import SimpleNamespace
 from typing import Annotated, Literal
 from graphlib import TopologicalSorter
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
-from sqlalchemy import select
+from sqlalchemy import select, func
 from app.models import ContainerImage, Instance, User, UserResourceQuota
 from app.services import monitoring_service
 from app.services.monitoring.log_sanitizer import redact as _redact
@@ -298,9 +298,19 @@ def _write_requires_workflow(db, user, args):
     raise PermissionError('write tools require the approval workflow')
 
 
+
+def get_platform_user_count(db, user, args):
+    from datetime import datetime, timezone
+    if user.status != 'active' or not _is_admin(user):
+        raise PermissionError('admin required')
+    count = db.scalar(select(func.count()).select_from(User))
+    return {'total': count, 'source': 'mysql', 'collected_at': datetime.now(timezone.utc).isoformat()}
+
+
 def build_registry(*, enable_writes=False, catalog=False):
     registry = ToolRegistry()
     entries = [
+        ('get_platform_user_count', '查询平台注册用户总数，包含全部用户状态', EmptyInput, get_platform_user_count, True),
         ('list_my_instances', '查询我的实例', EmptyInput, list_my_instances, False),
         ('get_instance_detail', '查询实例详情', InstanceInput, get_instance_detail, False),
         ('get_instance_logs', '查询实例日志', LogInput, get_instance_logs, False),

@@ -8,6 +8,7 @@ import BuildProgress from '../components/image-build/BuildProgress.vue'
 import ConversationList from '../components/ConversationList.vue'
 import { useMobileViewport } from '../composables/useMobileViewport'
 import * as agent from '../api/agent'
+import { formatMessageTime } from '../utils/messageTime'
 import { activeRun, completedCount, itemLabels, pendingCards } from '../utils/operationPlan'
 import KnowledgeDetail from '../components/KnowledgeDetail.vue'
 import { locator } from '../utils/knowledge'
@@ -179,9 +180,9 @@ async function send(retry = false) {
       if (event === 'tool_completed') stage.value = '正在整理查询结果'
       if (event === 'tool_failed') stage.value = '部分查询未完成，正在整理结果'
       if (event === 'message_delta') answer.content += data.content
-      if (event === 'run_cancelled') { terminalEvent = true; stage.value = '已取消'; runId.value = null; pendingRequest.value = null }
-      if (event === 'run_completed') { answer.sources = data.sources; terminalEvent = true; stage.value = '已完成'; runId.value = null; pendingRequest.value = null }
-      if (event === 'error') { terminalEvent = true; stage.value = data.message; runId.value = null; pendingRequest.value = null; ElMessage.error(data.message) }
+      if (event === 'run_cancelled') { answer.created_at = data.created_at; answer.sources = data.sources; terminalEvent = true; stage.value = '已取消'; runId.value = null; pendingRequest.value = null }
+      if (event === 'run_completed') { answer.sources = data.sources; answer.created_at = data.created_at; terminalEvent = true; stage.value = '已完成'; runId.value = null; pendingRequest.value = null }
+      if (event === 'error') { answer.created_at = data.created_at; answer.sources = data.sources; terminalEvent = true; stage.value = data.message; runId.value = null; pendingRequest.value = null; ElMessage.error(data.message) }
       if (event === 'approval_required') { terminalEvent = true; approvals.value = [data]; runId.value = data.run_id; pendingRequest.value = null; stage.value = '等待确认' }
       if (event === 'operation_plan_required') {
         terminalEvent = true
@@ -198,6 +199,7 @@ async function send(retry = false) {
     if (existingRun) await checkRun()
     else if (!terminalEvent) stage.value = '连接已中断，任务可能仍在执行，请查询状态或重试请求'
     await refresh()
+    setTimeout(() => { if (!lifetime.signal.aborted && current.value?.id === id) refresh().catch(() => {}) }, 11000)
   } catch (error) {
     if (lifetime.signal.aborted) return
     stage.value = '连接中断，任务可能仍在执行，请刷新对话或查询状态'
@@ -346,7 +348,7 @@ onUnmounted(() => {
           </div>
           <div ref="messageStack" class="message-stack">
             <article v-for="(message, index) in messages" :key="messageKey(message, index)"
-                     v-memo="[message.role, message.content, message.sources]" class="message" :class="message.role">
+                     v-memo="[message.role, message.content, message.sources, message.created_at]" class="message" :class="message.role">
               <strong>{{ message.role === 'user' ? '我' : 'AI 助手' }}</strong>
               <div class="message-content" v-html="html(message.content)"></div>
               <div v-if="message.sources?.length" class="sources">
@@ -354,6 +356,7 @@ onUnmounted(() => {
                   [{{ s.source_id }}] {{ s.title }} · V{{ s.version_number }} · {{ locator(s.source_locator) }}
                 </el-button>
               </div>
+              <time v-if="message.role === 'assistant' && formatMessageTime(message.created_at)" class="message-time">{{ formatMessageTime(message.created_at) }}</time>
             </article>
           </div>
         </div>
@@ -484,6 +487,7 @@ onUnmounted(() => {
   overflow-x: auto;
   font-size: 13px;
 }
+.message-time { display: block; color: var(--text-secondary); font-size: 12px; margin-top: 8px; }
 .message-content :deep(pre) {
   padding: 12px;
   background: var(--track);

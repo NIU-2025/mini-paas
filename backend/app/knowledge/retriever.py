@@ -111,6 +111,7 @@ class KnowledgeRetriever:
             self.timings[stage] = round((monotonic()-start)*1000)
 
     def search(self, args, mode='hybrid', *, evaluation=False):
+        self.evaluation = evaluation
         self.start = monotonic()
         self.deadline = self.start + cfg.knowledge_search_timeout_seconds
         self.result = dict(status='unavailable', retrieval_mode='none', rerank_status='skipped', warnings=[], hits=[])
@@ -157,6 +158,7 @@ class KnowledgeRetriever:
         check_index(db)
         db.rollback()
         store = QdrantStore(cfg, timeout=min(6, int(self.remaining(6))))
+        store.evaluation_scores = self.evaluation
         lanes = {}
         try:
             lexical = self.timed('schema', store.search_schema)

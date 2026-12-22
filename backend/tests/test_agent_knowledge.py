@@ -22,9 +22,14 @@ class KnowledgeChat(unittest.IsolatedAsyncioTestCase):
         for name in ('create_trace', '_set_prompt_version', '_check_cancel'):
             self.enterContext(patch.object(chat, name, return_value=None))
         self.finish = self.enterContext(patch.object(chat, '_finish', return_value=True))
+        self.enterContext(patch.object(chat, '_saved_message_time', return_value='2026-12-17T00:00:00+00:00'))
         self.context = self.enterContext(patch.object(chat, '_context'))
         self.dispatch = self.enterContext(patch.object(chat, '_dispatch'))
         self.llm = self.enterContext(patch.object(chat, 'ChatOpenAI')).return_value
+        async def choose(messages):
+            ids = [hit['source_id'] for hit in json.loads(messages[-1].content)['evidence']]
+            return AIMessageChunk(content=json.dumps({'sources': ids}))
+        self.llm.ainvoke = AsyncMock(side_effect=choose)
         self.llm.bind.return_value.ainvoke = AsyncMock(return_value=AIMessageChunk(
             content='{"domains":["readonly"],"ambiguous":false}'))
 
@@ -140,7 +145,7 @@ class KnowledgeChat(unittest.IsolatedAsyncioTestCase):
         data = dict(status='available', hits=[dict(content='真实证据', doc_id=1, title='文档')])
         answer, _, _ = await self.ask('解释上传的文档', '虚构结论 [K99]', data=data)
         self.assertNotIn('虚构结论', answer)
-        self.assertIn('[K1] 真实证据', answer)
+        self.assertIn('无法确认', answer)
 
     async def test_can_make_multiple_searches_before_final_generation(self):
         from langchain_core.messages import AIMessage
@@ -183,10 +188,24 @@ class KnowledgeChat(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('不应发送', ''.join(data.get('content', '') for _, data in events))
         self.assertEqual(self.finish.call_args.args[3], 'cancelled')
 
+    async def test_irrelevant_evidence_does_not_appear(self):
+        self.llm.ainvoke = AsyncMock(return_value=AIMessageChunk(content='{"sources":[]}'))
+        data = dict(status='available', hits=[dict(content='无关内容', doc_id=4, title='文档')])
+        answer, _, sources = await self.ask('总结上传文档', '虚构内容 [K1]', data=data)
+        self.assertIn('无法根据上传文档作答', answer)
+        self.assertNotIn('[K1]', answer)
+        self.assertEqual(sources, [])
+
+    async def test_only_cited_sources_returned(self):
+        data = dict(status='available', hits=[dict(content='一', doc_id=1, title='一'),
+                                              dict(content='二', doc_id=2, title='二')])
+        answer, _, sources = await self.ask('总结上传文档', '一 [K1]', data=data)
+        self.assertEqual([s['source_id'] for s in sources], ['K1'])
+
     def test_unsupported_answer_falls_back_to_actual_excerpt(self):
         text = grounded_answer('没有依据的结论 [K3]', 'document', 'available',
                                [{'source_id': 'K1', 'content': '面试时间是周二'}])
-        self.assertIn('[K1] 面试时间是周二', text)
+        self.assertIn('无法确认', text)
         self.assertNotIn('没有依据', text)
 
     async def test_disabled_document_search(self):

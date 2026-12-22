@@ -11,6 +11,7 @@ class AgentConversation(Base):
     id = mapped_column(String(36), primary_key=True)
     user_id = mapped_column(BIGINT(unsigned=True), ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
     title = mapped_column(String(128), nullable=False)
+    title_state = mapped_column(String(16), nullable=False, server_default='manual')
     status = mapped_column(String(16), nullable=False, server_default='active')
     summary = mapped_column(MEDIUMTEXT)
     summary_until_sequence_no = mapped_column(Integer, nullable=False, server_default='0')

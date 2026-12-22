@@ -72,6 +72,7 @@ class Settings(BaseSettings):
     checkpoint_db_pool_max_size: int = Field(default=3, ge=1)
     checkpoint_db_connect_timeout_seconds: int = Field(default=5, ge=1)
     checkpoint_retry_interval_seconds: float = Field(default=5, gt=0)
+    dependency_kubernetes_probe_timeout_seconds: float = Field(default=45, gt=0) # Kubernetes API 检查子进程总时限（秒）
     agent_approval_ttl_seconds: int = Field(default=900, ge=1)
     agent_recovery_lease_seconds: int = Field(default=180, ge=1) 
     agent_recovery_batch_size: int = Field(default=20, ge=1) # 每次恢复任务处理的最大代理运行数

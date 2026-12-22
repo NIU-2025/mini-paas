@@ -143,8 +143,42 @@ class WaitTests(unittest.TestCase):
             names = ('mysql', failed) if failed != 'mysql' else ('mysql', 'kubernetes')
             self.assertTrue(dependency_wait.wait_for(names, budget=12, interval=5, probe=probe,
                 clock=lambda: clock[0], sleep=lambda delay: clock.__setitem__(0, clock[0] + delay)))
-            self.assertTrue(all(t <= 5 for _, t in calls))
+            self.assertTrue(all(t <= (settings.dependency_kubernetes_probe_timeout_seconds if n == 'kubernetes' else 5)
+                                for n, t in calls))
             self.assertEqual(clock[0], 5)
+
+    def test_slow_kubernetes_probe_has_sufficient_budget(self):
+        clock = [0.]
+        calls = []
+        def probe(name, timeout):
+            calls.append((name, timeout))
+            if name == 'kubernetes':
+                clock[0] += 25
+            return True, ''
+        with patch.object(settings, 'dependency_kubernetes_probe_timeout_seconds', 45):
+            self.assertTrue(dependency_wait.wait_for(('mysql', 'kubernetes'), budget=120, probe=probe,
+                clock=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+        self.assertEqual(calls[1], ('kubernetes', 45))
+        self.assertEqual(clock[0], 25)
+
+    def test_final_incomplete_round_preserves_previous_success_and_failure(self):
+        clock = [0.]
+        def probe(name, timeout):
+            if name == 'kubernetes':
+                clock[0] += 4
+                return False, 'ApiException_403'
+            if clock[0]:
+                clock[0] += timeout
+                raise subprocess.TimeoutExpired('redacted', timeout)
+            return True, ''
+        with patch('builtins.print') as output:
+            self.assertFalse(dependency_wait.wait_for(('mysql', 'kubernetes'), budget=5, interval=.5,
+                probe=probe, clock=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+        messages = str(output.call_args_list)
+        self.assertIn('MySQL 本轮未确认', messages)
+        self.assertIn('之前检查成功', messages)
+        self.assertIn('Kubernetes API 本轮未检查，上次检查未通过：ApiException_403', messages)
+        self.assertNotIn('MySQL 不可用', messages)
 
     def test_total_deadline_and_timeout(self):
         clock = [0.]

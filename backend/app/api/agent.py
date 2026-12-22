@@ -1,4 +1,5 @@
 from uuid import UUID, uuid4
+from datetime import timezone
 import asyncio
 import json
 import re
@@ -49,12 +50,19 @@ def _conversation_info(conversation):
             'updated_at': conversation.updated_at, 'active_run_id': conversation.active_run_id}
 
 
+def _utc_time(value):
+    if value is None:
+        return None
+    return (value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)).isoformat()
+
+
 @router.post('/conversations', status_code=201)
 def create_conversation(body: ConversationCreate, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
     title = body.title.strip()
     if not title:
         raise HTTPException(status_code=422, detail='标题不能为空')
-    item = AgentConversation(id=str(uuid4()), user_id=user.id, title=title, status='active')
+    item = AgentConversation(id=str(uuid4()), user_id=user.id, title=title,
+                             title_state='default' if title == '新对话' else 'manual', status='active')
     db.add(item)
     db.commit()
     db.refresh(item)
@@ -77,6 +85,7 @@ def update_conversation(conversation_id: str, body: ConversationUpdate, user: Us
         if not title:
             raise HTTPException(status_code=422, detail='标题不能为空')
         item.title = title
+        item.title_state = 'manual'
     if body.status is not None:
         if body.status not in ('active', 'archived'):
             raise HTTPException(status_code=422, detail='对话状态无效')
@@ -118,7 +127,7 @@ def list_messages(conversation_id: str, before_sequence: int | None = Query(None
     return [{'id': item.id, 'sequence_no': item.sequence_no, 'role': item.role, 'message_type': item.message_type,
              'content': item.content if authorized(item) else '关联知识已删除或访问权限发生变化。',
              'sources': refs[item.id] if authorized(item) else [],
-             'message_status': item.message_status, 'created_at': item.created_at}
+             'message_status': item.message_status, 'created_at': _utc_time(item.created_at)}
             for item in reversed(messages)]
 
 
@@ -168,6 +177,8 @@ async def chat(conversation_id: str, body: ChatRequest, request: Request, user: 
         raise HTTPException(status_code=409, detail='对话正在执行或请求冲突') from None
     if not created:
         return JSONResponse({'run_id': run_id, 'status': run_status}, status_code=200)
+    from app.agent.titles import start_title
+    start_title(user_id, conversation_id, run_id, message)
     queue = asyncio.Queue()
     start_chat(user_id, conversation_id, run_id, queue, getattr(request.app.state, 'checkpointer', None))
     return StreamingResponse(event_stream(queue), media_type='text/event-stream', headers={

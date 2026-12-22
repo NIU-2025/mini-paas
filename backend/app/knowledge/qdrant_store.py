@@ -68,6 +68,8 @@ class QdrantStore:
                  and (p.payload or {}).get('chunk_id') == str(p.id)]
         self.candidate_stats['bm25' if lexical else 'dense'] = {
             'threshold': threshold, 'returned': len(rows), 'accepted': len(valid)}
+        if getattr(self, 'evaluation_scores', False):
+            self.candidate_stats['bm25' if lexical else 'dense']['scores'] = [p.score for p in valid]
         return [(str(p.id), (p.payload or {}).get('doc_id'), (p.payload or {}).get('version_id'))
                 for p in valid]
 

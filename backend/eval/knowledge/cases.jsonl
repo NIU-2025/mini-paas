@@ -22,3 +22,4 @@
 {"case_id":22,"query":"平台维护时间","actor_fixture":"B","filters":{"doc_id":"cluster"},"relevant_doc_ids":[],"relevant_chunk_keys":[],"expect_no_answer":true,"expected_answer_facts":[]}
 {"case_id":23,"query":"月球采样坐标","actor_fixture":"A","filters":{},"relevant_doc_ids":[],"relevant_chunk_keys":[],"expect_no_answer":true,"expected_answer_facts":[]}
 {"case_id":24,"query":"白杨端口","actor_fixture":"A","filters":{"doc_id":"version"},"relevant_doc_ids":[],"relevant_chunk_keys":[],"expect_no_answer":true,"expected_answer_facts":[]}
+{"case_id":25,"query":"平台有几个用户？","actor_fixture":"admin","filters":{},"relevant_doc_ids":[],"relevant_chunk_keys":[],"expect_no_answer":true,"expected_answer_facts":[]}

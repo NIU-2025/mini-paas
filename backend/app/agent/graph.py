@@ -134,6 +134,19 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
         message = '没有权限访问该资源。' if state['stop_reason'] == 'FORBIDDEN' else '查询参数无效，请调整问题后重试。'
         return {'messages': [AIMessage(content=message)]}
 
+    async def user_count_answer(state: AgentState):
+        result = json.loads(state['messages'][-1].content)
+        if not result.get('ok'):
+            code = (result.get('error') or {}).get('code')
+            text = '没有权限查看平台用户总数。' if code == 'FORBIDDEN' else '平台用户总数查询失败，请稍后重试。'
+        else:
+            data = result.get('data') or {}
+            count, collected = data.get('total'), data.get('collected_at')
+            text = (f'平台当前共有 {count} 个用户（包含所有用户状态，数据来源 MySQL，查询时间 {collected}）。'
+                    if type(count) is int and count >= 0 and isinstance(collected, str)
+                    else '平台用户总数查询失败，请稍后重试。')
+        return {'messages': [AIMessage(content=text)]}
+
     async def limit(state: AgentState):
         calls = state['messages'][-1].tool_calls
         results = [ToolMessage(content='已达到工具调用或迭代上限', tool_call_id=call['id']) for call in calls]
@@ -184,6 +197,8 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
     builder.add_node('tools', tools)
     builder.add_node('limit', limit)
     builder.add_node('blocked', blocked)
+    builder.add_node('user_count_answer', user_count_answer)
+    builder.add_edge('user_count_answer', END)
     if final_knowledge:
         builder.add_node('knowledge_answer', answer_knowledge)
         if plan_knowledge:
@@ -198,7 +213,7 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
     # A server-seeded knowledge call uses the same limits and audited tool node as model calls.
     def start(state: AgentState):
         last = state['messages'][-1] if state.get('messages') else None
-        if isinstance(last, AIMessage) and len(last.tool_calls) == 1 and last.tool_calls[0]['name'] == 'search_knowledge':
+        if isinstance(last, AIMessage) and len(last.tool_calls) == 1 and last.tool_calls[0]['name'] in ('search_knowledge', 'get_platform_user_count'):
             return route(state)
         return 'model'
 
@@ -206,11 +221,13 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
     builder.add_conditional_edges('model', route, {'tools': 'tools', 'limit': 'limit',
         'reject_mixed': 'reject_mixed', 'prepare_operation': 'prepare_operation', END: END})
     def after_tools(state):
+        if isinstance(state['messages'][-1], ToolMessage) and state['messages'][-1].name == 'get_platform_user_count':
+            return 'user_count_answer'
         if final_knowledge and any(isinstance(m, ToolMessage) and m.name == 'search_knowledge'
                                    for m in state['messages'][-state.get('last_tool_batch', 0):]):
             return 'knowledge_planner' if plan_knowledge else 'knowledge_answer'
         return 'blocked' if state.get('stop_reason') else 'model'
-    destinations = {'blocked': 'blocked', 'model': 'model'}
+    destinations = {'blocked': 'blocked', 'model': 'model', 'user_count_answer': 'user_count_answer'}
     if final_knowledge:
         destinations['knowledge_answer'] = 'knowledge_answer'
         if plan_knowledge:

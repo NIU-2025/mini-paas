@@ -17,6 +17,11 @@ def utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def fallback_conversation_title(db, user_id):
+    count = db.scalar(select(func.count()).select_from(AgentConversation).where(AgentConversation.user_id == user_id))
+    return f'会话{count}'
+
+
 def begin_run(db, user_id, conversation_id, request_id, message, model_name, prompt_version):
     conversation = db.scalars(select(AgentConversation).where(AgentConversation.id == conversation_id,
         AgentConversation.user_id == user_id).with_for_update()).first()
@@ -35,6 +40,9 @@ def begin_run(db, user_id, conversation_id, request_id, message, model_name, pro
                    status='running', model_name=model_name, prompt_version=prompt_version, graph_version='phase2-v1', started_at=now, heartbeat_at=now)
     sequence = db.scalar(select(func.coalesce(func.max(AgentMessage.sequence_no), 0)).where(
         AgentMessage.conversation_id == conversation_id)) + 1
+    if sequence == 1 and getattr(conversation, 'title_state', 'manual') == 'default':
+        conversation.title = fallback_conversation_title(db, user_id)
+        conversation.title_state = 'pending'
     db.add(run)
     user_message = AgentMessage(conversation_id=conversation_id, sequence_no=sequence, run_id=run.id,
                                 role='user', message_type='text', content=message, message_status='complete')

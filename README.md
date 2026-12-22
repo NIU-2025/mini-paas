@@ -646,14 +646,18 @@ Mini-PaaS 通过 Vue 3、FastAPI 和 Kubernetes 构建完整的容器实例管�
 
 检索评测使用 `backend/eval/knowledge/run.py`，集成评测要求隔离的评测数据库、文档目录和 Qdrant 集合。比较调整前后的 Recall、Precision 和误召回后再部署阈值。
 
+BM25 使用原始相关性分数，0.75 不表示 75% 的相关概率，当前没有实测依据修改默认阈值。使用隔离的 `_eval` 数据库、目录和 Qdrant 集合，先按 `python -m eval.knowledge.run check` 校验标注，再按现有 `seed`、`upgrade` 和 `run --actors <A用户ID> <B用户ID> <管理员ID>` 流程运行。保持语料、模型和租户不变，通过环境变量分别测试 0.0、0.25、0.5、0.75、1.0，保存每次输出文件再比较 Dense、BM25、混合召回及重排后的 Recall@20、Precision@6、无答案误命中和越权数。评测专用输出的 scores 是服务端阈值过滤之后的分布，观察低分候选需先在隔离环境将阈值降为 0。0 并非降低误召回的生产建议。候选命中不等于最终答案的证据支持，筛选仍受模型判断和漏召回影响，历史消息不批量重写。
+
+本次会话标题功能需要执行 `alembic upgrade head`，新增 `title_state` 字段，历史会话按手动标题处理。首问入库时按当前用户现存会话数量生成兜底标题，再异步调用模型生成标题。删除会话或并发创建时编号可能重名。标题及证据筛选各可能增加一次模型调用和成本。助手消息时间保存在数据库的 UTC 时间，接口按 UTC 输出，页面按 Asia/Shanghai 显示。
+
 
 ## 检查点恢复与定时任务依赖
 
 后端在后台连接 PostgreSQL，默认每 5 秒重试一次，可用 `CHECKPOINT_RETRY_INTERVAL_SECONDS` 调整。未配置 `CHECKPOINT_DB_PASSWORD` 时显示配置缺失，进程不会持续重试。环境变量和 Kubernetes Secret 的变更需要更新并重建使用它们的 Pod。检查点可用状态基于数据库连接、迁移版本以及相关表的只读查询，不能保证后续写入权限或运行中的所有请求成功。工具监控页展示处理当前请求的后端进程状态，多进程或多副本时各实例状态可能不同。
 
-实例对账任务先使用业务账号执行 MySQL `SELECT 1`，并使用 ServiceAccount 列出当前 Namespace 中最多一个 Pod。Agent 恢复任务先使用各自业务账号对 MySQL 和 PostgreSQL 执行 `SELECT 1`。这些检查不替代数据库迁移，也不能保证后续业务操作一定成功。单次检查有独立超时，所有依赖共用 120 秒等待预算，默认每 5 秒重新检查。任务的 `activeDeadlineSeconds: 420` 覆盖依赖等待、任务执行和 Job 重试，现有 `backoffLimit: 1` 不变。
+实例对账任务先使用业务账号执行 MySQL `SELECT 1`，并使用 ServiceAccount 列出当前 Namespace 中最多一个 Pod。Agent 恢复任务先使用各自业务账号对 MySQL 和 PostgreSQL 执行 `SELECT 1`。这些检查不替代数据库迁移，也不能保证后续业务操作一定成功。所有依赖共用 120 秒等待预算，每轮间隔 5 秒。MySQL 和 PostgreSQL 单次检查最多 5 秒，Kubernetes API 检查子进程默认最多 45 秒，可用 `DEPENDENCY_KUBERNETES_PROBE_TIMEOUT_SECONDS` 配置。子进程时限包括 Python 启动、模块导入和 API 请求，若总预算剩余不足则使用剩余时间。任务的 `activeDeadlineSeconds: 420` 覆盖依赖等待、任务执行和 Job 重试，现有 `backoffLimit: 1` 不变。
 
-`concurrencyPolicy: Forbid` 继续生效。实例对账任务等待时，每分钟的新调度可能被跳过，避免任务积压并并发对账。日志会输出“正在等待 MySQL”“MySQL 已就绪”“依赖等待超时：Kubernetes API 不可用”等信息，失败时附安全的错误类型或 Kubernetes 状态码。
+`concurrencyPolicy: Forbid` 继续生效。实例对账任务等待时，每分钟的新调度可能被跳过，避免任务积压并并发对账。日志会输出“正在等待 MySQL”“MySQL 已就绪”和依赖检查未通过的错误类型或 Kubernetes 状态码。总预算耗尽时，日志区分本轮未确认和之前检查成功的依赖。
 
 部署时需重建前后端镜像并由运维人员自行选择标签，更新后端和前端 Deployment 以及两个 CronJob 的镜像引用。重新应用后端 ConfigMap、两个 CronJob 和两个 Deployment，滚动更新后端和前端。镜像标签及现有迁移 Job 保持由部署人员管理。
 

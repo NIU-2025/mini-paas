@@ -26,8 +26,16 @@ _EXPLAIN = re.compile(r'什么是|是什么|如何|怎么|原理|区别|机制|�
 _CURRENT = re.compile(r'当前|现在|实时|我的|我们|最近|过去|今天|刚才|剩余|可用|还剩|current|my\s', re.I)
 
 
+def platform_user_question(question):
+    return bool(re.search(r'(?:用户总数|用户数量|注册用户数|用户人数)|'
+                          r'(?:平台|系统|注册).{0,24}(?:多少|几个|数量|总数|人数).{0,12}(?:用户|人|个)?|'
+                          r'(?:多少|几个).{0,12}(?:用户|注册)', question, re.I))
+
+
 def question_kind(question):
     """Route the current turn only. Platform commands and live observations keep their own tools."""
+    if platform_user_question(question):
+        return 'live'
     if _DOCUMENT.search(question):
         return 'document'
     if re.search(r'周报|月报|上周|上个月|快照', question):
@@ -65,9 +73,7 @@ def grounded_answer(text, kind, status, evidence):
         text = re.sub(r'\[(K\d+)\]', lambda m: m[0] if m[1] in valid else '', text)
         if any(f'[{key}]' in text for key in valid):
             return text
-        # Never attach a citation to an unsupported model assertion.
-        return '检索到以下文档片段：\n\n' + '\n\n'.join(
-            f"[{hit['source_id']}] {hit['content'][:300]}" for hit in evidence[:3])
+        return '无法确认检索到的内容可以回答该问题。'
     reason = no_match if status in ('no_data', 'no_match') or evidence else unavailable
     if kind == 'document':
         return reason + '无法根据上传文档作答。'
@@ -97,6 +103,9 @@ class GroundedStream:
             if self.valid:
                 # Reject malformed or unknown bracketed references, not only [K99].
                 clean = re.sub(r'\[[^\]\n]*\]', lambda m: m[0] if m[0][1:-1] in self.valid else '', part)
+                if re.search(r'无法(?:根据|确定|确认)|没有(?:找到|相关|足够)|缺乏(?:依据|证据)', clean):
+                    output += '无法确认检索资料能够回答该问题。\n'
+                    continue
                 if re.search(r'\[[^\]]*$', clean):
                     continue
                 if not any(f'[{key}]' in clean for key in self.valid):
