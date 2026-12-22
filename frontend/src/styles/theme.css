@@ -5,25 +5,25 @@
   background: var(--app-bg);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
-  --app-bg: #f5f7fb;
+  --app-bg: #f2f5fa;
   --surface: #fff;
   --surface-muted: #f8fafc;
-  --text-primary: #172033;
-  --text-secondary: #667085;
+  --text-primary: #182842;
+  --text-secondary: #596b83;
   --text-disabled: #98a2b3;
-  --border: #e5eaf1;
-  --primary: #2563eb;
-  --primary-hover: #1d4ed8;
+  --border: #dce4ef;
+  --primary: #2664da;
+  --primary-hover: #1d50b9;
   --success: #16a34a;
   --warning: #d97706;
   --danger: #dc2626;
   --info: #64748b;
   --panel-radius: 12px;
-  --panel-shadow: 0 2px 5px #263e6705, 0 1px 2px #263e6705;
+  --panel-shadow: 0 8px 24px rgb(24 47 82 / 5%), 0 1px 3px rgb(24 47 82 / 4%);
   --panel-gap: 16px;
   --section-gap: 24px;
   --panel-padding: 20px;
-  --primary-soft: #edf4ff;
+  --primary-soft: #eaf2ff;
   --success-soft: #eaf7ee;
   --warning-soft: #fff5e6;
   --danger-soft: #fff0f0;
@@ -51,6 +51,11 @@
   --el-text-color-secondary: var(--text-secondary);
   --el-text-color-regular: #536178;
   --el-border-color: var(--border);
+  --sidebar-bg: #14243c;
+  --sidebar-hover: #203958;
+  --sidebar-active: #2852a0;
+  --sidebar-text: #c3d1e3;
+  --sidebar-muted: #9fb1c9;
 }
 * {
   box-sizing: border-box;
@@ -78,7 +83,7 @@ button,input,textarea {
   padding: var(--panel-padding);
 }
 .el-button {
-  font-weight: 500;
+  font-weight: 600;
 }
 .page-actions .el-button:not(.is-link,.is-text) { min-height: 36px; }
 .el-form-item__label { color: var(--text-primary); font-weight: 500; }
@@ -162,7 +167,7 @@ button,input,textarea {
   margin-bottom: var(--section-gap);
 }
 .page-heading h1 {
-  font-size: 24px;
+  font-size: 25px;
   letter-spacing: -.03em;
   margin: 0;
   color: var(--text-primary);
@@ -277,6 +282,7 @@ button,input,textarea {
 .table-heading h2 {
   margin: 0;
   font-size: 16px;
+  letter-spacing: -.015em;
 }
 .table-heading p {
   margin: 7px 0 0;
@@ -308,6 +314,7 @@ button,input,textarea {
 .stat-card {
   padding: var(--panel-padding);
   font-variant-numeric: tabular-nums;
+  position: relative;
 }
 .stat-card span,
 .stat-card small {
@@ -337,3 +344,11 @@ button,input,textarea {
 .monitor-grid-cards > * { min-width: 0; }
 .monitor-panel .el-progress { --el-fill-color-light: var(--track); }
 .monitor-panel .el-progress-bar__inner { transition: width .25s ease; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+  }
+}

@@ -50,23 +50,25 @@ const recent = computed(() => [...(instances.value || [])]
   .sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0)).slice(0, 5))
 
 onMounted(() => { loadQuota(); loadInstances() })
+function refreshAll() { loadQuota(); loadInstances() }
 </script>
 
 <template>
   <main class="overview">
     <div class="page-heading">
-      <div><h1>工作空间总览</h1><p>查看实例状态、资源配额和工作空间信息。</p></div>
-      <div class="page-actions"><router-link to="/instances"><el-button type="primary">前往创建实例</el-button></router-link></div>
+      <div><p class="overview-eyebrow">WORKSPACE / OVERVIEW</p><h1>工作空间总览</h1><p>查看实例状态、资源配额和工作空间信息。</p></div>
+      <div class="page-actions"><el-button :loading="instanceLoading || quotaLoading" @click="refreshAll">刷新概览</el-button><router-link to="/instances"><el-button type="primary">前往创建实例</el-button></router-link></div>
     </div>
     <el-alert v-if="user.namespaceStatus !== 'ready'" :title="user.namespaceStatus === 'failed' ? '工作空间初始化失败，请联系管理员' : '工作空间正在初始化'" type="warning" :closable="false" class="notice" />
     <el-alert v-if="instanceError" title="实例数据加载失败，请重试" type="error" :closable="false" class="notice">
       <el-button text @click="loadInstances">重试</el-button>
     </el-alert>
     <div class="summary-grid">
-      <section v-for="item in [{ label: '实例总数', key: 'total' }, { label: '运行中', key: 'running' }, { label: '已停止', key: 'stopped' }, { label: '异常实例', key: 'error' }]" :key="item.key" class="stat-card">
+      <section v-for="item in [{ label: '实例总数', key: 'total' }, { label: '运行中', key: 'running' }, { label: '已停止', key: 'stopped' }, { label: '异常实例', key: 'error' }]" :key="item.key" class="stat-card overview-stat" :class="'stat-' + item.key">
         <span>{{ item.label }}</span>
         <el-skeleton v-if="instanceLoading && !instances" :rows="0" animated />
         <strong v-else>{{ statistics ? statistics[item.key] : '不可用' }}</strong>
+        <small>{{ item.key === 'total' ? '当前工作空间' : item.key === 'running' ? '正常运行' : item.key === 'stopped' ? '保留工作空间' : '失败或异常' }}</small>
       </section>
     </div>
     <section class="surface-panel panel quota-panel">
@@ -115,6 +117,12 @@ onMounted(() => { loadQuota(); loadInstances() })
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: var(--panel-gap);
 }
+.overview-eyebrow { margin: 0 0 8px !important; color: var(--primary) !important; font-size: 10px !important; font-weight: 700; letter-spacing: .12em; }
+.overview-stat { overflow: hidden; }
+.overview-stat::before { content: ''; position: absolute; left: 0; top: 18px; bottom: 18px; width: 3px; border-radius: 0 3px 3px 0; background: var(--primary); }
+.stat-running::before { background: var(--success); }
+.stat-stopped::before { background: var(--info); }
+.stat-error::before { background: var(--danger); }
 .panel {
   padding: var(--panel-padding);
 }

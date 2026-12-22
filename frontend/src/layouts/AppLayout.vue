@@ -129,8 +129,9 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
   flex: none;
   display: flex;
   flex-direction: column;
-  background: var(--surface);
-  border-right: 1px solid var(--border);
+  background: var(--sidebar-bg);
+  color: var(--sidebar-text);
+  border-right: 1px solid #243955;
   transition: width .2s;
   z-index: 20;
 }
@@ -141,11 +142,11 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
   gap: 11px;
   padding: 0 22px;
   text-decoration: none;
-  color: var(--text-primary);
+  color: #f5f8ff;
   font-size: 17px;
   font-weight: 700;
   letter-spacing: -.03em;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid #2a3b54;
   white-space: nowrap;
 }
 .brand-text small {
@@ -182,7 +183,7 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
   margin: 3px 0;
   padding: 0 12px;
   border-radius: 8px;
-  color: var(--text-secondary);
+  color: var(--sidebar-text);
   text-decoration: none;
   font-size: 14px;
   font-weight: 500;
@@ -190,12 +191,12 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
 }
 .nav-link .nav-icon { width: 19px; height: 19px; flex-shrink: 0; }
 .nav-link:hover {
-  background: #f5f8fc;
-  color: #355a96;
+  background: var(--sidebar-hover);
+  color: #fff;
 }
 .nav-link.active {
-  background: var(--primary-soft);
-  color: var(--primary);
+  background: var(--sidebar-active);
+  color: #fff;
   font-weight: 600;
 }
 .nav-current {
@@ -203,7 +204,7 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
   right: 12px;
   width: 5px;
   height: 5px;
-  background: var(--primary);
+  background: #a9d3ff;
   border-radius: 50%;
 }
 .sidebar-account {
@@ -211,7 +212,7 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
   align-items: center;
   gap: 11px;
   padding: 18px 21px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid #2a3b54;
   overflow: hidden;
   white-space: nowrap;
 }
@@ -394,14 +395,16 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
   white-space: nowrap;
 }
 .workspace-label { padding: 5px 10px; border-radius: 6px; background: var(--surface-muted); }
-.workspace-label,.nav-caption,.account-copy small,.breadcrumb-parent,.breadcrumb-separator {
+.workspace-label,.breadcrumb-parent,.breadcrumb-separator {
   color: var(--text-secondary);
 }
+.nav-caption,.account-copy small { color: var(--sidebar-muted); }
+.sidebar :focus-visible { outline-color: #a9d3ff; }
 @media(max-width:767px) {
   .sidebar,.is-collapsed .sidebar {
     position: fixed;
     inset: 0 auto 0 0;
-    width: 240px;
+    width: min(280px, 88vw);
     transform: translateX(-100%);
     transition: transform .2s;
     box-shadow: 0 10px 30px #15243a1c;

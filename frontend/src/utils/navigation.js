@@ -2,6 +2,8 @@ const workspace = { title: '工作空间', items: [
   { to: '/', label: '总览', icon: 'overview' },
   { to: '/instances', label: '我的实例', icon: 'instances' },
   { to: '/workspace/monitoring', label: '资源监控', icon: 'monitoring' },
+] }
+const intelligence = { title: '智能能力', items: [
   { to: '/agent', label: 'AI 助手', icon: 'agent' },
   { to: '/knowledge', label: '知识库', icon: 'knowledge' },
 ] }
@@ -11,6 +13,9 @@ const administration = { title: '平台管理', items: [
   { to: '/admin/images', label: '镜像管理', icon: 'images' },
   { to: '/admin/agent', label: '助手监控', icon: 'agent' },
 ] }
-const personal = { ...workspace, items: [...workspace.items, { to: '/agent/monitoring', label: '助手监控', icon: 'agent' }] }
-export const navigationFor = admin => admin ? [workspace, administration] : [personal]
-export const pageTitle = path => [...personal.items, ...administration.items].find(item => item.to === path)?.label || '控制台'
+const personalMonitoring = { to: '/agent/monitoring', label: '助手监控', icon: 'agent' }
+export const navigationFor = admin => admin
+  ? [workspace, intelligence, administration]
+  : [workspace, { ...intelligence, items: [...intelligence.items, personalMonitoring] }]
+export const pageTitle = path => [...workspace.items, ...intelligence.items, personalMonitoring, ...administration.items]
+  .find(item => item.to === path)?.label || '控制台'

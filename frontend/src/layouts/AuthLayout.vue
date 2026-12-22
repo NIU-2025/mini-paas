@@ -23,6 +23,7 @@ const capabilities = [
         <span>Mini-PaaS</span>
       </div>
       <div class="auth-story">
+        <span class="auth-eyebrow">WORKSPACE CONSOLE</span>
         <h2>云原生算力管理平台</h2>
         <p>统一管理容器实例、计算资源与开发工作空间。</p>
         <ul class="capabilities">
@@ -64,8 +65,9 @@ const capabilities = [
   flex-direction: column;
   min-width: 0;
   padding: 40px clamp(36px, 6vw, 100px);
-  background: var(--app-bg);
-  border-right: 1px solid var(--border);
+  background: #14243c;
+  color: #f5f8ff;
+  border-right: 1px solid #243955;
 }
 .auth-brand-top, .mobile-brand {
   display: flex;
@@ -83,11 +85,12 @@ const capabilities = [
   margin: 0;
   font-size: clamp(25px, 2.4vw, 36px);
   line-height: 1.4;
-  color: var(--text-primary);
+  color: #f5f8ff;
 }
+.auth-eyebrow { display: inline-block; margin-bottom: 18px; color: #a9c6ff; font-size: 11px; font-weight: 700; letter-spacing: .14em; }
 .auth-story > p {
   margin: 16px 0 0;
-  color: var(--text-secondary);
+  color: #c4d1e2;
   font-size: 14px;
   line-height: 1.8;
 }
@@ -102,7 +105,7 @@ const capabilities = [
   display: flex;
   align-items: center;
   gap: 12px;
-  color: var(--el-text-color-regular);
+  color: #d5dfec;
   font-size: 14px;
 }
 .capability-icon {
@@ -110,10 +113,10 @@ const capabilities = [
   place-items: center;
   width: 36px;
   height: 36px;
-  border: 1px solid var(--border);
+  border: 1px solid #385071;
   border-radius: var(--el-border-radius-base);
-  background: var(--surface);
-  color: var(--primary);
+  background: #213957;
+  color: #b3ceff;
 }
 .capability-icon svg {
   width: 19px;

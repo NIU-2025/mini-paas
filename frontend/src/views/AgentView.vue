@@ -467,10 +467,11 @@ onUnmounted(() => {
   max-width: 94%;
   padding: 12px 16px;
   border-radius: var(--panel-radius);
-  background: var(--surface-muted);
+  background: #f6f8fc;
+  border: 1px solid var(--border);
   overflow-wrap: anywhere;
 }
-.message.user { align-self: flex-end; max-width: 85%; background: var(--primary-soft); }
+.message.user { align-self: flex-end; max-width: 85%; background: var(--primary-soft); border-color: #d7e5fa; }
 .message > strong { font-size: 12px; color: var(--primary); }
 .user > strong { color: var(--text-secondary); }
 .message-content { margin-top: 5px; line-height: 1.75; }
@@ -536,6 +537,7 @@ onUnmounted(() => {
   flex: none;
   padding: var(--panel-gap) var(--panel-padding);
   border-top: 1px solid var(--border);
+  background: var(--surface);
 }
 .stage {
   width: fit-content;

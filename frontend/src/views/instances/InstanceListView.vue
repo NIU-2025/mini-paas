@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getAvailableImages } from '../../api/images'
 import { getInstances, getInstanceOptions, createInstance, startInstance, stopInstance, restartInstance, deleteInstance, recreateInstance, getInstanceLogs, getInstanceSSH } from '../../api/instances'
-import { instancePayload, validInstanceName, validResourceSize } from '../../utils/instances'
+import { instanceOperationUncertain, instancePayload, validInstanceName, validResourceSize } from '../../utils/instances'
 import { isTransitioning } from '../../utils/lifecycle'
 import { getMyResourceQuota } from '../../api/resourceQuotas'
 import { copyText } from '../../utils/clipboard'
@@ -69,7 +69,12 @@ async function submit() {
   }
   catch (e) {
     const status = e.response?.status
-    const messages = { 404: '镜像不存在或已停用', 409: '工作空间未就绪、名称重复或资源额度不足', 422: '实例参数不符合要求', 503: 'Kubernetes API 暂不可用' }
+    if (instanceOperationUncertain(e)) {
+      ElMessage.warning('请求结果暂未确认，请查看实例列表或稍后刷新，避免重复提交。')
+      await refresh()
+      return
+    }
+    const messages = { 404: '镜像不存在或已停用', 409: '工作空间未就绪、名称重复或资源额度不足', 422: '实例参数不符合要求' }
     const codes = { resource_quota_exceeded: '资源配额不足，请降低申请规格或联系管理员调整配额', resource_quota_sync_pending: '资源配额正在同步，请稍后重试', resource_quota_sync_error: '资源配额同步异常，请联系管理员' }
     ElMessage.error(codes[e.response?.data?.detail?.code] || messages[status] || '提交失败，请稍后重试')
     await refreshQuota()
@@ -89,7 +94,8 @@ async function act(row, action) {
     ElMessage.success('请求已提交'); await refresh()
   } catch (e) {
     if (e === 'cancel' || e === 'close') return
-    ElMessage.error(({ 404: '实例不存在', 409: '当前状态不允许该操作，请刷新', 503: 'Kubernetes 服务暂不可用' })[e.response?.status] || '操作失败，请稍后重试')
+    if (instanceOperationUncertain(e)) ElMessage.warning('操作结果暂未确认，请刷新实例状态后再操作。')
+    else ElMessage.error(({ 404: '实例不存在', 409: '当前状态不允许该操作，请刷新' })[e.response.status] || '操作失败，请稍后重试')
     await refresh()
   } finally { operatingIds.delete(row.id) }
 }
@@ -188,6 +194,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); closeSSH() })
       <ResourceQuota v-if="quota" :quota="quota" />
       <el-alert v-if="!optionsLoading && !quotaReady" title="资源配额正在同步、同步异常或无法获取，请稍后重试或联系管理员" type="warning" :closable="false" />
       <el-form label-position="top" v-loading="optionsLoading">
+        <h3 class="form-section-title">基本信息与镜像</h3>
         <el-form-item label="实例名称">
           <el-input v-model="form.name" maxlength="40" :disabled="recreateId !== null" />
         </el-form-item>
@@ -201,6 +208,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); closeSSH() })
           <el-switch v-model="form.ssh_enabled" />
           <p>启用后将分配独立的 SSH 内网端口和随机密码，实例运行后可查看连接信息。</p>
         </el-form-item>
+        <h3 class="form-section-title">资源规格</h3>
         <el-form-item :label="`CPU（m，${options.minimums?.cpu_millicores ?? '—'}–${options.limits?.cpu_millicores ?? '—'}）`">
           <el-input v-model.number="form.cpu_millicores" type="number" step="1" :min="options.minimums?.cpu_millicores" :max="options.limits?.cpu_millicores" placeholder="手动输入整数" />
           <el-select v-model="form.cpu_millicores" placeholder="或选择预设">
@@ -324,6 +332,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); closeSSH() })
   </main>
 </template>
 <style scoped>
+.form-section-title { margin: 22px 0 14px; padding-top: 18px; border-top: 1px solid var(--border); color: var(--text-primary); font-size: 14px; }
 .instance-name {
   min-width: 0;
   overflow-wrap: anywhere;

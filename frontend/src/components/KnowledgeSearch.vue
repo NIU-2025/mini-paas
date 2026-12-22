@@ -7,7 +7,7 @@ const props = defineProps({ admin: Boolean })
 const emit = defineEmits(['close'])
 const form = reactive({ query: '', document_type: '', scope: 'all', target_user_id: '', period: '' })
 const result = ref(null), selected = ref(null), loading = ref(false), error = ref('')
-const states = { no_match: '暂无匹配内容', no_data: '当前范围暂无可检索文档', unavailable: '检索服务不可用', degraded: '部分服务不可用', available: '检索完成' }
+const states = { no_match: '暂无匹配内容', no_data: '当前范围暂无可检索文档', unavailable: '检索服务不可用', forbidden: '没有权限访问此范围', degraded: '部分服务不可用', available: '检索完成' }
 let controller
 async function run() {
   if (!form.query.trim() || loading.value) return
@@ -46,8 +46,8 @@ onUnmounted(() => controller?.abort())
     <el-button type="primary" :disabled="!form.query.trim()" :loading="loading" @click="run">检索</el-button>
     <el-alert v-if="error" type="error" :title="error" :closable="false" />
     <template v-if="result">
-      <p>{{ states[result.status] }} · {{ ({ hybrid:'混合召回', dense:'语义召回', bm25:'全文召回', none:'未召回' })[result.retrieval_mode] }}
-        · {{ ({ available:'已重排', unavailable:'重排不可用', skipped:'未重排', not_configured:'未配置重排' })[result.rerank_status] }} · {{ result.duration_ms || 0 }} ms</p>
+      <p>{{ states[result.status] || '检索状态未知' }} · {{ ({ hybrid:'混合召回', dense:'语义召回', bm25:'全文召回', none:'未召回' })[result.retrieval_mode] || '召回状态未知' }}
+        · {{ ({ available:'已重排', unavailable:'重排不可用', skipped:'未重排', not_configured:'未配置重排' })[result.rerank_status] || '重排状态未知' }} · {{ result.duration_ms == null ? '耗时未知' : result.duration_ms + ' ms' }}</p>
       <el-alert v-for="w in result.warnings" :key="w" :title="w" type="warning" :closable="false"/>
       <article v-for="item in result.hits" :key="item.chunk_uid">
         <el-button type="primary" link @click="selected = item">[{{ item.source_id }}] {{ item.title }} · V{{ item.version_number }}</el-button>

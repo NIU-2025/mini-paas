@@ -12,6 +12,7 @@ const searching = ref(false)
 
 const admin = useUserStore().hasRole('admin')
 const rows = ref([]), stats = ref({}), page = ref(1), loading = ref(false)
+const loadFailed = ref(false), loaded = ref(false)
 const filters = reactive({ creator: '', visibility_scope: '', source_type: '', document_type: '' })
 const cards = { total: '文档总数', active: '已入库', processing: '处理中', failed: '处理失败' }
 const selected = ref(null), target = ref(null), dialog = ref(false), busy = ref(false)
@@ -29,8 +30,10 @@ async function load(first = false) {
     if (!data.items.length && page.value > 1) { page.value--; return load() }
     rows.value = data.items
     stats.value = data.stats
+    loaded.value = true
+    loadFailed.value = false
     schedule()
-  } catch (error) { ElMessage.error(message(error)) }
+  } catch (error) { loadFailed.value = true; ElMessage.error(message(error)) }
   finally { if (id === request) loading.value = false }
 }
 function schedule() {
@@ -125,9 +128,13 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
         <el-button type="primary" @click="open()">＋ 上传文档</el-button>
       </div>
     </div>
+    <el-alert v-if="loadFailed" class="notice" type="error" :closable="false"
+              :title="loaded ? '文档列表刷新失败，当前显示上次获取的数据。' : '文档列表暂不可用，请刷新重试。'">
+      <el-button text @click="load()">重试</el-button>
+    </el-alert>
     <div class="cards">
       <section v-for="(label, key) in cards" :key="key" class="table-surface">
-        {{ label }}<strong>{{ stats[key] ?? 0 }}</strong>
+        {{ label }}<strong>{{ stats[key] ?? '—' }}</strong>
       </section>
     </div>
     <section v-if="task" class="table-surface task">
@@ -145,7 +152,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
       </div>
     </section>
     <section class="table-surface">
-      <div class="table-heading"><h2>文档列表</h2><span>共 {{ stats.total || 0 }} 份</span></div>
+      <div class="table-heading"><div><h2>文档列表</h2><p>上传完成后仍需等待解析、索引和校验完成</p></div><span>{{ stats.total == null ? '数量暂不可用' : `共 ${stats.total} 份` }}</span></div>
       <div class="filters">
         <el-input v-if="admin" v-model.trim="filters.creator" clearable placeholder="创建人完整用户名" @clear="load(true)" @keyup.enter="load(true)" />
         <el-select v-if="admin" v-model="filters.visibility_scope" clearable placeholder="全部范围">
@@ -160,7 +167,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
         <el-date-picker v-model="dates" type="daterange" value-format="YYYY-MM-DD" start-placeholder="统计起日" end-placeholder="结束日（不含）" />
         <el-button @click="load(true)">筛选</el-button>
       </div>
-      <el-table v-loading="loading" :data="rows" empty-text="暂无文档" row-key="id">
+      <el-table v-loading="loading" :data="rows" :empty-text="loadFailed ? '数据加载失败，请重试' : '暂无文档'" row-key="id">
         <el-table-column label="名称" min-width="175" show-overflow-tooltip>
           <template #default="{ row }"><el-button link type="primary" @click="selected = row">{{ row.title }}</el-button></template>
         </el-table-column>
