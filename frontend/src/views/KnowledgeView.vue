@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useUserStore } from '../stores/user'
 import * as api from '../api/knowledge'
@@ -14,6 +14,8 @@ const admin = useUserStore().hasRole('admin')
 const rows = ref([]), stats = ref({}), page = ref(1), loading = ref(false)
 const loadFailed = ref(false), loaded = ref(false)
 const filters = reactive({ creator: '', visibility_scope: '', source_type: '', document_type: '' })
+const hasFilters = computed(() => Object.values(filters).some(Boolean) || Boolean(dates.value?.length))
+function resetFilters() { Object.assign(filters, { creator: '', visibility_scope: '', source_type: '', document_type: '' }); dates.value = []; load(true) }
 const cards = { total: '文档总数', active: '已入库', processing: '处理中', failed: '处理失败' }
 const selected = ref(null), target = ref(null), dialog = ref(false), busy = ref(false)
 const fields = reactive({ title: '', description: '', document_type: 'technical_document' })
@@ -33,7 +35,7 @@ async function load(first = false) {
     loaded.value = true
     loadFailed.value = false
     schedule()
-  } catch (error) { loadFailed.value = true; ElMessage.error(message(error)) }
+  } catch (error) { if (id === request && !disposed) { loadFailed.value = true; ElMessage.error(message(error)) } }
   finally { if (id === request) loading.value = false }
 }
 function schedule() {
@@ -132,6 +134,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
               :title="loaded ? '文档列表刷新失败，当前显示上次获取的数据。' : '文档列表暂不可用，请刷新重试。'">
       <el-button text @click="load()">重试</el-button>
     </el-alert>
+    <div class="knowledge-overview"><div><h2>文档概览</h2><p>上传后，文档需要完成后台处理才能用于检索。</p></div><el-button text type="primary" @click="searching = true">检索知识库 →</el-button></div>
     <div class="cards">
       <section v-for="(label, key) in cards" :key="key" class="table-surface">
         {{ label }}<strong>{{ stats[key] ?? '—' }}</strong>
@@ -153,7 +156,8 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
     </section>
     <section class="table-surface">
       <div class="table-heading"><div><h2>文档列表</h2><p>上传完成后仍需等待解析、索引和校验完成</p></div><span>{{ stats.total == null ? '数量暂不可用' : `共 ${stats.total} 份` }}</span></div>
-      <div class="filters">
+      <div class="filter-heading"><strong>筛选文档</strong><el-button v-if="hasFilters" text @click="resetFilters">重置条件</el-button></div>
+      <div class="filters" aria-label="文档筛选条件">
         <el-input v-if="admin" v-model.trim="filters.creator" clearable placeholder="创建人完整用户名" @clear="load(true)" @keyup.enter="load(true)" />
         <el-select v-if="admin" v-model="filters.visibility_scope" clearable placeholder="全部范围">
           <el-option label="平台" value="platform" /><el-option label="用户" value="user" />
@@ -167,7 +171,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
         <el-date-picker v-model="dates" type="daterange" value-format="YYYY-MM-DD" start-placeholder="统计起日" end-placeholder="结束日（不含）" />
         <el-button @click="load(true)">筛选</el-button>
       </div>
-      <el-table v-loading="loading" :data="rows" :empty-text="loadFailed ? '数据加载失败，请重试' : '暂无文档'" row-key="id">
+      <el-table v-loading="loading" :data="rows" :empty-text="loadFailed ? '数据加载失败，请重试' : hasFilters ? '没有符合筛选条件的文档' : '暂无文档'" row-key="id">
         <el-table-column label="名称" min-width="175" show-overflow-tooltip>
           <template #default="{ row }"><el-button link type="primary" @click="selected = row">{{ row.title }}</el-button></template>
         </el-table-column>
@@ -190,15 +194,17 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
               <el-button v-if="row.source_type !== 'report' && (admin || row.job.job_type !== 'prune')" link type="primary" @click="retry(row.job, row.title)">重试</el-button>
               <el-button v-else-if="admin && row.job.job_type === 'ingest'" link type="primary" @click="reports = true">报告任务</el-button>
             </div>
-            <el-tag v-else type="success">{{ labels[row.status] }}</el-tag>
+            <el-tag v-else :type="row.status === 'active' ? 'success' : row.status === 'failed' ? 'danger' : row.status === 'processing' ? 'warning' : 'info'">{{ labels[row.status] || row.status || '未知' }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column label="创建时间" width="175"><template #default="{ row }">{{ new Date(row.created_at + 'Z').toLocaleString('zh-CN') }}</template></el-table-column>
         <el-table-column label="操作" width="200" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" @click="selected = row">详情</el-button>
-            <el-button v-if="row.source_type === 'upload'" link type="primary" :disabled="row.status === 'processing'" @click="open(row)">上传新版</el-button>
-            <el-button v-if="admin || row.source_type === 'upload'" link type="danger" :disabled="row.status === 'processing'" @click="remove(row)">删除</el-button>
+            <div class="table-actions">
+              <el-button link type="primary" @click="selected = row">详情</el-button>
+              <el-button v-if="row.source_type === 'upload'" link type="primary" :disabled="row.status === 'processing'" @click="open(row)">上传新版</el-button>
+              <el-button v-if="admin || row.source_type === 'upload'" link type="danger" :disabled="row.status === 'processing'" @click="remove(row)">删除</el-button>
+            </div>
           </template>
         </el-table-column>
       </el-table>
@@ -234,6 +240,10 @@ onUnmounted(() => { disposed = true; clearTimeout(timer) })
 </template>
 
 <style scoped>
+.knowledge-overview { display:flex; align-items:center; justify-content:space-between; gap:12px; margin:4px 0 14px; }
+.knowledge-overview h2 { margin:0; font-size:16px; }
+.knowledge-overview p { margin:6px 0 0; font-size:12px; color:var(--text-secondary); }
+.filter-heading { display:flex; justify-content:space-between; align-items:center; margin:0 20px 10px; color:var(--text-secondary); font-size:12px; }
 .cards { display:grid; grid-template-columns:repeat(4,1fr); gap:16px; margin-bottom:18px }
 .cards section,.task { padding:20px; color:var(--text-secondary); font-size:13px }
 .cards strong { display:block; font-size:26px; margin-top:12px; color:var(--text-primary) }

@@ -1,6 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { instanceState, instancePresentation, isTransitioning } from '../src/utils/lifecycle.js'
+import { filterInstances, instanceFilter, instanceState, instancePresentation, isTransitioning } from '../src/utils/lifecycle.js'
+
+test('status filters use overview lifecycle categories and keep transitional rows only in all', () => {
+  const base = { creation_status: 'created', operation_status: 'idle', desired_state: 'running', pod_ready: true }
+  const rows = [base, { ...base, desired_state: 'stopped' }, { ...base, creation_status: 'failed' }, { ...base, operation_status: 'starting' }]
+  for (const category of ['running', 'stopped', 'error']) {
+    assert.deepEqual(filterInstances(rows, category), rows.filter(row => instancePresentation(row).category === category))
+    assert.equal(filterInstances(rows, category).length, 1)
+  }
+  assert.equal(filterInstances(rows, undefined).length, 4)
+  assert.equal(instanceFilter(['running', 'error']), 'all')
+  assert.equal(instanceFilter('unknown'), 'all')
+})
 
 test('cleanup and creation status take precedence over pod readiness', () => {
   assert.equal(instanceState({ operation_status: 'cleanup_pending', creation_status: 'failed', pod_ready: true }), '清理待重试')

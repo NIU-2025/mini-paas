@@ -1,10 +1,11 @@
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useRoute, useRouter } from 'vue-router'
 import { getAvailableImages } from '../../api/images'
 import { getInstances, getInstanceOptions, createInstance, startInstance, stopInstance, restartInstance, deleteInstance, recreateInstance, getInstanceLogs, getInstanceSSH } from '../../api/instances'
 import { instanceOperationUncertain, instancePayload, validInstanceName, validResourceSize } from '../../utils/instances'
-import { isTransitioning } from '../../utils/lifecycle'
+import { filterInstances, instanceFilter, isTransitioning } from '../../utils/lifecycle'
 import { getMyResourceQuota } from '../../api/resourceQuotas'
 import { copyText } from '../../utils/clipboard'
 import ResourceQuota from '../../components/ResourceQuota.vue'
@@ -13,6 +14,15 @@ import InstanceActions from '../../components/InstanceActions.vue'
 import InstanceStatus from '../../components/InstanceStatus.vue'
 
 const rows = ref([]), loading = ref(false), error = ref(false), dialog = ref(false), optionsLoading = ref(false), submitting = ref(false)
+const route = useRoute(), router = useRouter()
+const statusFilter = computed(() => instanceFilter(route.query.status))
+const visibleRows = computed(() => filterInstances(rows.value, statusFilter.value))
+function changeStatus(value) {
+  const query = { ...route.query }
+  if (value === 'all') delete query.status
+  else query.status = value
+  router.push({ path: '/instances', query })
+}
 const images = ref([]), options = ref({ cpu_millicores: [], memory_mib: [], storage_gib: [], minimums: {}, limits: {} })
 const form = reactive({ name: '', image_id: null, cpu_millicores: null, memory_mib: null, storage_gib: null, ssh_enabled: false })
 const selectedImage = computed(() => images.value.find(image => image.id === form.image_id))
@@ -32,7 +42,7 @@ const terminalRow = ref(null)
 const quota = ref(null)
 const quotaReady = computed(() => quota.value && !quota.value.over_quota && quota.value.k8s_sync_status === 'synced' && quota.value.quota_version === quota.value.k8s_synced_version)
 async function refreshQuota() { try { quota.value = (await getMyResourceQuota()).data } catch { quota.value = null } }
-const recreateId = ref(null), operatingIds = reactive(new Set()), logDialog = ref(false), logRow = ref(null), logLines = ref(200), logs = ref(''), logLoading = ref(false)
+const recreateId = ref(null), operatingIds = reactive(new Set()), logDialog = ref(false), logRow = ref(null), logLines = ref(200), logs = ref(''), logLoading = ref(false), logError = ref('')
 let timer, disposed = false
 function schedule() {
   clearTimeout(timer)
@@ -51,6 +61,12 @@ async function open(row = null) {
   try { const [a, b, c] = await Promise.all([getAvailableImages(), getInstanceOptions(), getMyResourceQuota()]); images.value = a.data; options.value = b.data; quota.value = c.data }
   catch { images.value = []; ElMessage.error('无法获取镜像或规格，请重试') } finally { optionsLoading.value = false }
 }
+watch(() => route.query.create, value => {
+  if (value !== '1') return
+  const query = { ...route.query }; delete query.create
+  router.replace({ path: '/instances', query })
+  if (!dialog.value) open()
+}, { immediate: true })
 async function submit() {
   if (submitting.value) return
   if (!quotaReady.value) return ElMessage.warning('资源配额正在同步或同步异常，请稍后重试或联系管理员')
@@ -99,12 +115,12 @@ async function act(row, action) {
     await refresh()
   } finally { operatingIds.delete(row.id) }
 }
-async function showLogs(row) { logRow.value = row; logs.value = ''; logLines.value = Math.min(200, options.value.log_max_tail_lines ?? 500); logDialog.value = true; await loadLogs() }
+async function showLogs(row) { logRow.value = row; logs.value = ''; logError.value = ''; logLines.value = Math.min(200, options.value.log_max_tail_lines ?? 500); logDialog.value = true; await loadLogs() }
 async function loadLogs() {
   if (!logRow.value) return
   logLoading.value = true
-  try { logs.value = (await getInstanceLogs(logRow.value.id, logLines.value)).data.logs || '' }
-  catch (e) { ElMessage.error(e.response?.status === 409 ? '当前没有可读取日志的 Pod' : '日志读取失败') } finally { logLoading.value = false }
+  try { logs.value = (await getInstanceLogs(logRow.value.id, logLines.value)).data.logs || ''; logError.value = '' }
+  catch (e) { logError.value = e.response?.status === 409 ? '当前没有可读取日志的 Pod' : '日志读取失败，请重试'; ElMessage.error(logError.value) } finally { logLoading.value = false }
 }
 onMounted(async () => {
   try { options.value = (await getInstanceOptions()).data } catch { /* creation dialog retries */ }
@@ -125,15 +141,19 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); closeSSH() })
       </div>
     </div>
     <el-alert v-if="error" title="加载失败，保留上一次成功数据；请点击刷新重试" type="error" :closable="false" />
+    <nav class="status-filters" aria-label="实例状态筛选">
+      <button v-for="item in [{value:'all', label:'全部'}, {value:'running', label:'运行中'}, {value:'stopped', label:'已停止'}, {value:'error', label:'异常'}]" :key="item.value" type="button" :aria-pressed="statusFilter === item.value" :class="{selected: statusFilter === item.value}" @click="changeStatus(item.value)">{{ item.label }}</button>
+      <span v-if="!error">{{ visibleRows.length }} / {{ rows.length }} 个实例</span>
+    </nav>
     <div class="table-surface instance-table">
       <div class="table-heading">
         <div>
           <h2>实例列表</h2>
           <p>查看实例状态、资源规格与运行信息</p>
         </div>
-        <span>{{ error && !rows.length ? '暂不可用' : `${rows.length} 个实例` }}</span>
+        <span>{{ error ? '数据暂不可用' : `${visibleRows.length} 个实例` }}</span>
       </div>
-      <el-table v-loading="loading" :data="rows" :empty-text="error ? '数据加载失败，请刷新重试' : '暂无实例，创建一个开始使用'">
+      <el-table v-loading="loading" :data="visibleRows" :empty-text="error ? '数据加载失败，请刷新重试' : statusFilter !== 'all' ? '该状态下暂无实例' : '暂无实例，创建一个开始使用'">
         <el-table-column label="实例名称 / 镜像" min-width="190">
           <template #default="{row}">
             <div class="instance-name">
@@ -159,8 +179,8 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); closeSSH() })
       </el-table>
     </div>
     <div class="instance-cards" v-loading="loading">
-      <div v-if="!loading && !rows.length && !error" class="table-surface empty-hint">暂无实例，创建一个开始使用</div>
-      <article v-for="row in rows" :key="row.id" class="instance-card surface-panel">
+      <div v-if="!loading && !visibleRows.length && !error" class="table-surface empty-hint">{{ statusFilter === 'all' ? '暂无实例，创建一个开始使用' : '该状态下暂无实例' }}</div>
+      <article v-for="row in visibleRows" :key="row.id" class="instance-card surface-panel">
         <div class="instance-card-top">
           <div class="instance-name">
             <strong>{{ row.name }}</strong>
@@ -187,7 +207,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); closeSSH() })
         </div>
       </article>
     </div>
-    <el-dialog v-model="dialog" :title="recreateId === null ? '创建实例' : '重新创建失败实例'" width="min(520px, 95vw)">
+    <el-dialog v-model="dialog" :title="recreateId === null ? '创建实例' : '重新创建失败实例'" width="min(600px, 95vw)" :show-close="!submitting" :close-on-click-modal="!submitting" :close-on-press-escape="!submitting">
       <p>实例将自动创建在当前账号的工作空间中。</p>
       <p v-if="recreateId !== null">重新创建将使用空的工作目录，失败尝试的数据不会保留。</p>
       <p>CPU：1000m = 1 核；内存：1024Mi = 1Gi。存储以 Gi 为单位。</p>
@@ -203,10 +223,6 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); closeSSH() })
             <el-option v-for="image in images" :key="image.id" :value="image.id" :label="`${image.display_name} · ${image.image_ref}${image.description ? ' · ' + image.description : ''}`" />
           </el-select>
           <p v-if="!optionsLoading && !images.length">暂无可用镜像，请联系管理员。</p>
-        </el-form-item>
-        <el-form-item v-if="selectedImage?.ssh_supported" label="启用 SSH 登录">
-          <el-switch v-model="form.ssh_enabled" />
-          <p>启用后将分配独立的 SSH 内网端口和随机密码，实例运行后可查看连接信息。</p>
         </el-form-item>
         <h3 class="form-section-title">资源规格</h3>
         <el-form-item :label="`CPU（m，${options.minimums?.cpu_millicores ?? '—'}–${options.limits?.cpu_millicores ?? '—'}）`">
@@ -227,18 +243,26 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); closeSSH() })
             <el-option v-for="n in options.storage_gib" :key="n" :value="n" :label="`${n}Gi`" />
           </el-select>
         </el-form-item>
+        <h3 v-if="selectedImage?.ssh_supported" class="form-section-title">连接选项</h3>
+        <el-form-item v-if="selectedImage?.ssh_supported" label="启用 SSH 登录">
+          <el-switch v-model="form.ssh_enabled" />
+          <p>启用后将分配独立的 SSH 内网端口和随机密码，实例运行后可查看连接信息。</p>
+        </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="dialog = false">取消</el-button>
+        <el-button :disabled="submitting" @click="dialog = false">取消</el-button>
         <el-button type="primary" :disabled="optionsLoading || !images.length || !quotaReady" :loading="submitting" @click="submit">提交</el-button>
       </template>
     </el-dialog>
     <el-dialog v-model="sshDialog" title="SSH 连接" width="min(600px, 95vw)" @close="closeSSH">
-      <div v-loading="sshLoading" v-if="sshInfo">
+      <div v-loading="sshLoading" class="ssh-content">
+        <template v-if="sshInfo">
         <p>仅限内网访问，Pod 换节点后主机 IP 可能发生变化。</p>
         <p>主机：{{ sshInfo.host }}　端口：{{ sshInfo.port }}　用户：{{ sshInfo.username }}</p>
         <p>密码：{{ sshVisible ? sshInfo.password : '••••••••' }} <el-button link @click="sshVisible = !sshVisible">{{ sshVisible ? '隐藏' : '显示' }}</el-button><el-button link @click="copySSH(sshInfo.password)">复制</el-button></p>
         <p>{{ sshInfo.command }} <el-button link @click="copySSH(sshInfo.command)">复制命令</el-button></p>
+        </template>
+        <el-empty v-else-if="!sshLoading" description="连接信息暂不可用，请关闭后重试" />
       </div>
     </el-dialog>
     <el-dialog class="terminal-dialog" :model-value="!!terminalRow" :title="`终端：${terminalRow?.name || ''}`" width="min(1000px, 95vw)" destroy-on-close @close="terminalRow = null">
@@ -322,16 +346,22 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); closeSSH() })
       </template>
     </el-drawer>
     <el-dialog v-model="logDialog" title="最近日志" width="min(900px, 95vw)">
-      <p>Pod：{{ logRow?.pod_name }}</p>
+      <p>Pod：{{ logRow?.pod_name || '暂无' }} · 选择读取的最近日志行数。</p>
       <el-select v-model="logLines" style="width: 150px">
         <el-option v-for="n in [...new Set([100, 200, 500, options.log_max_tail_lines ?? 500])].filter(n => n <= (options.log_max_tail_lines ?? 500))" :key="n" :label="`${n} 行`" :value="n" />
       </el-select>
       <el-button :loading="logLoading" @click="loadLogs">刷新日志</el-button>
-      <pre v-loading="logLoading">{{ logs || '当前暂无日志' }}</pre>
+      <el-alert v-if="logError" :title="logs ? logError + '，当前显示上次读取内容' : logError" type="warning" :closable="false" />
+      <pre v-loading="logLoading">{{ logs || (logError ? '日志暂不可用' : '当前暂无日志') }}</pre>
     </el-dialog>
   </main>
 </template>
 <style scoped>
+.ssh-content { min-height:100px; overflow-wrap:anywhere; }
+.status-filters { display:flex; align-items:center; gap:6px; flex-wrap:wrap; padding:8px; margin-bottom:16px; background:var(--surface); border:1px solid var(--border); border-radius:12px; }
+.status-filters button { border:0; border-radius:8px; padding:9px 17px; color:var(--text-secondary); background:transparent; cursor:pointer; font:inherit; }
+.status-filters button.selected { background:var(--primary); color:white; font-weight:600; }
+.status-filters span { margin-left:auto; padding:0 10px; color:var(--text-secondary); font-size:12px; }
 .form-section-title { margin: 22px 0 14px; padding-top: 18px; border-top: 1px solid var(--border); color: var(--text-primary); font-size: 14px; }
 .instance-name {
   min-width: 0;

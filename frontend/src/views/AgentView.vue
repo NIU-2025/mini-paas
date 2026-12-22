@@ -17,6 +17,7 @@ const source = ref(null)
 const conversations = ref([]), current = ref(null), messages = ref([]), input = ref('')
 const hasOlder = ref(false)
 const busy = ref(false), runId = ref(null), stage = ref(''), memories = ref([]), memoryOpen = ref(false)
+const memoryLoading = ref(false), memoryError = ref(false), operationsLoading = ref(false), operationsError = ref(false)
 const pendingRequest = ref(null)
 const operationOpen = ref(false), operations = ref([]), operationPage = ref(1)
 const operationAction = ref(''), operationStatus = ref(''), approvals = ref([]), plan = ref(null), deciding = ref(''), now = ref(Date.now())
@@ -56,8 +57,10 @@ const previewLabel = { instance_id: '实例 ID', name: '名称', image_id: '镜�
 const expiryTime = value => value ? Date.parse(/[zZ]|[+-]\d\d:\d\d$/.test(value) ? value : value + 'Z') : 0
 const remaining = value => Math.max(0, Math.ceil((expiryTime(value) - now.value) / 1000))
 async function loadOperations() {
-  try { operations.value = (await agent.operationAudits({ page: operationPage.value, page_size: 20, action: operationAction.value || undefined, status: operationStatus.value || undefined })).items; operationOpen.value = true }
-  catch { ElMessage.error('无法加载操作记录') }
+  operationOpen.value = true; operationsLoading.value = true
+  try { operations.value = (await agent.operationAudits({ page: operationPage.value, page_size: 20, action: operationAction.value || undefined, status: operationStatus.value || undefined })).items; operationsError.value = false }
+  catch { operationsError.value = true; ElMessage.error('无法加载操作记录') }
+  finally { operationsLoading.value = false }
 }
 const messageKey = (message, index) => message.sequence_no ?? 'pending-' + index
 const html = text => DOMPurify.sanitize(marked.parse(text || '', { breaks: true }), { FORBID_TAGS: ['a','img','iframe','form','svg','video','audio','style'] })
@@ -135,21 +138,27 @@ async function create() {
     const item = await agent.createConversation('新对话')
     if (lifetime.signal.aborted) return
     resetConversation(item)
-    await refresh()
+    try { await refresh() } catch { ElMessage.warning('对话已创建，但会话列表刷新失败') }
+  } catch { ElMessage.error('无法创建对话，请重试')
   } finally {
     creating.value = false
   }
 }
 async function rename(item) {
-  const { value } = await ElMessageBox.prompt('输入新标题', '修改标题', { inputValue: item.title, inputValidator: v => !!v?.trim() })
-  await agent.updateConversation(item.id, { title: value.trim() }); await refresh()
-  if (current.value?.id === item.id) current.value.title = value.trim()
+  try {
+    const { value } = await ElMessageBox.prompt('输入新标题', '修改标题', { inputValue: item.title, inputValidator: v => !!v?.trim() })
+    await agent.updateConversation(item.id, { title: value.trim() })
+    if (current.value?.id === item.id) current.value.title = value.trim()
+    try { await refresh() } catch { ElMessage.warning('标题已修改，但会话列表刷新失败') }
+  } catch (error) { if (error !== 'cancel' && error !== 'close') ElMessage.error('修改标题失败，请重试') }
 }
 async function remove(item) {
-  await ElMessageBox.confirm('删除后聊天记录将被清除。', '删除对话', { type: 'warning' })
-  await agent.deleteConversation(item.id)
-  if (current.value?.id === item.id) resetConversation(null)
-  await refresh()
+  try {
+    await ElMessageBox.confirm('删除后聊天记录将被清除。', '删除对话', { type: 'warning' })
+    await agent.deleteConversation(item.id)
+    if (current.value?.id === item.id) resetConversation(null)
+    try { await refresh() } catch { ElMessage.warning('对话已删除，但会话列表刷新失败') }
+  } catch (error) { if (error !== 'cancel' && error !== 'close') ElMessage.error('删除对话失败，请重试') }
 }
 function requestId() {
   if (crypto.randomUUID) return crypto.randomUUID()
@@ -162,7 +171,7 @@ async function send(retry = false) {
   if (!text || composerDisabled.value) return
   try {
     if (!current.value) await create()
-    if (lifetime.signal.aborted || composerDisabled.value) return
+    if (lifetime.signal.aborted || composerDisabled.value || !current.value) return
     followLatest = true
     const id = current.value.id
     if (!retry) messages.value.push({ role: 'user', content: text }, { role: 'assistant', content: '' })
@@ -210,10 +219,12 @@ async function send(retry = false) {
 async function stop() {
   if (!runId.value) return
   const id = runId.value
-  await agent.cancelRun(id)
-  if (runId.value !== id) return
-  stage.value = plan.value ? '已请求取消，已提交操作仍将继续协调' : '已请求停止，正在等待当前操作结束'
-  if (!busy.value) { cancelStatusCheck(); await checkRun() }
+  try {
+    await agent.cancelRun(id)
+    if (runId.value !== id) return
+    stage.value = plan.value ? '已请求取消，已提交操作仍将继续协调' : '已请求停止，正在等待当前操作结束'
+    if (!busy.value) { cancelStatusCheck(); await checkRun() }
+  } catch { ElMessage.error('停止请求未成功，请查询任务状态后重试') }
 }
 
 function cancelStatusCheck() {
@@ -270,16 +281,18 @@ async function decide(approval, decision) {
   } catch (error) { ElMessage.error(typeof error.response?.data?.detail === 'string' ? error.response.data.detail : '提交决定失败，请刷新状态后重试'); if (current.value?.id === conversationId) await checkRun() }
   finally { deciding.value = ''; scheduleCheck() }
 }
-async function openMemories() { memories.value = await agent.listMemories(); memoryOpen.value = true }
+async function openMemories() { memoryOpen.value = true; memoryLoading.value = true; try { memories.value = await agent.listMemories(); memoryError.value = false } catch { memoryError.value = true; ElMessage.error('无法加载记忆') } finally { memoryLoading.value = false } }
 async function editMemory(item) {
-  const { value } = await ElMessageBox.prompt('输入记忆内容（JSON）', '修改记忆', { inputValue: JSON.stringify(item.memory_value) })
-  let parsed
-  try { parsed = JSON.parse(value) } catch { ElMessage.error('JSON 格式无效'); return }
-  await agent.updateMemory(item.id, parsed); memories.value = await agent.listMemories()
+  try {
+    const { value } = await ElMessageBox.prompt('输入记忆内容（JSON）', '修改记忆', { inputValue: JSON.stringify(item.memory_value) })
+    let parsed
+    try { parsed = JSON.parse(value) } catch { ElMessage.error('JSON 格式无效'); return }
+    await agent.updateMemory(item.id, parsed); await openMemories()
+  } catch (error) { if (error !== 'cancel' && error !== 'close') ElMessage.error('修改记忆失败') }
 }
 async function removeMemory(item) {
-  await ElMessageBox.confirm('删除后该记忆不会再次用于对话。', '删除记忆', { type: 'warning' })
-  await agent.deleteMemory(item.id); memories.value = await agent.listMemories()
+  try { await ElMessageBox.confirm('删除后该记忆不会再次用于对话。', '删除记忆', { type: 'warning' }); await agent.deleteMemory(item.id); await openMemories() }
+  catch (error) { if (error !== 'cancel' && error !== 'close') ElMessage.error('删除记忆失败') }
 }
 function scheduleCheck() {
   clearTimeout(timer)
@@ -327,7 +340,7 @@ onUnmounted(() => {
       </div>
     </div>
     <div class="agent-layout">
-      <el-drawer v-if="compact" v-model="historyOpen" title="会话列表" direction="ltr" size="320px" append-to-body>
+      <el-drawer v-if="compact" v-model="historyOpen" title="会话列表" direction="ltr" size="min(320px, 90vw)" append-to-body>
         <ConversationList :conversations="conversations" :selected-id="current?.id" :disabled="locked"
                           @create="create" @select="select" @rename="rename" @remove="remove" />
       </el-drawer>
@@ -337,6 +350,7 @@ onUnmounted(() => {
       </aside>
 
       <section class="surface-panel chat" aria-label="助手对话">
+        <header class="chat-heading"><div><strong>{{ current?.title || '新对话' }}</strong><small>AI 助手 · 工作空间</small></div><span v-if="busy" role="status">{{ stage || '正在处理' }}</span></header>
         <div ref="messageList" class="message-list" aria-live="polite" @scroll="trackScroll">
           <el-button v-if="hasOlder" class="load-older" text :loading="loadingOlder" @click="loadOlder">加载更早消息</el-button>
           <div v-if="!messages.length" class="empty">
@@ -409,13 +423,16 @@ onUnmounted(() => {
       </section>
     </div>
     <el-dialog v-model="operationOpen" title="我的操作记录" width="min(900px, 92vw)">
+      <div class="dialog-summary"><strong>操作记录</strong><p>查看本账号提交的操作及审批、执行状态。</p></div>
       <div class="operation-filters"><el-input v-model="operationAction" placeholder="操作类型" clearable/><el-input v-model="operationStatus" placeholder="执行状态" clearable/><el-button @click="operationPage=1; loadOperations()">筛选</el-button></div>
-      <el-table :data="operations" empty-text="暂无操作"><el-table-column prop="action_type" label="操作"/><el-table-column prop="resource_name" label="实例"/><el-table-column prop="source" label="来源"/><el-table-column prop="approval_status" label="审批"/><el-table-column prop="execution_status" label="执行状态"/><el-table-column prop="created_at" label="时间" min-width="160"/></el-table>
-      <template #footer><el-button :disabled="operationPage <= 1" @click="operationPage--; loadOperations()">上一页</el-button><span> 第 {{ operationPage }} 页 </span><el-button :disabled="operations.length < 20" @click="operationPage++; loadOperations()">下一页</el-button></template>
+      <el-alert v-if="operationsError" :title="operations.length ? '加载失败，当前显示上次获取的记录' : '操作记录暂不可用'" type="warning" :closable="false" />
+      <el-table v-loading="operationsLoading" :data="operations" :empty-text="operationsError ? '操作记录暂不可用' : '暂无操作'"><el-table-column prop="action_type" label="操作"/><el-table-column prop="resource_name" label="实例"/><el-table-column prop="source" label="来源"/><el-table-column prop="approval_status" label="审批"/><el-table-column prop="execution_status" label="执行状态"/><el-table-column prop="created_at" label="时间" min-width="160"/></el-table>
+      <template #footer><el-button :disabled="operationsLoading || operationPage <= 1" @click="operationPage--; loadOperations()">上一页</el-button><span> 第 {{ operationPage }} 页 </span><el-button :disabled="operationsLoading || operations.length < 20" @click="operationPage++; loadOperations()">下一页</el-button></template>
     </el-dialog>
     <el-dialog v-model="memoryOpen" title="我的记忆" width="min(700px, 92vw)">
-      <p>记忆只用于改善回答，不决定访问权限。</p>
-      <el-table :data="memories" empty-text="暂无记忆"><el-table-column prop="memory_key" label="名称" /><el-table-column label="内容"><template #default="{row}">{{ JSON.stringify(row.memory_value) }}</template></el-table-column><el-table-column label="操作" width="140"><template #default="{row}"><el-button link @click="editMemory(row)">修改</el-button><el-button link type="danger" @click="removeMemory(row)">删除</el-button></template></el-table-column></el-table>
+      <div class="dialog-summary"><strong>对话记忆</strong><p>记忆只用于改善回答，不决定访问权限。</p></div>
+      <el-alert v-if="memoryError" :title="memories.length ? '加载失败，当前显示上次获取的记忆' : '记忆暂不可用'" type="warning" :closable="false"><el-button text @click="openMemories">重试</el-button></el-alert>
+      <el-table v-loading="memoryLoading" :data="memories" :empty-text="memoryError ? '记忆暂不可用' : '暂无记忆'"><el-table-column prop="memory_key" label="名称" /><el-table-column label="内容"><template #default="{row}">{{ JSON.stringify(row.memory_value) }}</template></el-table-column><el-table-column label="操作" width="140"><template #default="{row}"><div class="table-actions"><el-button link @click="editMemory(row)">修改</el-button><el-button link type="danger" @click="removeMemory(row)">删除</el-button></div></template></el-table-column></el-table>
     </el-dialog>
   </main>
   <KnowledgeDetail v-if="source" :id="source.doc_id" :initial-version="source.version_id" @close="source = null" />
@@ -439,6 +456,11 @@ onUnmounted(() => {
   gap: var(--panel-gap);
 }
 .history { padding: var(--panel-gap); min-height: 0; }
+.chat-heading { flex:none; display:flex; align-items:center; justify-content:space-between; gap:12px; min-width:0; padding:14px var(--panel-padding); border-bottom:1px solid var(--border); }
+.chat-heading div { min-width:0; }
+.chat-heading strong { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.chat-heading small { display:block; margin-top:4px; color:var(--text-secondary); font-size:12px; }
+.chat-heading span { color:var(--primary); font-size:12px; }
 .message-list {
   flex: 1;
   min-height: 0;
@@ -465,13 +487,20 @@ onUnmounted(() => {
 .message {
   align-self: flex-start;
   max-width: 94%;
-  padding: 12px 16px;
-  border-radius: var(--panel-radius);
-  background: #f6f8fc;
+  padding: 14px 18px;
+  border-radius: 16px 16px 16px 6px;
+  background: var(--surface);
   border: 1px solid var(--border);
+  box-shadow: 0 2px 10px -8px rgb(21 27 53 / 40%);
   overflow-wrap: anywhere;
 }
-.message.user { align-self: flex-end; max-width: 85%; background: var(--primary-soft); border-color: #d7e5fa; }
+.message.user {
+  align-self: flex-end;
+  max-width: 85%;
+  background: linear-gradient(135deg, #efedff, #e6f9f5);
+  border-color: #dcd8fb;
+  border-radius: 16px 16px 6px 16px;
+}
 .message > strong { font-size: 12px; color: var(--primary); }
 .user > strong { color: var(--text-secondary); }
 .message-content { margin-top: 5px; line-height: 1.75; }
@@ -556,6 +585,8 @@ onUnmounted(() => {
 .actions { flex-wrap: wrap; }
 .actions .page-actions { margin-left: auto; justify-content: flex-end; }
 .operation-filters { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: var(--panel-gap); }
+.dialog-summary { padding:14px; margin-bottom:16px; border:1px solid var(--border); border-radius:10px; background:var(--surface-muted); }
+.dialog-summary p { margin:6px 0 0; color:var(--text-secondary); font-size:12px; line-height:1.6; }
 .operation-filters .el-input { flex: 1 1 120px; }
 @media (max-width: 1024px) {
   .agent-layout { grid-template-columns: minmax(0, 1fr); }

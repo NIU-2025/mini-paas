@@ -56,7 +56,7 @@ const status = computed(() => instancePresentation(props.row))
 }
 .processing {
   background: var(--primary-soft);
-  color: #1e51a3;
+  color: var(--primary);
 }
 .processing .status-dot {
   background: var(--primary);

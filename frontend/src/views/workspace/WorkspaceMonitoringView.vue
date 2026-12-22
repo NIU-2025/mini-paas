@@ -36,7 +36,6 @@ const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspac
           </div>
         </div>
       </template>
-      <MonitoringTrends ref="trends" scope="workspace" />
       <template v-if="data">
         <div class="monitor-grid">
           <section class="monitor-panel">
@@ -103,6 +102,9 @@ const { data, loading, error, lastSuccess, refresh } = useMonitoring(getWorkspac
             <router-link class="panel-link" to="/">查看我的资源配额 →</router-link>
           </section>
         </div>
+      </template>
+      <MonitoringTrends ref="trends" scope="workspace" />
+      <template v-if="data">
         <section class="table-surface pods-panel">
           <div class="table-heading">
             <div>

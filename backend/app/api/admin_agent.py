@@ -21,17 +21,20 @@ def operation_audits(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1
                      user_id: int | None = Query(None, gt=0), action: str | None = Query(None, max_length=16),
                      status: str | None = Query(None, max_length=24),
                      admin: User = Depends(require_admin), db: Session = Depends(get_db)):
-    query = select(OperationAudit)
+    conditions = []
     if user_id is not None:
-        query = query.where(OperationAudit.actor_user_id == user_id)
+        conditions.append(OperationAudit.actor_user_id == user_id)
     if action:
-        query = query.where(OperationAudit.action_type == action)
+        conditions.append(OperationAudit.action_type == action)
     if status:
-        query = query.where(OperationAudit.execution_status == status)
+        conditions.append(OperationAudit.execution_status == status)
+    query = select(OperationAudit).where(*conditions)
+    total = db.scalar(select(func.count()).select_from(OperationAudit).where(*conditions)) or 0
     rows = db.scalars(query.order_by(OperationAudit.created_at.desc(), OperationAudit.id.desc())
                       .offset((page - 1) * page_size).limit(page_size)).all()
     return {'items': [{**operation_info(row), 'actor_user_id': row.actor_user_id,
-                       'actor_name': row.actor_name_snapshot} for row in rows], 'page': page, 'page_size': page_size}
+                       'actor_name': row.actor_name_snapshot} for row in rows],
+            'page': page, 'page_size': page_size, 'total': total}
 
 
 @router.get('/operation-audits/{operation_id}')
@@ -104,20 +107,22 @@ def tool_executions(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1,
                     user_id: int | None = Query(None, gt=0), tool_name: str | None = Query(None, max_length=100),
                     status: str | None = Query(None, max_length=20), days: int = Query(7, ge=1, le=90),
                     admin: User = Depends(require_admin), db: Session = Depends(get_db)):
-    query = select(AgentToolExecution).where(AgentToolExecution.created_at >= _period(days))
+    conditions = [AgentToolExecution.created_at >= _period(days)]
     if user_id is not None:
-        query = query.where(AgentToolExecution.user_id == user_id)
+        conditions.append(AgentToolExecution.user_id == user_id)
     if tool_name:
-        query = query.where(AgentToolExecution.tool_name == tool_name)
+        conditions.append(AgentToolExecution.tool_name == tool_name)
     if status:
-        query = query.where(AgentToolExecution.execution_status == status)
+        conditions.append(AgentToolExecution.execution_status == status)
+    query = select(AgentToolExecution).where(*conditions)
+    total = db.scalar(select(func.count()).select_from(AgentToolExecution).where(*conditions)) or 0
     rows = db.scalars(query.order_by(AgentToolExecution.created_at.desc())
                       .offset((page - 1) * page_size).limit(page_size)).all()
     return {'items': [{'id': row.id, 'run_id': row.run_id, 'user_id': row.user_id, 'tool_name': row.tool_name,
         'arguments': row.arguments, 'authorization_status': row.authorization_status,
         'execution_status': row.execution_status, 'result_summary': row.result_summary,
         'error_code': row.error_code, 'duration_ms': row.duration_ms, 'created_at': row.created_at} for row in rows],
-        'page': page, 'page_size': page_size}
+        'page': page, 'page_size': page_size, 'total': total}
 
 
 @router.get('/tools')

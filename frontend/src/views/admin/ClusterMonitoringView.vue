@@ -98,7 +98,8 @@ function showDetail(kind, name) {
     <el-alert v-if="error" :title="data ? '集群概览刷新失败，展示上次成功的数据' : '集群概览加载失败，请刷新重试'" type="error" :closable="false" />
     <el-alert v-for="message in data?.warnings" :key="message" :title="message" type="warning" :closable="false" />
     <el-alert v-if="componentsFailed || disksFailed || targetsFailed" title="组件、根分区或采集目标刷新失败，已有数据可能过期" type="warning" :closable="false" />
-    <div class="health" aria-label="集群健康概览">
+    <nav class="cluster-sections" aria-label="集群监控分区"><a href="#cluster-health">健康概览</a><a href="#cluster-resources">资源使用</a><a href="#cluster-nodes">节点分布</a><a v-if="data" href="#cluster-workspaces">工作空间</a><a href="#cluster-issues">异常与组件</a></nav>
+    <div id="cluster-health" class="health" aria-label="集群健康概览">
       <article v-for="item in health" :key="item.label" class="monitor-panel"
                :class="{ bad: item.bad, unknown: item.value == null }">
         <div>
@@ -112,7 +113,7 @@ function showDetail(kind, name) {
       </article>
     </div>
 
-    <div ref="scope" class="scope">
+    <div id="cluster-resources" ref="scope" class="scope">
       <MonitoringTrends ref="trends" :scope="selected ? 'node' : 'cluster'" :name="selected" @status="trendStatus = $event">
         <template #controls>
           <div class="selector">
@@ -129,7 +130,7 @@ function showDetail(kind, name) {
       </MonitoringTrends>
     </div>
     <MonitoringAllocation v-if="resource" :resource="resource" :name="selected" />
-    <section class="distribution">
+    <section id="cluster-nodes" class="distribution">
       <header class="monitor-header">
         <h2 class="section-title">节点资源分布</h2>
         <span class="monitor-note">CPU、内存取自 Metrics Server · 根分区取自 Prometheus</span>
@@ -156,7 +157,7 @@ function showDetail(kind, name) {
       <div v-else class="empty-hint">{{ error ? '节点数据暂不可用' : '暂无节点' }}</div>
     </section>
 
-    <section v-if="data" class="table-surface">
+    <section v-if="data" id="cluster-workspaces" class="table-surface">
       <div class="table-heading">
         <h2>用户工作空间</h2>
         <span>异常优先 · {{ namespaces.length }} 个命名空间记录</span>
@@ -181,11 +182,11 @@ function showDetail(kind, name) {
           <template #default="{row}">{{ row.requests_estimated ? '约 ' : '' }}{{ formatMemory(row.memory_requests_bytes) }} / {{ formatMemory(row.memory_usage_bytes) }}</template>
         </el-table-column>
         <el-table-column label="详情" width="72" fixed="right">
-          <template #default="{row}"><el-button link type="primary" :disabled="!row.namespace_exists" @click="showDetail('namespace', row.namespace_name)">查看</el-button></template>
+          <template #default="{row}"><div class="table-actions"><el-button link type="primary" :disabled="!row.namespace_exists" @click="showDetail('namespace', row.namespace_name)">查看</el-button></div></template>
         </el-table-column>
       </el-table>
     </section>
-    <MonitoringIssues :overview="data" :components="components" :targets="targets" @node="name => showDetail('node', name)" />
+    <div id="cluster-issues"><MonitoringIssues :overview="data" :components="components" :targets="targets" @node="name => showDetail('node', name)" /></div>
     <el-drawer append-to-body destroy-on-close :model-value="Boolean(detailTarget)" @close="detailTarget = null"
                :title="(detailTarget?.kind === 'node' ? '节点 · ' : '命名空间 · ') + (detailTarget?.name || '')" size="min(92%, 1160px)">
       <el-skeleton v-if="detailLoading" animated :rows="6" />
@@ -210,6 +211,9 @@ function showDetail(kind, name) {
 </template>
 
 <style scoped>
+.cluster-sections { display:flex; flex-wrap:wrap; gap:8px; margin:16px 0; }
+.cluster-sections a { padding:8px 12px; border:1px solid var(--border); border-radius:8px; background:var(--surface); color:var(--text-secondary); text-decoration:none; font-size:12px; }
+.cluster-sections a:hover { color:var(--primary); border-color:var(--primary); }
 .cluster { container-type: inline-size; font-variant-numeric: tabular-nums; }
 .page-heading { align-items: center; margin-bottom: 14px; }
 .page-actions { gap: 14px; }
@@ -225,8 +229,8 @@ function showDetail(kind, name) {
 .unavailable { --tone: var(--danger); }
 .el-alert { margin-bottom: 12px; }
 .health { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: var(--panel-gap); }
-.health article { display: flex; justify-content: space-between; align-items: center; color: var(--text-secondary); font-size: 13px; --tone: #10825b; --tint: #ebf9f3; }
-.health article.bad { --tone: var(--danger); --tint: #fff0f0; }
+.health article { display: flex; justify-content: space-between; align-items: center; color: var(--text-secondary); font-size: 13px; --tone: var(--success); --tint: var(--success-soft); }
+.health article.bad { --tone: var(--danger); --tint: var(--danger-soft); }
 .health article.unknown { --tone: var(--text-disabled); --tint: var(--surface-muted); }
 .health svg { width: 40px; height: 40px; padding: 9px; border-radius: 12px; background: var(--tint); color: var(--tone); flex: none; }
 .count, .missing { margin-top: 7px; font-size: 16px; }
@@ -237,8 +241,8 @@ function showDetail(kind, name) {
 .distribution, .table-surface { margin-top: var(--section-gap); }
 .distribution > header { margin-bottom: 14px; }
 .node-card { position: relative; transition: border-color .18s, box-shadow .18s; }
-.node-card:hover { border-color: #a4bff7; }
-.node-card.chosen { border-color: var(--primary); box-shadow: 0 0 0 2px #2563eb15; }
+.node-card:hover { border-color: #b9b3f7; box-shadow: var(--panel-shadow-hover); }
+.node-card.chosen { border-color: var(--primary); box-shadow: 0 0 0 2px rgb(91 76 240 / 12%); }
 .node-card.chosen .node-button { color: var(--primary); }
 .node-button { max-width: 100%; background: transparent; color: var(--text-primary); cursor: pointer; border: 0; padding: 0; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; text-align: left; }
 .node-button::after { content: ''; position: absolute; inset: 0; border-radius: var(--panel-radius); }

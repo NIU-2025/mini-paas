@@ -11,6 +11,7 @@ const states = { no_match: '暂无匹配内容', no_data: '当前范围暂无可
 let controller
 async function run() {
   if (!form.query.trim() || loading.value) return
+  if (props.admin && form.scope !== 'platform' && form.target_user_id && (!/^[1-9]\d*$/.test(form.target_user_id.trim()) || !Number.isSafeInteger(Number(form.target_user_id)))) { error.value = '用户 ID 必须为有效正整数'; return }
   const args = { query: form.query.trim() }
   if (form.document_type) args.document_type = form.document_type
   if (form.period) args.period = form.period
@@ -30,7 +31,8 @@ onUnmounted(() => controller?.abort())
 </script>
 <template>
   <el-drawer :model-value="true" title="知识检索" size="min(96vw, 720px)" @closed="emit('close')">
-    <el-input v-model="form.query" type="textarea" :rows="3" maxlength="1000" placeholder="输入问题、命令或错误码" />
+    <div class="search-intro"><strong>从已入库文档查找依据</strong><p>按问题、命令或错误码检索；结果只包含当前账号有权访问的内容。</p></div>
+    <el-input v-model="form.query" aria-label="检索问题" type="textarea" :rows="3" maxlength="1000" placeholder="输入问题、命令或错误码" />
     <section>
       <el-select v-model="form.document_type" clearable placeholder="全部类型">
         <el-option v-for="(label, key) in types" :key="key" :label="label" :value="key" />
@@ -48,7 +50,7 @@ onUnmounted(() => controller?.abort())
     <template v-if="result">
       <p>{{ states[result.status] || '检索状态未知' }} · {{ ({ hybrid:'混合召回', dense:'语义召回', bm25:'全文召回', none:'未召回' })[result.retrieval_mode] || '召回状态未知' }}
         · {{ ({ available:'已重排', unavailable:'重排不可用', skipped:'未重排', not_configured:'未配置重排' })[result.rerank_status] || '重排状态未知' }} · {{ result.duration_ms == null ? '耗时未知' : result.duration_ms + ' ms' }}</p>
-      <el-alert v-for="w in result.warnings" :key="w" :title="w" type="warning" :closable="false"/>
+      <el-alert v-for="w in result.warnings || []" :key="w" :title="w" type="warning" :closable="false"/>
       <article v-for="item in result.hits" :key="item.chunk_uid">
         <el-button type="primary" link @click="selected = item">[{{ item.source_id }}] {{ item.title }} · V{{ item.version_number }}</el-button>
         <p>{{ locator(item.source_locator) }}</p>
@@ -59,7 +61,10 @@ onUnmounted(() => controller?.abort())
   </el-drawer>
 </template>
 <style scoped>
+.search-intro { margin-bottom:16px; padding:16px; border:1px solid var(--border); border-radius:10px; background:var(--surface-muted); }
+.search-intro p { margin:7px 0 0; line-height:1.6; }
 section { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin:16px 0 }
 article { padding:16px; margin:16px 0; border-radius:10px; background:var(--el-fill-color-lighter); white-space:pre-wrap; overflow-wrap:anywhere }
 p { color:var(--text-secondary); font-size:13px }
+@media(max-width:480px) { section { grid-template-columns:1fr; } }
 </style>

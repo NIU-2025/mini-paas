@@ -6,8 +6,8 @@ import { formatRunTime } from '../utils/agent-monitoring'
 
 const props = defineProps({ id: { type: Number, required: true } })
 const emit = defineEmits(['close'])
-const data = ref(null), error = ref('')
-const controller = new AbortController()
+const data = ref(null), error = ref(''), loading = ref(false)
+let controller
 const names = {
   cpu: 'CPU 使用量', memory: '内存使用量', disk: '根分区使用率', read: '磁盘读取', write: '磁盘写入',
   receive: '网络接收', transmit: '网络发送', throttling: 'CPU 限流率', not_ready: '未就绪节点',
@@ -30,18 +30,24 @@ function metricName(key) {
   if (data.value.scope_type === 'platform' && ['cpu', 'memory'].includes(key)) return key === 'cpu' ? 'CPU 使用率' : '内存使用率'
   return names[key] || key
 }
-onMounted(async () => {
-  try { data.value = (await reportSnapshot(props.id, controller.signal)).data }
-  catch (e) { if (!controller.signal.aborted) error.value = message(e) }
-})
-onUnmounted(() => controller.abort())
+async function load() {
+  controller?.abort()
+  const request = controller = new AbortController()
+  loading.value = true
+  try { data.value = (await reportSnapshot(props.id, request.signal)).data; error.value = '' }
+  catch (e) { if (!request.signal.aborted) error.value = message(e) }
+  finally { if (!request.signal.aborted) loading.value = false }
+}
+onMounted(load)
+onUnmounted(() => controller?.abort())
 </script>
 
 <template>
   <el-drawer :model-value="true" append-to-body size="min(96vw, 900px)" title="每日快照" @closed="emit('close')">
-    <el-alert v-if="error" type="error" :title="error" :closable="false" />
-    <el-skeleton v-else-if="!data" animated :rows="6" />
-    <template v-else>
+    <el-alert v-if="error" type="error" :title="data ? error + '，显示上次获取的快照' : error" :closable="false"><el-button text :loading="loading" @click="load">重试</el-button></el-alert>
+    <el-skeleton v-if="loading && !data" animated :rows="6" />
+    <template v-if="data">
+      <div class="snapshot-heading"><div><strong>采集概览</strong><p>展示选定日期的采集数据与覆盖情况。</p></div><el-button text :loading="loading" @click="load">刷新</el-button></div>
       <el-descriptions :column="2" border>
         <el-descriptions-item label="统计日期">{{ data.snapshot_date || '—' }}</el-descriptions-item>
         <el-descriptions-item label="统计范围">{{ data.scope_type === 'platform' ? '平台' : '用户 ' + data.scope_id }}</el-descriptions-item>
@@ -89,5 +95,7 @@ onUnmounted(() => controller.abort())
 
 <style scoped>
 h3 { font-size: 15px; margin: 24px 0 10px; }
+.snapshot-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; margin:16px 0; }
+.snapshot-heading p { color:var(--text-secondary); font-size:12px; margin:6px 0 0; }
 .el-alert { margin-top: 12px; }
 </style>

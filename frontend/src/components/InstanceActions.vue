@@ -35,7 +35,7 @@ function command(value) {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 14px;
+  gap: 6px;
 }
 .instance-actions .el-button+.el-button {
   margin-left: 0;

@@ -8,9 +8,13 @@ const emit = defineEmits(['node'])
 const selected = ref(null)
 const rows = computed(() => [...(props.components?.data || [])].sort((a, b) => Number(a.healthy === true) - Number(b.healthy === true)))
 const unhealthy = computed(() => rows.value.filter(c => c.healthy !== true).length)
-const nodes = computed(() => props.overview?.nodes?.filter(n => !n.ready) || [])
+const nodes = computed(() => props.overview?.nodes?.filter(n => n.ready !== true) || [])
 const targetRows = computed(() => [...(props.targets?.data?.items || [])].sort((a, b) => Number(b.health === 'down') - Number(a.health === 'down')))
-const issues = computed(() => nodes.value.length + (props.overview?.cluster.abnormal_pod_count || 0) + (props.overview?.pending_pvcs?.length || 0))
+const issues = computed(() => {
+  const overview = props.overview
+  if (!overview || !Array.isArray(overview.nodes) || overview.cluster?.abnormal_pod_count == null || !Array.isArray(overview.pending_pvcs)) return null
+  return nodes.value.length + overview.cluster.abnormal_pod_count + overview.pending_pvcs.length
+})
 
 function reason(row) {
   if (row.healthy) return ''
@@ -27,12 +31,13 @@ function reason(row) {
     <h2 class="section-title">异常与系统组件</h2>
     <el-collapse>
       <el-collapse-item name="resources">
-        <template #title><strong>异常资源</strong><span :class="{ danger: issues }">{{ overview ? issues + ' 个异常' : '暂无数据' }}</span></template>
+        <template #title><strong>异常资源</strong><span :class="{ danger: issues }">{{ issues == null ? '数据不完整' : issues + ' 个异常' }}</span></template>
         <p v-if="!overview">暂无资源状态</p>
         <p v-else-if="!overview.pending_pvcs">PVC 状态暂不可用</p>
-        <el-button v-for="item in nodes" :key="item.name" link type="danger" @click="emit('node', item.name)">{{ item.name }} · NotReady</el-button>
+        <el-button v-for="item in nodes" :key="item.name" link type="danger" @click="emit('node', item.name)">{{ item.name }} · {{ item.ready == null ? '状态未知' : 'NotReady' }}</el-button>
         <p v-for="item in overview?.pending_pvcs" :key="item.namespace + '/' + item.name">PVC Pending · {{ item.namespace }}/{{ item.name }}</p>
-        <MonitoringPods v-if="overview?.abnormal_pods.length" admin :pods="overview.abnormal_pods" />
+        <MonitoringPods v-if="overview?.abnormal_pods?.length" admin :pods="overview.abnormal_pods" />
+        <p v-else-if="overview && !overview.abnormal_pods">异常 Pod 数据暂不可用</p>
         <p v-else-if="overview">当前未发现异常 Pod</p>
       </el-collapse-item>
       <el-collapse-item name="components">
