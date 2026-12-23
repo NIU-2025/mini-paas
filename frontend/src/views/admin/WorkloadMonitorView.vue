@@ -1,14 +1,31 @@
 <script setup>
-import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { useRoute } from 'vue-router'
 import { listWorkloads, workloadDetail, workloadEvents, workloadLogs, workloadMetrics, workloadOperation, workloadOperationStatus } from '../../api/workloadMonitor'
 import { collectedAt, formatCpu, formatMemory } from '../../utils/monitoring'
 
 const MonitoringChart = defineAsyncComponent(() => import('../../components/MonitoringChart.vue'))
-const tabs = [{ value:'abnormal', label:'异常 Pod' }, { value:'cluster', label:'集群组件' }, { value:'platform', label:'平台服务' }, { value:'instances', label:'普通用户实例' }, { value:'other', label:'其他资源' }]
+const tabs = [{ value:'all', label:'全部 Pod' }, { value:'abnormal', label:'异常 Pod' }, { value:'cluster', label:'集群组件' }, { value:'platform', label:'平台服务' }, { value:'instances', label:'普通用户实例' }, { value:'other', label:'其他资源' }]
 const states = [{ value:'all', label:'全部' }, { value:'normal', label:'正常' }, { value:'starting', label:'启动中' }, { value:'abnormal', label:'异常' }, { value:'completed', label:'已完成' }, { value:'terminating', label:'终止中' }, { value:'unknown', label:'未知' }]
+const statItems = [
+  { key:'total', label:'可见 Pod', tone:'primary', hint:'当前筛选范围' },
+  { key:'normal', label:'正常', tone:'success', hint:'运行且就绪' },
+  { key:'starting', label:'启动中', tone:'warning', hint:'等待就绪' },
+  { key:'abnormal', label:'异常', tone:'danger', hint:'需要重点排查' },
+  { key:'completed', label:'已完成', tone:'info', hint:'任务已结束' },
+]
 const filters = reactive({ namespace:'', node:'', keyword:'', owner:'', instance:'' })
-const category = ref('abnormal'), state = ref('all'), noPod = ref(false), page = ref(1), pageSize = 20
+const route = useRoute()
+const categoryValues = new Set(tabs.map(item => item.value)), stateValues = new Set(states.map(item => item.value))
+function routeFilters() {
+  const nextCategory = categoryValues.has(route.query.category) ? route.query.category : 'abnormal'
+  let nextState = stateValues.has(route.query.status) ? route.query.status : 'all'
+  if (nextCategory === 'abnormal' && !['all', 'abnormal'].includes(nextState)) nextState = 'all'
+  return [nextCategory, nextState]
+}
+const [initialCategory, initialState] = routeFilters()
+const category = ref(initialCategory), state = ref(initialState), noPod = ref(false), page = ref(1), pageSize = 10
 const rows = ref([]), counts = ref(null), total = ref(null), missing = ref(null), collected = ref(null), metricsAvailable = ref(null)
 const loading = ref(false), failed = ref(false), loaded = ref(false)
 const snapshotId = ref(null)
@@ -21,6 +38,9 @@ const pollers = new Map()
 const lines = computed(() => Object.entries(history.value?.data?.series || {}).map(([key, value]) => ({ ...value, title: key === 'cpu' ? 'CPU' : '内存', color: key === 'cpu' ? '--primary' : '--chart-teal' })))
 function age(value) { const time = Date.parse(value); if (!Number.isFinite(time)) return '时间未知'; const minutes = Math.max(0, Math.floor((Date.now() - time) / 60000)); return minutes < 60 ? `${minutes} 分钟` : minutes < 1440 ? `${Math.floor(minutes / 60)} 小时` : `${Math.floor(minutes / 1440)} 天` }
 function utilization(used, limit) { if (limit == null || limit <= 0) return '未设置/不可计算'; if (used == null) return '暂无数据'; return `${(used * 100 / limit).toFixed(1)}%` }
+function usagePercent(used, limit) { if (used == null || limit == null || limit <= 0) return null; return Math.min(100, Math.max(0, used * 100 / limit)) }
+const stateTones = { normal:'success', abnormal:'danger', starting:'warning' }
+function stateTone(value) { return stateTones[value] || 'info' }
 
 async function refresh(reuse = false) {
   listController?.abort()
@@ -37,8 +57,14 @@ async function refresh(reuse = false) {
   finally { if (!controller.signal.aborted) loading.value = false }
 }
 function applyFilters() { page.value = 1; refresh() }
-function changeCategory(value) { category.value = value; noPod.value = false; if (value !== 'instances') { filters.owner = ''; filters.instance = '' }; page.value = 1; refresh() }
-function changeState(value) { state.value = value; if (category.value === 'abnormal' && !['all','abnormal'].includes(value)) category.value = 'instances'; page.value = 1; if (value !== 'all') noPod.value = false; refresh() }
+function changeCategory(value) { category.value = value; noPod.value = false; if (value === 'abnormal' && !['all','abnormal'].includes(state.value)) state.value = 'all'; if (value !== 'instances') { filters.owner = ''; filters.instance = '' }; page.value = 1; refresh() }
+function changeState(value) { state.value = value; if (category.value === 'abnormal' && !['all','abnormal'].includes(value)) category.value = 'all'; page.value = 1; if (value !== 'all') noPod.value = false; refresh() }
+function selectSummary(value) { category.value = 'all'; state.value = value; noPod.value = false; page.value = 1; refresh() }
+watch(() => [route.query.category, route.query.status], () => {
+  const [nextCategory, nextState] = routeFilters()
+  if (nextCategory === category.value && nextState === state.value) return
+  category.value = nextCategory; state.value = nextState; noPod.value = false; page.value = 1; refresh()
+})
 function showMissing(value) { noPod.value = value; state.value = 'all'; page.value = 1; refresh() }
 function abortDetail() { detailVersion++; detailController?.abort(); eventController?.abort(); historyController?.abort(); logController?.abort() }
 function closeDetail() { abortDetail(); selected.value = null; detail.value = events.value = history.value = logs.value = null }
@@ -132,62 +158,452 @@ async function clearResolved(id) {
   }
   clearTimeout(pollers.get(id)); pollers.delete(id); delete pending[id]
 }
-onMounted(() => { refresh(); refreshTimer = setInterval(refresh, 30000) })
+onMounted(() => { refresh(); refreshTimer = setInterval(refresh, 120000) })
 onUnmounted(() => { disposed = true; clearInterval(refreshTimer); listController?.abort(); abortDetail(); for (const timer of pollers.values()) clearTimeout(timer) })
 </script>
 
 <template>
   <main>
-    <div class="page-heading"><div><h1>工作负载监控</h1><p>查看集群组件、平台服务和普通用户实例。管理员实例不在此页面显示。</p></div><div class="page-actions"><el-button :loading="loading" @click="refresh()">刷新</el-button></div></div>
-    <p class="update-note">最近采集：{{ collectedAt(collected) }} · 每 30 秒刷新 · 指标来源：Metrics Server</p>
+    <div class="page-heading">
+      <div>
+        <p class="workload-eyebrow">WORKLOAD / MONITOR</p>
+        <h1>工作负载监控</h1>
+        <p>查看集群组件、平台服务和普通用户实例。管理员实例不在此页面显示。</p>
+      </div>
+      <div class="page-actions">
+        <span class="live-pill"><i></i>每 2 分钟刷新</span>
+        <el-button :loading="loading" @click="refresh()">刷新</el-button>
+      </div>
+    </div>
+    <p class="update-note">最近采集：{{ collectedAt(collected) }} · 指标来源：Metrics Server</p>
     <el-alert v-if="failed" :title="loaded ? '刷新失败，以下为上次获取的数据' : '工作负载数据暂不可用，请重试'" type="error" :closable="false"><el-button text @click="refresh()">重试</el-button></el-alert>
     <el-alert v-if="loaded && !metricsAvailable" title="Metrics Server 暂不可用，基础数据仍可查看" type="warning" :closable="false" />
+
     <div class="workload-stats">
-      <button v-for="item in [{key:'total',label:'可见 Pod'},{key:'normal',label:'正常'},{key:'starting',label:'启动中'},{key:'abnormal',label:'异常'},{key:'completed',label:'已完成'}]" :key="item.key" class="stat-card" :aria-pressed="state === (item.key === 'total' ? 'all' : item.key)" @click="changeState(item.key === 'total' ? 'all' : item.key)"><span>{{ item.label }}</span><strong>{{ counts ? counts[item.key] : '—' }}</strong></button>
+      <button v-for="item in statItems" :key="item.key" type="button" class="stat-card stat-tile" :class="`tone-${item.tone}`"
+        :aria-pressed="category === 'all' && !noPod && state === (item.key === 'total' ? 'all' : item.key)"
+        @click="selectSummary(item.key === 'total' ? 'all' : item.key)">
+        <span class="tile-label"><i></i>{{ item.label }}</span>
+        <strong>{{ counts ? counts[item.key] : '—' }}</strong>
+        <small>{{ item.hint }}</small>
+      </button>
     </div>
     <p class="update-note">统计基于名称、Namespace、节点和用户筛选，不随标签页或状态选择变化；无 Pod 实例另计。每次刷新重新获取快照。</p>
+
     <section class="table-surface">
-      <div class="table-heading"><div><h2>工作负载</h2><p>只读查看 Pod；实例操作以平台实例为目标。</p></div><span>{{ total == null ? '数量未知' : `共 ${total} 条` }}</span></div>
-      <el-tabs :model-value="category" class="workload-tabs" @update:model-value="changeCategory"><el-tab-pane v-for="tab in tabs" :key="tab.value" :label="tab.label" :name="tab.value" /></el-tabs>
-      <div class="filters"><el-input v-model.trim="filters.keyword" placeholder="Pod 名称" clearable @keyup.enter="applyFilters"/><el-input v-model.trim="filters.namespace" placeholder="Namespace" clearable @keyup.enter="applyFilters"/><el-input v-model.trim="filters.node" placeholder="节点" clearable @keyup.enter="applyFilters"/><el-input v-if="category === 'instances'" v-model.trim="filters.owner" placeholder="所属用户" clearable @keyup.enter="applyFilters"/><el-input v-if="category === 'instances'" v-model.trim="filters.instance" placeholder="实例名称" clearable @keyup.enter="applyFilters"/><el-select :model-value="state" aria-label="状态" @update:model-value="changeState"><el-option v-for="item in states" :key="item.value" :label="item.label" :value="item.value"/></el-select><el-button type="primary" @click="applyFilters">筛选</el-button></div>
-      <div v-if="category === 'instances'" class="subviews"><el-button :type="!noPod ? 'primary' : 'default'" @click="showMissing(false)">实例 Pod</el-button><el-button :type="noPod ? 'primary' : 'default'" @click="showMissing(true)">无 Pod 的实例（{{ missing ?? '—' }}）</el-button></div>
+      <div class="table-heading">
+        <div><h2>工作负载</h2><p>只读查看 Pod；实例操作以平台实例为目标。</p></div>
+        <span class="count-pill">{{ total == null ? '数量未知' : `共 ${total} 条` }}</span>
+      </div>
+      <el-tabs :model-value="category" class="workload-tabs" @update:model-value="changeCategory">
+        <el-tab-pane v-for="tab in tabs" :key="tab.value" :label="tab.label" :name="tab.value" />
+      </el-tabs>
+      <div class="filters">
+        <el-input v-model.trim="filters.keyword" placeholder="Pod 名称" clearable @keyup.enter="applyFilters"/>
+        <el-input v-model.trim="filters.namespace" placeholder="Namespace" clearable @keyup.enter="applyFilters"/>
+        <el-input v-model.trim="filters.node" placeholder="节点" clearable @keyup.enter="applyFilters"/>
+        <el-input v-if="category === 'instances' || filters.owner || filters.instance" v-model.trim="filters.owner" placeholder="所属用户" clearable @keyup.enter="applyFilters"/>
+        <el-input v-if="category === 'instances' || filters.owner || filters.instance" v-model.trim="filters.instance" placeholder="实例名称" clearable @keyup.enter="applyFilters"/>
+        <el-select :model-value="state" aria-label="状态" @update:model-value="changeState">
+          <el-option v-for="item in states" :key="item.value" :label="item.label" :value="item.value"/>
+        </el-select>
+        <el-button type="primary" @click="applyFilters">筛选</el-button>
+      </div>
+      <div v-if="category === 'instances'" class="subviews">
+        <el-button :type="!noPod ? 'primary' : 'default'" @click="showMissing(false)">实例 Pod</el-button>
+        <el-button :type="noPod ? 'primary' : 'default'" @click="showMissing(true)">无 Pod 的实例（{{ missing ?? '—' }}）</el-button>
+      </div>
       <el-table v-loading="loading" :data="rows" :empty-text="failed && !loaded ? '数据暂不可用' : '没有符合条件的数据'" :row-key="row => row.uid || 'instance-' + row.id">
-        <el-table-column :label="noPod ? '实例' : 'Pod / 控制器'" min-width="190"><template #default="{row}"><el-button v-if="!noPod" link type="primary" @click="openDetail(row)">{{ row.name }}</el-button><strong v-else>{{ row.name }}</strong><small v-if="!noPod">{{ row.controller ? row.controller.kind + ' / ' + row.controller.name : '控制器未知' }}{{ row.ownership_unverified ? ' · 归属待核实' : '' }}</small></template></el-table-column>
+        <el-table-column :label="noPod ? '实例' : 'Pod / 控制器'" min-width="190">
+          <template #default="{row}">
+            <el-button v-if="!noPod" link type="primary" class="pod-link" @click="openDetail(row)">{{ row.name }}</el-button>
+            <strong v-else>{{ row.name }}</strong>
+            <small v-if="!noPod">{{ row.controller ? row.controller.kind + ' / ' + row.controller.name : '控制器未知' }}{{ row.ownership_unverified ? ' · 归属待核实' : '' }}</small>
+          </template>
+        </el-table-column>
         <el-table-column prop="namespace" label="Namespace" min-width="135" />
-        <el-table-column v-if="category === 'instances'" label="实例 / 用户" min-width="170"><template #default="{row}">{{ row.instance_name || row.name }}<small>{{ row.owner_name }} · ID {{ row.owner_id }}</small></template></el-table-column>
-        <el-table-column v-if="!noPod" label="状态 / Ready" min-width="155"><template #default="{row}"><el-tag :type="row.state === 'normal' ? 'success' : row.state === 'abnormal' ? 'danger' : row.state === 'starting' ? 'warning' : 'info'">{{ row.state_text }}</el-tag><small>{{ row.ready_count == null ? 'Ready 未知' : `Ready ${row.ready_count}/${row.container_count}` }} · {{ row.state_reason || row.phase }}</small></template></el-table-column>
-        <el-table-column v-if="!noPod" label="节点 / 重启" min-width="150"><template #default="{row}">{{ row.node_name || '未调度' }}<small>重启 {{ row.restart_count ?? '未知' }} 次{{ row.state === 'normal' && row.restart_count > 0 ? ' · 需关注' : '' }}</small></template></el-table-column>
-        <el-table-column v-if="!noPod" label="CPU / 内存" min-width="150"><template #default="{row}">{{ formatCpu(row.cpu_usage_millicores) }}<small>{{ formatMemory(row.memory_usage_bytes) }}</small></template></el-table-column>
-        <el-table-column v-if="!noPod" label="创建至今" min-width="150"><template #default="{row}">{{ age(row.created_at) }}<small>{{ collectedAt(row.created_at) }}</small></template></el-table-column>
-        <el-table-column label="操作" min-width="250"><template #default="{row}"><el-button v-if="!noPod" link type="primary" @click="openDetail(row)">详情</el-button><template v-if="category === 'instances'"><el-button v-for="action in ['stop','restart','delete']" :key="action" link :type="action === 'delete' ? 'danger' : 'primary'" :disabled="!enabled(row, action)" @click="act(row, action)">{{ {stop:'停止实例',restart:'重启实例',delete:'删除实例'}[action] }}</el-button><small v-if="pending[row.instance_id || row.id]">{{ pending[row.instance_id || row.id].status }} · {{ pending[row.instance_id || row.id].message }} <el-button link @click="clearResolved(row.instance_id || row.id)">清除提示</el-button></small></template></template></el-table-column>
+        <el-table-column v-if="category === 'instances'" label="实例 / 用户" min-width="170">
+          <template #default="{row}">{{ row.instance_name || row.name }}<small>{{ row.owner_name }} · ID {{ row.owner_id }}</small></template>
+        </el-table-column>
+        <el-table-column v-if="!noPod" label="状态 / Ready" min-width="155">
+          <template #default="{row}">
+            <el-tag :type="stateTone(row.state)" effect="light" round size="small">{{ row.state_text }}</el-tag>
+            <small>{{ row.ready_count == null ? 'Ready 未知' : `Ready ${row.ready_count}/${row.container_count}` }} · {{ row.state_reason || row.phase }}</small>
+          </template>
+        </el-table-column>
+        <el-table-column v-if="!noPod" label="节点 / 重启" min-width="150">
+          <template #default="{row}">{{ row.node_name || '未调度' }}<small>重启 {{ row.restart_count ?? '未知' }} 次{{ row.state === 'normal' && row.restart_count > 0 ? ' · 需关注' : '' }}</small></template>
+        </el-table-column>
+        <el-table-column v-if="!noPod" label="CPU / 内存" min-width="150">
+          <template #default="{row}"><span class="metric-strong">{{ formatCpu(row.cpu_usage_millicores) }}</span><small>{{ formatMemory(row.memory_usage_bytes) }}</small></template>
+        </el-table-column>
+        <el-table-column v-if="!noPod" label="创建至今" min-width="150">
+          <template #default="{row}">{{ age(row.created_at) }}<small>{{ collectedAt(row.created_at) }}</small></template>
+        </el-table-column>
+        <el-table-column label="操作" min-width="250">
+          <template #default="{row}">
+            <div class="table-actions">
+              <el-button v-if="!noPod" link type="primary" @click="openDetail(row)">详情</el-button>
+              <template v-if="category === 'instances'">
+                <el-button v-for="action in ['stop','restart','delete']" :key="action" link :type="action === 'delete' ? 'danger' : 'primary'" :disabled="!enabled(row, action)" @click="act(row, action)">{{ {stop:'停止实例',restart:'重启实例',delete:'删除实例'}[action] }}</el-button>
+              </template>
+            </div>
+            <small v-if="category === 'instances' && pending[row.instance_id || row.id]">{{ pending[row.instance_id || row.id].status }} · {{ pending[row.instance_id || row.id].message }} <el-button link @click="clearResolved(row.instance_id || row.id)">清除提示</el-button></small>
+          </template>
+        </el-table-column>
       </el-table>
-      <div class="table-pagination"><el-pagination v-model:current-page="page" :page-size="pageSize" :total="total || 0" layout="prev, pager, next" @current-change="() => refresh(true)" /></div>
+      <div class="table-pagination">
+        <el-pagination v-model:current-page="page" :page-size="pageSize" :total="total || 0" layout="total, prev, pager, next" @current-change="() => refresh(true)" />
+      </div>
     </section>
-    <el-drawer :model-value="!!selected" :title="selected?.name || 'Pod 详情'" size="min(900px, 96vw)" destroy-on-close @close="closeDetail">
-      <el-skeleton v-if="detailLoading" :rows="6" animated />
-      <el-empty v-else-if="detailError" description="Pod 详情暂不可用或已变化"><el-button @click="openDetail(selected)">重试</el-button></el-empty>
-      <template v-else-if="detail">
-        <div class="detail-intro"><strong>{{ detail.name }}</strong><span>{{ detail.state_text }} · {{ detail.state_reason || detail.phase }}</span><p>UID {{ detail.uid }} · {{ detail.namespace }} · {{ detail.node_name || '未调度' }}</p><p>Pod IP {{ detail.pod_ip || '暂无' }} · 创建 {{ collectedAt(detail.created_at) }}</p><p>{{ detail.controller ? detail.controller.kind + ' / ' + detail.controller.name : '控制器未知' }} · Ready {{ detail.ready_count == null ? '未知' : `${detail.ready_count}/${detail.container_count}` }} · 重启 {{ detail.restart_count ?? '未知' }} 次</p><p v-if="detail.instance_id">实例 {{ detail.instance_name }} · 用户 {{ detail.owner_name }}（ID {{ detail.owner_id }}）</p><p v-if="detail.ownership_unverified">归属待核实，仅可查看。</p></div>
-        <h3>资源概览</h3><p class="hint">当前用量：Metrics Server · {{ collectedAt(detail.metrics_collected_at) }}；申请与限制：Kubernetes。{{ detail.requests_estimated ? '部分资源申请为估算值。' : '' }}</p>
-        <div class="resource-grid"><div><b>CPU</b><span>使用 {{ formatCpu(detail.cpu_usage_millicores) }}</span><span>申请 {{ detail.cpu_requests_millicores == null ? '未设置/未知' : formatCpu(detail.cpu_requests_millicores) }}</span><span>限制 {{ detail.cpu_limits_millicores == null ? '未设置/未知' : formatCpu(detail.cpu_limits_millicores) }}</span><span>相对限制 {{ utilization(detail.cpu_usage_millicores, detail.cpu_limits_millicores) }}</span></div><div><b>内存</b><span>使用 {{ formatMemory(detail.memory_usage_bytes) }}</span><span>申请 {{ detail.memory_requests_bytes == null ? '未设置/未知' : formatMemory(detail.memory_requests_bytes) }}</span><span>限制 {{ detail.memory_limits_bytes == null ? '未设置/未知' : formatMemory(detail.memory_limits_bytes) }}</span><span>相对限制 {{ utilization(detail.memory_usage_bytes, detail.memory_limits_bytes) }}</span></div></div>
-        <h3>容器</h3><el-table :data="detail.containers" empty-text="暂无容器数据"><el-table-column prop="name" label="容器" min-width="130"/><el-table-column label="类型" width="80"><template #default="{row}">{{ row.kind === 'init' ? '初始化' : '普通' }}</template></el-table-column><el-table-column label="状态 / 原因" min-width="130"><template #default="{row}">{{ row.state }} · {{ row.reason || '—' }}</template></el-table-column><el-table-column label="Ready / 重启" min-width="125"><template #default="{row}">{{ row.ready == null ? '未知' : row.ready ? '是' : '否' }} / {{ row.restarts ?? '未知' }}</template></el-table-column><el-table-column prop="last_reason" label="上次终止" min-width="120"/><el-table-column label="当前 CPU / 内存" min-width="150"><template #default="{row}">{{ formatCpu(row.cpu_usage_millicores) }} / {{ formatMemory(row.memory_usage_bytes) }}</template></el-table-column><el-table-column label="申请 / 限制" min-width="200"><template #default="{row}">CPU {{ row.cpu_requests_millicores ?? '未设置' }} / {{ row.cpu_limits_millicores ?? '未设置' }} m<br>内存 {{ row.memory_requests_bytes == null ? '未设置' : formatMemory(row.memory_requests_bytes) }} / {{ row.memory_limits_bytes == null ? '未设置' : formatMemory(row.memory_limits_bytes) }}</template></el-table-column></el-table>
-        <div class="detail-heading"><div><h3>资源趋势</h3><p class="hint">Prometheus · 当前 Pod 名称；重建后的历史受监控保留及标签限制。</p></div><el-select v-model="range" aria-label="趋势时间范围" @change="loadHistory"><el-option label="1 小时" value="1h"/><el-option label="6 小时" value="6h"/><el-option label="24 小时" value="24h"/></el-select></div>
-        <el-alert v-if="historyError || history?.status === 'unavailable'" title="历史指标暂不可用" type="warning" :closable="false"><el-button text @click="loadHistory">重试</el-button></el-alert><el-skeleton v-else-if="historyLoading" :rows="3" animated/><p v-else-if="!history?.point_count" class="hint">暂无历史数据</p><template v-else><el-alert v-if="history.status === 'partial'" :title="history.warnings?.join('；') || '部分历史指标不可用'" type="warning" :closable="false"/><p class="hint">查询截至 {{ collectedAt(history.collected_at) }}</p><div class="charts"><div v-for="line in lines" :key="line.title"><strong>{{ line.title }} · {{ line.unit }}</strong><MonitoringChart v-if="line.values?.some(Number.isFinite)" :times="history.data.timestamps" :lines="[line]" :unit="line.unit" /><p v-else class="hint">{{ line.status === 'unavailable' ? '指标不可用' : '暂无历史数据' }}</p></div></div></template>
-        <div class="detail-heading"><h3>最近事件</h3><el-button :loading="eventsLoading" text @click="loadEvents">刷新</el-button></div><el-alert v-if="eventError" title="事件暂不可用" type="warning" :closable="false"/><el-table v-else :data="events?.data || []" empty-text="暂无事件；不代表故障不存在"><el-table-column label="时间" min-width="170"><template #default="{row}">{{ collectedAt(row.time) }}</template></el-table-column><el-table-column prop="type" label="类型" width="90"/><el-table-column prop="reason" label="原因" min-width="120"/><el-table-column prop="count" label="次数" width="75"/><el-table-column prop="message" label="信息" min-width="220"/></el-table>
-        <div class="detail-heading"><h3>容器日志</h3><div class="log-controls"><el-select v-model="container" aria-label="容器" @change="loadLogs"><el-option v-for="item in detail.containers" :key="item.name" :label="item.name + (item.kind === 'init' ? '（初始化）' : '')" :value="item.name"/></el-select><el-select v-model="tail" aria-label="日志行数" @change="loadLogs"><el-option v-for="n in [100,200,500]" :key="n" :label="`${n} 行`" :value="n"/></el-select><el-button :loading="logsLoading" @click="loadLogs">刷新</el-button></div></div><el-alert v-if="logError" title="日志暂不可用，请重试或确认容器仍存在" type="warning" :closable="false"/><template v-else-if="logs"><p class="hint">已脱敏 · {{ collectedAt(logs.collected_at) }}{{ logs.data?.truncated ? ' · 内容已截断' : '' }}</p><pre>{{ logs.data?.logs || '暂无日志' }}</pre></template>
+
+    <el-drawer :model-value="!!selected" size="min(940px, 96vw)" append-to-body destroy-on-close class="workload-drawer" @close="closeDetail">
+      <template #header>
+        <div class="drawer-heading">
+          <span class="drawer-eyebrow">POD DETAIL</span>
+          <strong>{{ selected?.name || 'Pod 详情' }}</strong>
+          <span v-if="detail" class="drawer-sub">{{ detail.namespace }} · {{ detail.node_name || '未调度' }}</span>
+        </div>
       </template>
+      <el-skeleton v-if="detailLoading" :rows="6" animated />
+      <el-empty v-else-if="detailError" description="Pod 详情暂不可用或已变化">
+        <el-button type="primary" @click="openDetail(selected)">重试</el-button>
+      </el-empty>
+      <div v-else-if="detail" class="detail-body">
+        <section class="detail-hero">
+          <div class="hero-top">
+            <el-tag :type="stateTone(detail.state)" effect="dark" round>{{ detail.state_text }}</el-tag>
+            <span class="hero-reason">{{ detail.state_reason || detail.phase }}</span>
+          </div>
+          <h3>{{ detail.name }}</h3>
+          <div class="hero-meta">
+            <div><em>Namespace</em><span>{{ detail.namespace }}</span></div>
+            <div><em>节点</em><span>{{ detail.node_name || '未调度' }}</span></div>
+            <div><em>Pod IP</em><span>{{ detail.pod_ip || '暂无' }}</span></div>
+            <div><em>创建时间</em><span>{{ collectedAt(detail.created_at) }}</span></div>
+            <div><em>控制器</em><span>{{ detail.controller ? detail.controller.kind + ' / ' + detail.controller.name : '控制器未知' }}</span></div>
+            <div><em>Ready / 重启</em><span>{{ detail.ready_count == null ? '未知' : `${detail.ready_count}/${detail.container_count}` }} · 重启 {{ detail.restart_count ?? '未知' }} 次</span></div>
+          </div>
+          <div class="hero-foot">
+            <span class="mono">UID {{ detail.uid }}</span>
+            <span v-if="detail.instance_id">实例 {{ detail.instance_name }} · 用户 {{ detail.owner_name }}（ID {{ detail.owner_id }}）</span>
+            <span v-if="detail.ownership_unverified" class="hero-warn">归属待核实，仅可查看</span>
+          </div>
+        </section>
+
+        <section class="detail-section">
+          <div class="section-head">
+            <div>
+              <h3>资源概览</h3>
+              <p class="hint">当前用量：Metrics Server · {{ collectedAt(detail.metrics_collected_at) }}；申请与限制：Kubernetes。{{ detail.requests_estimated ? '部分资源申请为估算值。' : '' }}</p>
+            </div>
+          </div>
+          <div class="resource-grid">
+            <article class="resource-card res-cpu">
+              <div class="res-head">
+                <span class="res-badge">CPU</span>
+                <strong>{{ formatCpu(detail.cpu_usage_millicores) }}</strong>
+              </div>
+              <div class="res-bar"><i :style="{ width: `${usagePercent(detail.cpu_usage_millicores, detail.cpu_limits_millicores) ?? 0}%` }"></i></div>
+              <dl class="res-facts">
+                <div><dt>申请</dt><dd>{{ detail.cpu_requests_millicores == null ? '未设置/未知' : formatCpu(detail.cpu_requests_millicores) }}</dd></div>
+                <div><dt>限制</dt><dd>{{ detail.cpu_limits_millicores == null ? '未设置/未知' : formatCpu(detail.cpu_limits_millicores) }}</dd></div>
+                <div><dt>相对限制</dt><dd>{{ utilization(detail.cpu_usage_millicores, detail.cpu_limits_millicores) }}</dd></div>
+              </dl>
+            </article>
+            <article class="resource-card res-mem">
+              <div class="res-head">
+                <span class="res-badge">内存</span>
+                <strong>{{ formatMemory(detail.memory_usage_bytes) }}</strong>
+              </div>
+              <div class="res-bar"><i :style="{ width: `${usagePercent(detail.memory_usage_bytes, detail.memory_limits_bytes) ?? 0}%` }"></i></div>
+              <dl class="res-facts">
+                <div><dt>申请</dt><dd>{{ detail.memory_requests_bytes == null ? '未设置/未知' : formatMemory(detail.memory_requests_bytes) }}</dd></div>
+                <div><dt>限制</dt><dd>{{ detail.memory_limits_bytes == null ? '未设置/未知' : formatMemory(detail.memory_limits_bytes) }}</dd></div>
+                <div><dt>相对限制</dt><dd>{{ utilization(detail.memory_usage_bytes, detail.memory_limits_bytes) }}</dd></div>
+              </dl>
+            </article>
+          </div>
+        </section>
+
+        <section class="detail-section">
+          <div class="section-head">
+            <div><h3>容器</h3><p class="hint">按容器查看状态、重启次数与资源申请。</p></div>
+          </div>
+          <div class="detail-table">
+            <el-table :data="detail.containers" empty-text="暂无容器数据">
+              <el-table-column prop="name" label="容器" min-width="130"/>
+              <el-table-column label="类型" width="80"><template #default="{row}">{{ row.kind === 'init' ? '初始化' : '普通' }}</template></el-table-column>
+              <el-table-column label="状态 / 原因" min-width="130"><template #default="{row}">{{ row.state }} · {{ row.reason || '—' }}</template></el-table-column>
+              <el-table-column label="Ready / 重启" min-width="125"><template #default="{row}">{{ row.ready == null ? '未知' : row.ready ? '是' : '否' }} / {{ row.restarts ?? '未知' }}</template></el-table-column>
+              <el-table-column prop="last_reason" label="上次终止" min-width="120"/>
+              <el-table-column label="当前 CPU / 内存" min-width="150"><template #default="{row}">{{ formatCpu(row.cpu_usage_millicores) }} / {{ formatMemory(row.memory_usage_bytes) }}</template></el-table-column>
+              <el-table-column label="申请 / 限制" min-width="200"><template #default="{row}">CPU {{ row.cpu_requests_millicores ?? '未设置' }} / {{ row.cpu_limits_millicores ?? '未设置' }} m<br>内存 {{ row.memory_requests_bytes == null ? '未设置' : formatMemory(row.memory_requests_bytes) }} / {{ row.memory_limits_bytes == null ? '未设置' : formatMemory(row.memory_limits_bytes) }}</template></el-table-column>
+            </el-table>
+          </div>
+        </section>
+
+        <section class="detail-section">
+          <div class="section-head">
+            <div><h3>资源趋势</h3><p class="hint">Prometheus · 当前 Pod 名称；重建后的历史受监控保留及标签限制。</p></div>
+            <el-select v-model="range" aria-label="趋势时间范围" @change="loadHistory">
+              <el-option label="1 小时" value="1h"/><el-option label="6 小时" value="6h"/><el-option label="24 小时" value="24h"/>
+            </el-select>
+          </div>
+          <el-alert v-if="historyError || history?.status === 'unavailable'" title="历史指标暂不可用" type="warning" :closable="false"><el-button text @click="loadHistory">重试</el-button></el-alert>
+          <el-skeleton v-else-if="historyLoading" :rows="3" animated/>
+          <p v-else-if="!history?.point_count" class="hint">暂无历史数据</p>
+          <template v-else>
+            <el-alert v-if="history.status === 'partial'" :title="history.warnings?.join('；') || '部分历史指标不可用'" type="warning" :closable="false"/>
+            <p class="hint">查询截至 {{ collectedAt(history.collected_at) }}</p>
+            <div class="charts">
+              <div v-for="line in lines" :key="line.title" class="chart-card">
+                <div class="chart-head">
+                  <span class="chart-dot" :class="line.title === 'CPU' ? 'cpu' : 'mem'"></span>
+                  <strong>{{ line.title }}</strong>
+                  <em>{{ line.unit }}</em>
+                </div>
+                <MonitoringChart v-if="line.values?.some(Number.isFinite)" :times="history.data.timestamps" :lines="[line]" :unit="line.unit" />
+                <p v-else class="hint">{{ line.status === 'unavailable' ? '指标不可用' : '暂无历史数据' }}</p>
+              </div>
+            </div>
+          </template>
+        </section>
+
+        <section class="detail-section">
+          <div class="section-head">
+            <div><h3>最近事件</h3><p class="hint">Pod 相关事件与告警记录。</p></div>
+            <el-button :loading="eventsLoading" text @click="loadEvents">刷新</el-button>
+          </div>
+          <el-alert v-if="eventError" title="事件暂不可用" type="warning" :closable="false"/>
+          <div v-else class="detail-table">
+            <el-table :data="events?.data || []" empty-text="暂无事件；不代表故障不存在">
+              <el-table-column label="时间" min-width="170"><template #default="{row}">{{ collectedAt(row.time) }}</template></el-table-column>
+              <el-table-column prop="type" label="类型" width="90"/>
+              <el-table-column prop="reason" label="原因" min-width="120"/>
+              <el-table-column prop="count" label="次数" width="75"/>
+              <el-table-column prop="message" label="信息" min-width="220"/>
+            </el-table>
+          </div>
+        </section>
+
+        <section class="detail-section">
+          <div class="section-head">
+            <div><h3>容器日志</h3></div>
+            <div class="log-controls">
+              <el-select v-model="container" aria-label="容器" @change="loadLogs">
+                <el-option v-for="item in detail.containers" :key="item.name" :label="item.name + (item.kind === 'init' ? '（初始化）' : '')" :value="item.name"/>
+              </el-select>
+              <el-select v-model="tail" aria-label="日志行数" @change="loadLogs">
+                <el-option v-for="n in [100,200,500]" :key="n" :label="`${n} 行`" :value="n"/>
+              </el-select>
+              <el-button :loading="logsLoading" @click="loadLogs">刷新</el-button>
+            </div>
+          </div>
+          <el-alert v-if="logError" title="日志暂不可用，请重试或确认容器仍存在" type="warning" :closable="false"/>
+          <div v-else-if="logs" class="log-shell">
+            <div class="log-bar">
+              <span class="log-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span>已脱敏 · {{ collectedAt(logs.collected_at) }}{{ logs.data?.truncated ? ' · 内容已截断' : '' }}</span>
+            </div>
+            <pre>{{ logs.data?.logs || '暂无日志' }}</pre>
+          </div>
+        </section>
+      </div>
     </el-drawer>
   </main>
 </template>
 
 <style scoped>
-.update-note,.hint { color:var(--text-secondary); font-size:12px; line-height:1.6; }
-.workload-stats { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:12px; margin:16px 0; }
-.workload-stats button { text-align:left; cursor:pointer; font:inherit; }
-.workload-stats button[aria-pressed=true] { border-color:var(--primary); }
-.workload-tabs { padding:0 20px; }.filters,.subviews { display:flex; flex-wrap:wrap; gap:10px; padding:0 20px 16px; }.filters .el-input,.filters .el-select { width:150px; }
-small { display:block; margin-top:5px; color:var(--text-secondary); overflow-wrap:anywhere; }.detail-intro { padding:16px; background:var(--surface-muted); border-radius:10px; overflow-wrap:anywhere; }.detail-intro strong,.detail-intro span { display:block; }.detail-intro p { color:var(--text-secondary); font-size:12px; }
-.resource-grid,.charts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }.resource-grid>div,.charts>div { padding:14px; border:1px solid var(--border); border-radius:10px; }.resource-grid span { display:block; margin-top:8px; font-size:12px; color:var(--text-secondary); }
-.detail-heading { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-top:20px; }.detail-heading h3 { margin:0; }.detail-heading .el-select { width:130px; }.log-controls { display:flex; gap:8px; flex-wrap:wrap; }pre { padding:14px; max-height:320px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; background:#192637; color:#def0fa; border-radius:8px; }
-@media(max-width:767px) { .workload-stats { grid-template-columns:repeat(2,minmax(0,1fr)); }.filters .el-input,.filters .el-select { width:100%; }.resource-grid,.charts { grid-template-columns:1fr; } }
+.workload-eyebrow {
+  margin: 0 0 10px !important;
+  color: var(--primary) !important;
+  font-family: var(--font-mono);
+  font-size: 10.5px !important;
+  font-weight: 600;
+  letter-spacing: .14em;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.workload-eyebrow::before {
+  content: '';
+  width: 18px;
+  height: 2px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, var(--primary), var(--accent));
+}
+.live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.live-pill i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.update-note, .hint { color: var(--text-secondary); font-size: 12px; line-height: 1.65; }
+.update-note { margin: 0 0 6px; }
+
+.workload-stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin: 16px 0 10px; }
+.stat-tile {
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  padding: 18px;
+  --tone: var(--primary);
+  --tone-soft: var(--primary-soft);
+  transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease;
+}
+.stat-tile:hover { transform: translateY(-2px); box-shadow: var(--panel-shadow-hover); }
+.stat-tile:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--tone-soft), var(--panel-shadow-hover); }
+.stat-tile.tone-success { --tone: var(--success); --tone-soft: var(--success-soft); }
+.stat-tile.tone-warning { --tone: var(--warning); --tone-soft: var(--warning-soft); }
+.stat-tile.tone-danger { --tone: var(--danger); --tone-soft: var(--danger-soft); }
+.stat-tile.tone-info { --tone: var(--info); --tone-soft: var(--info-soft); }
+.stat-tile::after { background: linear-gradient(90deg, var(--tone), transparent); }
+.stat-tile .tile-label { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 12.5px; }
+.tile-label i { width: 8px; height: 8px; border-radius: 50%; background: var(--tone); box-shadow: 0 0 0 3px var(--tone-soft); }
+.stat-tile strong { margin: 12px 0 4px; font-size: clamp(24px, 2vw, 30px); }
+.stat-tile small { color: var(--text-secondary); font-size: 11.5px; }
+.stat-tile[aria-pressed="true"] { border-color: var(--tone); box-shadow: 0 0 0 3px var(--tone-soft), var(--panel-shadow); }
+.stat-tile[aria-pressed="true"] strong { color: var(--tone); }
+
+.table-surface { margin-top: 8px; }
+.count-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+}
+.workload-tabs { padding: 0 20px; }
+.workload-tabs :deep(.el-tabs__header) { margin: 0; }
+.workload-tabs :deep(.el-tabs__nav-wrap) { overflow-x: auto; }
+.workload-tabs :deep(.el-tabs__nav-wrap::after) { display: none; }
+.workload-tabs :deep(.el-tabs__nav) { display: flex; gap: 4px; padding: 4px; background: var(--surface-muted); border-radius: 12px; }
+.workload-tabs :deep(.el-tabs__item) {
+  height: 34px;
+  line-height: 34px;
+  padding: 0 14px !important;
+  border-radius: 9px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  transition: background-color .16s ease, color .16s ease, box-shadow .16s ease;
+}
+.workload-tabs :deep(.el-tabs__item:hover) { color: var(--primary); }
+.workload-tabs :deep(.el-tabs__item.is-active) { background: var(--surface); color: var(--primary); box-shadow: 0 2px 8px rgb(21 27 53 / 10%); }
+.workload-tabs :deep(.el-tabs__active-bar) { display: none; }
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 14px 20px 16px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface-muted);
+}
+.filters .el-input, .filters .el-select { width: 160px; flex: 0 1 160px; }
+.filters .el-button { margin-left: auto; }
+.subviews { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 20px 14px; }
+
+small { display: block; margin-top: 4px; color: var(--text-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.pod-link { font-family: var(--font-mono); font-weight: 600; font-size: 13px; letter-spacing: -.01em; }
+.metric-strong { font-variant-numeric: tabular-nums; font-weight: 600; }
+
+/* ---------- Detail drawer ---------- */
+.drawer-heading { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.drawer-eyebrow { font-family: var(--font-mono); font-size: 10px; font-weight: 600; letter-spacing: .16em; color: var(--primary); }
+.drawer-heading strong { font-family: var(--font-display); font-size: 19px; font-weight: 700; letter-spacing: -.02em; color: var(--text-primary); overflow-wrap: anywhere; }
+.drawer-sub { color: var(--text-secondary); font-size: 12px; }
+.detail-body { display: flex; flex-direction: column; gap: 20px; }
+
+.detail-hero {
+  position: relative;
+  overflow: hidden;
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: linear-gradient(135deg, #f6f4ff 0%, #f1fbf8 62%, #ffffff 100%);
+  box-shadow: var(--panel-shadow);
+}
+.detail-hero::before { content: ''; position: absolute; inset: 0 0 auto; height: 3px; background: linear-gradient(90deg, var(--primary), var(--accent)); }
+.hero-top { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.hero-reason { color: var(--text-secondary); font-size: 12.5px; }
+.detail-hero h3 { margin: 12px 0 14px; font-family: var(--font-display); font-size: 22px; font-weight: 700; letter-spacing: -.02em; color: var(--text-primary); overflow-wrap: anywhere; }
+.hero-meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px 18px; }
+.hero-meta em { display: block; font-style: normal; margin-bottom: 3px; font-family: var(--font-mono); font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--text-secondary); }
+.hero-meta span { font-size: 13px; color: var(--text-primary); overflow-wrap: anywhere; }
+.hero-foot { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 16px; padding-top: 12px; border-top: 1px dashed var(--border-strong); color: var(--text-secondary); font-size: 12px; }
+.hero-foot .mono { font-family: var(--font-mono); font-size: 11.5px; overflow-wrap: anywhere; }
+.hero-warn { color: var(--danger); font-weight: 600; }
+
+.detail-section { display: flex; flex-direction: column; gap: 12px; }
+.section-head { display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+.section-head h3 { margin: 0; font-family: var(--font-display); font-size: 16px; font-weight: 700; letter-spacing: -.015em; color: var(--text-primary); }
+.section-head .el-select { width: 132px; }
+.hint { margin: 6px 0 0; }
+
+.resource-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.resource-card { padding: 16px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); box-shadow: 0 1px 2px rgb(21 27 53 / 4%); --res-tone: var(--primary); --res-soft: var(--primary-soft); }
+.res-mem { --res-tone: var(--accent-strong); --res-soft: var(--accent-soft); }
+.res-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.res-badge { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font-family: var(--font-mono); font-size: 11px; font-weight: 700; letter-spacing: .06em; color: var(--res-tone); background: var(--res-soft); }
+.res-head strong { font-family: var(--font-display); font-size: 20px; font-weight: 700; letter-spacing: -.02em; color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.res-bar { margin: 12px 0 14px; height: 7px; border-radius: 999px; background: var(--track); overflow: hidden; }
+.res-bar i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--res-tone), var(--accent)); transition: width .3s ease; }
+.res-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 0; }
+.res-facts dt { margin-bottom: 3px; font-size: 11px; color: var(--text-secondary); }
+.res-facts dd { margin: 0; font-size: 13px; font-weight: 600; color: var(--text-primary); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+.detail-table { border: 1px solid var(--border); border-radius: 14px; overflow: hidden; background: var(--surface); }
+
+.charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.chart-card { padding: 14px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); }
+.chart-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.chart-head strong { font-size: 13px; color: var(--text-primary); }
+.chart-head em { font-style: normal; margin-left: auto; font-family: var(--font-mono); font-size: 11.5px; color: var(--text-secondary); }
+.chart-dot { width: 8px; height: 8px; border-radius: 50%; }
+.chart-dot.cpu { background: var(--primary); }
+.chart-dot.mem { background: var(--chart-teal); }
+
+.log-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.log-controls .el-select { width: 118px; }
+.log-controls .el-select:first-child { width: 170px; }
+.log-shell { border: 1px solid #1b2742; border-radius: 14px; overflow: hidden; background: #101828; box-shadow: 0 12px 30px -18px rgb(16 24 40 / 60%); }
+.log-bar { display: flex; align-items: center; gap: 10px; padding: 9px 14px; background: #162136; border-bottom: 1px solid #1e2a45; color: #93a4c3; font-family: var(--font-mono); font-size: 11.5px; }
+.log-dots { display: inline-flex; gap: 5px; }
+.log-dots i { width: 8px; height: 8px; border-radius: 50%; background: #3a4a6b; }
+.log-dots i:first-child { background: #e0697a; }
+.log-dots i:nth-child(2) { background: #e3a64a; }
+.log-dots i:nth-child(3) { background: #3fbf9b; }
+.log-shell pre { margin: 0; padding: 14px; max-height: 340px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: transparent; color: #dbe6f5; font-family: var(--font-mono); font-size: 12px; line-height: 1.65; }
+
+@media (max-width: 900px) {
+  .workload-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 767px) {
+  .workload-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .filters { margin: 12px 14px 14px; }
+  .filters .el-input, .filters .el-select { width: 100%; flex: 1 1 100%; }
+  .filters .el-button { margin-left: 0; width: 100%; }
+  .resource-grid, .charts { grid-template-columns: 1fr; }
+  .res-facts, .hero-meta { grid-template-columns: 1fr 1fr; }
+  .log-controls { width: 100%; }
+  .log-controls .el-select, .log-controls .el-select:first-child { flex: 1 1 140px; width: auto; }
+}
 </style>

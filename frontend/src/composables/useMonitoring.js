@@ -34,9 +34,9 @@ export function useSelection(source, request, { retain = false, interval = 0 } =
   return { result, loading, failed, refresh }
 }
 
-export function useMonitoring(fetcher) {
+export function useMonitoring(fetcher, interval = 30000) {
   const { result: data, loading, failed: error, refresh } = useSelection(
-    () => true, (_, signal) => fetcher({ signal }), { retain: true, interval: 30000 }
+    () => true, (_, signal) => fetcher({ signal }), { retain: true, interval }
   )
   const lastSuccess = computed(() => data.value?.collected_at)
   return { data, loading, error, lastSuccess, refresh }

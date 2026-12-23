@@ -41,6 +41,29 @@ def pod(name, namespace, *, phase='Running', label=None, owner=None, created=Non
 
 
 class WorkloadTests(unittest.TestCase):
+    def test_overview_filter_uses_all_categories_and_defaults_to_ten_per_page(self):
+        actor = user(1, 'admin', 'admin')
+        app.dependency_overrides[authenticated_user] = lambda: actor
+        app.dependency_overrides[get_db] = lambda: MagicMock()
+        self.addCleanup(app.dependency_overrides.clear)
+        rows = [dict(name=f'pod-{i:02}', namespace='system', node_name='node', uid=str(i),
+                     owner_name=None, instance_name=None, category='cluster' if i < 8 else 'platform',
+                     state='normal' if i < 12 else 'abnormal') for i in range(15)]
+        with patch('app.api.workload_monitor.workloads.page_snapshot',
+                   return_value=(rows, [], True, 'a1', datetime.now(timezone.utc), True)):
+            web = TestClient(app)
+            result = web.get('/admin/workload-monitor/pods', params={'category': 'all', 'status': 'normal'})
+            self.assertEqual(result.status_code, 200)
+            data = result.json()
+            self.assertEqual((data['total'], data['counts']['normal'], len(data['items'])), (12, 12, 10))
+            self.assertEqual({row['category'] for row in data['items']}, {'cluster', 'platform'})
+            all_pods = web.get('/admin/workload-monitor/pods', params={'category': 'all'}).json()
+            self.assertEqual((all_pods['total'], all_pods['counts']['total'], len(all_pods['items'])), (15, 15, 10))
+        with patch('app.api.workload_monitor.workloads.page_snapshot',
+                   return_value=(rows, [], True, 'a1', datetime.now(timezone.utc), False)):
+            second = web.get('/admin/workload-monitor/pods', params={'category': 'all', 'page': 2, 'snapshot_id': 'a1'}).json()
+            self.assertEqual((second['page'], second['total'], len(second['items'])), (2, 15, 5))
+
     def test_status_and_promql_are_bounded(self):
         now = datetime.now(timezone.utc)
         self.assertEqual(service.classify_status(pod('one','alice',phase='Succeeded'))[0], 'completed')

@@ -13,19 +13,20 @@ spec:
       imagePullSecrets: [{name: registry-credentials}]
       containers:
         - name: frontend
-          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-frontend:v0.3.4
+          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-frontend:v0.3.5
           ports: [{containerPort: 80}]
           startupProbe: # 启动探针，用于检测容器是否已启动并准备好接受流量
             httpGet: {path: /, port: 80}
             timeoutSeconds: 5
             failureThreshold: 30
             periodSeconds: 5
+            timeoutSeconds: 10
           readinessProbe:
             httpGet: {path: /, port: 80}
-            timeoutSeconds: 3
+            timeoutSeconds: 10
           livenessProbe:
             httpGet: {path: /, port: 80}
-            timeoutSeconds: 5
+            timeoutSeconds: 10
             failureThreshold: 5
           resources:
             requests: {cpu: 50m, memory: 64Mi}

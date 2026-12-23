@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import MonitoringTrends from '../../components/MonitoringTrends.vue'
 import MonitoringGauges from '../../components/MonitoringGauges.vue'
 import MonitoringAllocation from '../../components/MonitoringAllocation.vue'
@@ -11,10 +12,11 @@ import { getDisks, getComponents, getTargets, getAdminMonitoringOverview, getAdm
 import { useMonitoring, useSelection } from '../../composables/useMonitoring'
 import { formatCpu, formatMemory, formatPercent, collectedAt, sourceStatus, combinedStatus, runningByNode } from '../../utils/monitoring'
 
-const { data, loading, error, lastSuccess, refresh } = useMonitoring(getAdminMonitoringOverview)
-const { data: targets, error: targetsFailed, refresh: loadTargets } = useMonitoring(getTargets)
-const { data: components, error: componentsFailed, refresh: loadComponents } = useMonitoring(getComponents)
-const { data: disks, error: disksFailed, refresh: loadDisks } = useMonitoring(getDisks)
+const router = useRouter()
+const { data, loading, error, lastSuccess, refresh } = useMonitoring(getAdminMonitoringOverview, 120000)
+const { data: targets, error: targetsFailed, refresh: loadTargets } = useMonitoring(getTargets, 120000)
+const { data: components, error: componentsFailed, refresh: loadComponents } = useMonitoring(getComponents, 120000)
+const { data: disks, error: disksFailed, refresh: loadDisks } = useMonitoring(getDisks, 120000)
 const trends = ref(null)
 const trendStatus = ref()
 const selected = ref('')
@@ -54,12 +56,17 @@ const health = computed(() => {
   const counts = data.value?.pod_phase_counts
   const cards = [
     { label: '节点健康', icon: 'cluster', value: cluster?.ready_node_count, total: cluster?.node_count, bad: cluster?.not_ready_node_count > 0 },
-    { label: '运行 Pod', icon: 'images', value: counts ? (counts.Running ?? 0) : null, total: cluster?.pod_count },
-    { label: '异常 Pod', icon: 'warning', value: cluster?.abnormal_pod_count, bad: cluster?.abnormal_pod_count > 0 },
+    { label: '运行 Pod', icon: 'images', value: counts ? (counts.Running ?? 0) : null, total: cluster?.pod_count,
+      to: { path: '/admin/workloads', query: { category: 'all', status: 'normal' } } },
+    { label: '异常 Pod', icon: 'warning', value: cluster?.abnormal_pod_count, bad: cluster?.abnormal_pod_count > 0,
+      to: { path: '/admin/workloads', query: { category: 'abnormal' } } },
     { label: 'Prometheus DOWN', icon: 'target', value: target?.down, bad: target?.down > 0 }
   ]
   return cards
 })
+function openCard(item) {
+  if (item.to) router.push(item.to)
+}
 function abnormal(ns) {
   return !ns.namespace_exists || ns.namespace_status !== 'ready' || ns.abnormal_pod_count > 0
 }
@@ -93,7 +100,7 @@ function showDetail(kind, name) {
       <span v-for="(status, label) in sources" :key="label" :class="status">
         {{ label }}<b>{{ status ? sourceStatus(status) : '检测中' }}</b>
       </span>
-      <small class="monitor-note">概览每 30 秒刷新 · 趋势每分钟刷新</small>
+      <small class="monitor-note">概览每 2 分钟刷新 · 趋势每 3 分钟刷新</small>
     </div>
     <el-alert v-if="error" :title="data ? '集群概览刷新失败，展示上次成功的数据' : '集群概览加载失败，请刷新重试'" type="error" :closable="false" />
     <el-alert v-for="message in data?.warnings" :key="message" :title="message" type="warning" :closable="false" />
@@ -101,13 +108,18 @@ function showDetail(kind, name) {
     <nav class="cluster-sections" aria-label="集群监控分区"><a href="#cluster-health">健康概览</a><a href="#cluster-resources">资源使用</a><a href="#cluster-nodes">节点分布</a><a v-if="data" href="#cluster-workspaces">工作空间</a><a href="#cluster-issues">异常与组件</a></nav>
     <div id="cluster-health" class="health" aria-label="集群健康概览">
       <article v-for="item in health" :key="item.label" class="monitor-panel"
-               :class="{ bad: item.bad, unknown: item.value == null }">
+               :class="{ bad: item.bad, unknown: item.value == null, 'is-link': !!item.to }"
+               :role="item.to ? 'button' : undefined" :tabindex="item.to ? 0 : undefined"
+               :aria-label="item.to ? `查看${item.label}` : undefined"
+               @click="openCard(item)"
+               @keydown.enter.prevent="openCard(item)" @keydown.space.prevent="openCard(item)">
         <div>
           <span>{{ item.label }}</span>
           <div v-if="item.value != null" class="count">
             <strong>{{ item.value }}</strong><span v-if="item.total != null"> / {{ item.total }}</span>
           </div>
           <div v-else class="missing">{{ loading ? '加载中' : '暂无指标' }}</div>
+          <small v-if="item.to" class="card-link-hint">查看详情 →</small>
         </div>
         <NavIcon :name="item.icon" />
       </article>
@@ -232,6 +244,11 @@ function showDetail(kind, name) {
 .health article { display: flex; justify-content: space-between; align-items: center; color: var(--text-secondary); font-size: 13px; --tone: var(--success); --tint: var(--success-soft); }
 .health article.bad { --tone: var(--danger); --tint: var(--danger-soft); }
 .health article.unknown { --tone: var(--text-disabled); --tint: var(--surface-muted); }
+.health article.is-link { cursor: pointer; transition: border-color .18s, box-shadow .18s, transform .18s; }
+.health article.is-link:hover { border-color: var(--primary); box-shadow: var(--panel-shadow-hover); transform: translateY(-2px); }
+.health article.is-link:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.health article.is-link:active { transform: translateY(0); }
+.card-link-hint { display: inline-block; margin-top: 7px; color: var(--primary); font-size: 11px; font-weight: 600; letter-spacing: .02em; }
 .health svg { width: 40px; height: 40px; padding: 9px; border-radius: 12px; background: var(--tint); color: var(--tone); flex: none; }
 .count, .missing { margin-top: 7px; font-size: 16px; }
 .count strong { color: var(--tone); font-size: 30px; line-height: 1.12; letter-spacing: -.03em; }

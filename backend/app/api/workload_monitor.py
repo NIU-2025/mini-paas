@@ -53,7 +53,7 @@ def list_pods(category: Literal['all', 'abnormal', 'cluster', 'platform', 'insta
               namespace: str = Query('', max_length=253), node: str = Query('', max_length=253),
               keyword: str = Query('', max_length=128), owner: str = Query('', max_length=128),
               instance: str = Query('', max_length=128), no_pod: bool = False,
-              page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+              page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=100),
               snapshot_id: str | None = Query(None, max_length=36, pattern=r'^[a-f0-9-]+$'),
               user: User = Depends(require_admin), db: Session = Depends(get_db)):
     try:
