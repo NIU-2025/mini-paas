@@ -152,6 +152,9 @@ class Settings(BaseSettings):
     prometheus_query_cache_ttl_seconds: int = Field(default=20, ge=0, le=300)
     prometheus_max_range_days: int = Field(default=7, ge=1, le=7)
     prometheus_max_points: int = Field(default=600, ge=2, le=600)
+    workload_startup_grace_seconds: int = Field(default=120, ge=1, le=3600)
+    workload_platform_namespaces: str = 'niu-service'
+    workload_system_namespaces: str = 'kube-system,calico-system,monitoring'
     agent_max_iterations: int = 8
     agent_run_timeout_seconds: int = 120
     agent_tool_timeout_seconds: int = 15

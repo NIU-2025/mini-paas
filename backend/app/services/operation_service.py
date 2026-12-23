@@ -47,14 +47,16 @@ def payload_hash(payload):
     return hashlib.sha256(data.encode('utf-8')).hexdigest()
 
 
-def record_ui_intent(db, user, instance, action, payload):
+def record_ui_intent(db, user, instance, action, payload, *, actor=None):
     if getattr(instance, 'active_operation_id', None):
         raise OperationConflict('instance has an active operation')
     now = utcnow()
     info = getattr(db, 'info', None)
     request_id = info.get('ui_operation_id') if isinstance(info, dict) else None
-    operation = OperationAudit(operation_id=request_id or str(uuid4()), actor_user_id=user.id, target_user_id=user.id,
-        actor_name_snapshot=user.username, target_name_snapshot=user.username, source='ui', action_type=action,
+    actor = actor or user
+    operation = OperationAudit(operation_id=request_id or str(uuid4()), actor_user_id=actor.id, target_user_id=user.id,
+        actor_name_snapshot=actor.username, target_name_snapshot=user.username, source='ui', action_type=action,
+        actor_role_snapshot='admin' if actor.id != user.id else None,
         resource_type='instance', resource_id=instance.id, resource_name=instance.name,
         namespace_snapshot=user.namespace_name, request_payload=payload, payload_hash=payload_hash(payload),
         approval_status='not_required', execution_status='accepted', intent_committed_at=now, started_at=now)
