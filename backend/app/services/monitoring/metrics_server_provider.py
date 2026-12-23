@@ -4,10 +4,20 @@
 def get_metrics(custom, plural, namespace=None):
     try:
         params = {'group': 'metrics.k8s.io', 'version': 'v1beta1', 'plural': plural, '_request_timeout': 8}
-        data = custom.list_namespaced_custom_object(namespace=namespace, **params) if namespace else custom.list_cluster_custom_object(**params)
-        items = data['items']
-        if not isinstance(items, list):
-            return [], False
+        items, cursor = [], None
+        while True:
+            if cursor:
+                params['_continue'] = cursor
+            data = custom.list_namespaced_custom_object(namespace=namespace, **params) if namespace else custom.list_cluster_custom_object(**params)
+            batch = data['items']
+            if not isinstance(batch, list):
+                return [], False
+            items.extend(batch)
+            cursor = (data.get('metadata') or {}).get('continue')
+            if len(items) > 10000 or (cursor and not batch):
+                return [], False
+            if not cursor:
+                break
         return items, True
     except Exception:
         return [], False

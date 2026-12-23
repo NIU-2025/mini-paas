@@ -3,7 +3,7 @@ apiVersion: batch/v1
 kind: CronJob
 metadata: {name: mini-paas-agent-recovery, namespace: niu-service}
 spec:
-  schedule: '*/30 * * * *' # 每 30 分钟执行一次
+  schedule: '* * * * *' # 每分钟执行一次，确保及时恢复代理运行
   concurrencyPolicy: Forbid # 禁止并发执行，避免多个任务同时运行
   startingDeadlineSeconds: 60 # 如果错过了执行时间，最多允许延迟 60 秒执行
   successfulJobsHistoryLimit: 1 # 保留最近 1 个成功的任务历史记录

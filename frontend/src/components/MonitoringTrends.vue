@@ -13,7 +13,7 @@ const host = computed(() => ['node', 'cluster'].includes(props.scope))
 const { result, loading, failed, refresh } = useSelection(
   () => [props.scope, props.name, range.value],
   ([scope, name, period], signal) => getTrend(scope, name, period, signal),
-  { retain: true, interval: host.value ? 60000 : 0 }
+  { retain: true, interval: host.value ? 180000 : 0 }
 )
 defineExpose({ refresh, loading })
 const status = computed(() => trendSourceStatus(result.value, failed.value))

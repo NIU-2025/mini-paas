@@ -110,7 +110,7 @@ def conditions(node):
 def logs(core, pod, container, tail_lines):
     if not 1 <= tail_lines <= 500:
         raise ValueError('invalid line count')
-    containers = [c.name for c in pod.spec.containers]
+    containers = [c.name for c in (pod.spec.containers or []) + (getattr(pod.spec, 'init_containers', None) or [])]
     if container is None and len(containers) == 1:
         container = containers[0]
     if not container or container not in containers:

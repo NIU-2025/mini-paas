@@ -14,7 +14,7 @@ from app.services.operation_service import payload_hash
 logger = logging.getLogger('uvicorn.error')
 
 
-def audit_ui_operation(action):
+def audit_ui_operation(action, *, cross_user=False):
     def decorate(function):
         signature = inspect.signature(function)
 
@@ -35,14 +35,18 @@ def audit_ui_operation(action):
             previous = info.get('ui_operation_id')
             previous_status = info.get('ui_noop_status')
             previous_related = info.get('ui_related_operation_id')
+            previous_target = info.get('ui_target')
             info['ui_operation_id'] = operation_id
             info.pop('ui_noop_status', None)
             info.pop('ui_related_operation_id', None)
+            info.pop('ui_target', None)
 
             def persist_if_no_intent(status, code=None):
                 # A prior intent may have committed even when the Kubernetes request
                 # timed out. Look up this request's UUID after ending the transaction.
                 db.rollback()
+                target = info.get('ui_target') or ({'id': None, 'name': None, 'namespace': None, 'resource_name': None}
+                    if cross_user else {'id': actor_id, 'name': actor_name, 'namespace': namespace, 'resource_name': name})
                 existing = db.scalars(select(OperationAudit.id).where(
                     OperationAudit.operation_id == operation_id)).first()
                 if existing is not None:
@@ -50,17 +54,17 @@ def audit_ui_operation(action):
                 related_id = info.get('ui_related_operation_id') if status == 'accepted' else None
                 if related_id:
                     related = db.scalars(select(OperationAudit).where(OperationAudit.operation_id == related_id,
-                        OperationAudit.actor_user_id == actor_id, OperationAudit.resource_id == instance_id)
+                        OperationAudit.target_user_id == target['id'], OperationAudit.resource_id == instance_id)
                         .with_for_update()).first()
                     if related is None:
                         related_id = None
                     elif related.execution_status in ('succeeded', 'failed', 'unknown'):
                         status = related.execution_status
                 now = utcnow()
-                db.add(OperationAudit(operation_id=operation_id, actor_user_id=actor_id, target_user_id=actor_id,
-                    actor_name_snapshot=actor_name, target_name_snapshot=actor_name, source='ui', action_type=action,
-                    resource_type='instance', resource_id=instance_id, resource_name=name,
-                    namespace_snapshot=namespace, request_payload=request, payload_hash=payload_hash(request),
+                db.add(OperationAudit(operation_id=operation_id, actor_user_id=actor_id, target_user_id=target['id'],
+                    actor_name_snapshot=actor_name, target_name_snapshot=target['name'], source='ui', action_type=action,
+                    resource_type='instance', resource_id=instance_id, resource_name=target.get('resource_name') or name,
+                    namespace_snapshot=target['namespace'], request_payload=request, payload_hash=payload_hash(request),
                     approval_status='not_required', execution_status=status,
                     before_state={'related_operation_id': related_id} if related_id else None,
                     result_summary={'succeeded': '操作未改变实例状态', 'accepted': '请求已由进行中的操作接纳', 'unknown': '关联操作结果待确认',
@@ -99,5 +103,9 @@ def audit_ui_operation(action):
                     info.pop('ui_related_operation_id', None)
                 else:
                     info['ui_related_operation_id'] = previous_related
+                if previous_target is None:
+                    info.pop('ui_target', None)
+                else:
+                    info['ui_target'] = previous_target
         return audited
     return decorate

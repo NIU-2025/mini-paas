@@ -146,7 +146,7 @@ def inspect_lifecycle(instance, action, user):
     return apps, deployment.spec.replicas
 
 
-def _set_lifecycle(instance_id, action, user, db, operation=None, *, inspected=None):
+def _set_lifecycle(instance_id, action, user, db, operation=None, *, inspected=None, actor=None):
     instance = _owned_locked(db, instance_id, user)
     _check_approved_target(instance, operation)
     if instance.creation_status != 'created':
@@ -173,7 +173,7 @@ def _set_lifecycle(instance_id, action, user, db, operation=None, *, inspected=N
     timestamp = instance.operation_started_at.replace(tzinfo=timezone.utc).isoformat()
     try:
         if operation is None:
-            record_ui_intent(db, user, instance, action, {'instance_id': instance.id})
+            record_ui_intent(db, user, instance, action, {'instance_id': instance.id}, **({'actor': actor} if actor else {}))
         else:
             bind_approved_intent(operation, user, instance, action)
             _mark_tool_accepted(db, operation)
@@ -194,7 +194,7 @@ def _set_lifecycle(instance_id, action, user, db, operation=None, *, inspected=N
     return {'message': '请求已受理'}
 
 
-def delete_instance_intent(instance_id, user, db, operation=None):
+def delete_instance_intent(instance_id, user, db, operation=None, *, actor=None):
     instance = _owned_locked(db, instance_id, user)
     _check_approved_target(instance, operation)
     if operation is None and instance.cleanup_action == 'user_delete' and instance.operation_status in ('deleting', 'cleanup_pending'):
@@ -211,7 +211,7 @@ def delete_instance_intent(instance_id, user, db, operation=None):
     instance.operation_error_code = None
     try:
         if operation is None:
-            record_ui_intent(db, user, instance, 'delete', {'instance_id': instance_id})
+            record_ui_intent(db, user, instance, 'delete', {'instance_id': instance_id}, **({'actor': actor} if actor else {}))
         else:
             bind_approved_intent(operation, user, instance, 'delete')
             _mark_tool_accepted(db, operation)

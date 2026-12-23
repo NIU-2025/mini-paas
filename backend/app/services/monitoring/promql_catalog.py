@@ -52,6 +52,16 @@ def workload_queries(namespace, *, pod=None, deployments=None):
     }
 
 
+def admin_pod_queries(namespace, pod):
+    # Sum named application containers only; never accept a raw PromQL expression.
+    scope = f'namespace={label(namespace)},pod={label(pod)},container!="",container!="POD",image!=""'
+    cadvisor = 'job="kubelet",metrics_path="/metrics/cadvisor",' + scope
+    return {
+        'cpu': ('m', f'1000 * sum(rate(container_cpu_usage_seconds_total{{{cadvisor},cpu="total"}}[5m]))'),
+        'memory': ('MiB', f'sum(container_memory_working_set_bytes{{{cadvisor}}}) / 1048576'),
+    }
+
+
 def node_queries(node=None):
     # Match the exporter at each evaluation time, even if a node changed IP.
     match = '' if node is None else (
