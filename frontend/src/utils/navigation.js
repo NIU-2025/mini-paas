@@ -10,6 +10,7 @@ const intelligence = { title: '智能能力', items: [
 const administration = { title: '平台管理', items: [
   { to: '/admin/monitoring', label: '集群监控', icon: 'cluster' },
   { to: '/admin/workloads', label: '工作负载监控', icon: 'instances' },
+  { to: '/admin/controllers', label: '控制器配置', icon: 'cluster' },
   { to: '/admin/users', label: '用户管理', icon: 'users' },
   { to: '/admin/images', label: '镜像管理', icon: 'images' },
   { to: '/admin/agent', label: '助手监控', icon: 'agent' },

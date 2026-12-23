@@ -2,11 +2,13 @@
 import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRoute } from 'vue-router'
-import { listWorkloads, workloadDetail, workloadEvents, workloadLogs, workloadMetrics, workloadOperation, workloadOperationStatus } from '../../api/workloadMonitor'
+import { listWorkloads, workloadDetail, workloadEvents, workloadLogs, workloadMetrics, workloadOperation, workloadOperationStatus, deletePlatformPod } from '../../api/workloadMonitor'
+import { sampleStorage } from '../../api/platformManagement'
+import StorageMonitor from '../../components/StorageMonitor.vue'
 import { collectedAt, formatCpu, formatMemory } from '../../utils/monitoring'
 
 const MonitoringChart = defineAsyncComponent(() => import('../../components/MonitoringChart.vue'))
-const tabs = [{ value:'all', label:'全部 Pod' }, { value:'abnormal', label:'异常 Pod' }, { value:'cluster', label:'集群组件' }, { value:'platform', label:'平台服务' }, { value:'instances', label:'普通用户实例' }, { value:'other', label:'其他资源' }]
+const tabs = [{ value:'all', label:'全部 Pod' }, { value:'abnormal', label:'异常 Pod' }, { value:'cluster', label:'集群组件' }, { value:'platform', label:'平台服务' }, { value:'instances', label:'普通用户实例' }, { value:'other', label:'其他资源' }, {value:'pvc',label:'PVC'}, {value:'pv',label:'PV'}]
 const states = [{ value:'all', label:'全部' }, { value:'normal', label:'正常' }, { value:'starting', label:'启动中' }, { value:'abnormal', label:'异常' }, { value:'completed', label:'已完成' }, { value:'terminating', label:'终止中' }, { value:'unknown', label:'未知' }]
 const statItems = [
   { key:'total', label:'可见 Pod', tone:'primary', hint:'当前筛选范围' },
@@ -33,8 +35,11 @@ const selected = ref(null), detail = ref(null), detailError = ref(false), events
 const history = ref(null), historyError = ref(false), range = ref('1h'), logs = ref(null), logError = ref(false)
 const detailLoading = ref(false), eventsLoading = ref(false), historyLoading = ref(false), logsLoading = ref(false)
 const container = ref(''), tail = ref(100), pending = reactive({})
-let listController, detailController, eventController, historyController, logController, refreshTimer, disposed = false, detailVersion = 0
+const podDeletes = reactive({}), podVolumes = ref(null), volumeError = ref(false), volumeStatus = reactive({})
+let listController, detailController, eventController, historyController, logController, storageController, refreshTimer, disposed = false, detailVersion = 0
+let storageCacheSeconds = 300
 const pollers = new Map()
+const volumeRetryTimers = new Map(), volumeRetries = new Map()
 const lines = computed(() => Object.entries(history.value?.data?.series || {}).map(([key, value]) => ({ ...value, title: key === 'cpu' ? 'CPU' : '内存', color: key === 'cpu' ? '--primary' : '--chart-teal' })))
 function age(value) { const time = Date.parse(value); if (!Number.isFinite(time)) return '时间未知'; const minutes = Math.max(0, Math.floor((Date.now() - time) / 60000)); return minutes < 60 ? `${minutes} 分钟` : minutes < 1440 ? `${Math.floor(minutes / 60)} 小时` : `${Math.floor(minutes / 1440)} 天` }
 function utilization(used, limit) { if (limit == null || limit <= 0) return '未设置/不可计算'; if (used == null) return '暂无数据'; return `${(used * 100 / limit).toFixed(1)}%` }
@@ -43,6 +48,7 @@ const stateTones = { normal:'success', abnormal:'danger', starting:'warning' }
 function stateTone(value) { return stateTones[value] || 'info' }
 
 async function refresh(reuse = false) {
+  if (['pvc','pv'].includes(category.value)) return
   listController?.abort()
   const controller = listController = new AbortController()
   loading.value = true
@@ -51,8 +57,7 @@ async function refresh(reuse = false) {
     if (controller.signal.aborted) return
     rows.value = data.items; counts.value = data.counts; total.value = data.total; missing.value = data.no_pod_count
     collected.value = data.collected_at; snapshotId.value = data.snapshot_id; metricsAvailable.value = data.metrics_available; failed.value = false; loaded.value = true
-    if (data.snapshot_reset) { page.value = data.page; ElMessage.info('快照已更新，已返回第一页') }
-    if (!data.items.length && page.value > 1 && data.total > 0) { page.value = Math.ceil(data.total / pageSize); return refresh(true) }
+    if (data.page !== page.value) page.value = data.page
   } catch { if (!controller.signal.aborted) failed.value = true }
   finally { if (!controller.signal.aborted) loading.value = false }
 }
@@ -66,19 +71,75 @@ watch(() => [route.query.category, route.query.status], () => {
   category.value = nextCategory; state.value = nextState; noPod.value = false; page.value = 1; refresh()
 })
 function showMissing(value) { noPod.value = value; state.value = 'all'; page.value = 1; refresh() }
-function abortDetail() { detailVersion++; detailController?.abort(); eventController?.abort(); historyController?.abort(); logController?.abort() }
-function closeDetail() { abortDetail(); selected.value = null; detail.value = events.value = history.value = logs.value = null }
+function abortDetail() { detailVersion++; detailController?.abort(); eventController?.abort(); historyController?.abort(); logController?.abort(); storageController?.abort(); for (const timer of volumeRetryTimers.values()) clearTimeout(timer); volumeRetryTimers.clear(); volumeRetries.clear() }
+function closeDetail() { abortDetail(); selected.value = null; detail.value = events.value = history.value = logs.value = podVolumes.value = null }
 async function openDetail(row) {
   abortDetail(); const version = detailVersion; selected.value = row; detail.value = events.value = history.value = logs.value = null
-  detailError.value = eventError.value = historyError.value = logError.value = false; range.value = '1h'; tail.value = 100; container.value = ''
+  detailError.value = eventError.value = historyError.value = logError.value = volumeError.value = false; podVolumes.value=null; Object.keys(volumeStatus).forEach(key => delete volumeStatus[key]); range.value = '1h'; tail.value = 100; container.value = ''
   detailController = new AbortController(); detailLoading.value = true
   try {
     const { data } = await workloadDetail(row, detailController.signal)
     if (version !== detailVersion) return
+    podVolumes.value = data.volumes || []; volumeError.value = !!data.storage_error; storageCacheSeconds = data.storage_cache_seconds || 300
     detail.value = data; container.value = data.containers?.find(c => c.kind === 'container')?.name || data.containers?.[0]?.name || ''
+    storageController = new AbortController(); autoSampleVolumes(version, storageController.signal)
     loadEvents(); loadHistory(); if (container.value) loadLogs()
   } catch { if (version === detailVersion) detailError.value = true }
   finally { if (version === detailVersion) detailLoading.value = false }
+}
+async function samplePodVolume(row, version = detailVersion, signal = storageController?.signal) {
+  if (volumeStatus[row.uid] === 'sampling') return
+  volumeStatus[row.uid] = 'sampling'
+  try {
+    const {data}=await sampleStorage(row, signal)
+    if(version!==detailVersion) return
+    row.sample_status=data.status; row.usage=data.status==='available' ? data : null
+    volumeRetries.delete(row.uid); volumeStatus[row.uid]=data.status==='available' ? 'ready' : 'unavailable'
+    if(data.status==='unavailable') armVolumeRetry(row,version,signal,data.retry_after_seconds,true)
+  }
+  catch (error) {
+    if(version===detailVersion && !signal?.aborted) {
+      const count=(volumeRetries.get(row.uid) || 0)+1; volumeRetries.set(row.uid,count)
+      volumeStatus[row.uid]=count===1 ? 'pending' : 'failed'
+      armVolumeRetry(row,version,signal,count===1 ? (error.response?.status===409 ? 31 : 1) : storageCacheSeconds,count!==1)
+    }
+  }
+}
+function armVolumeRetry(row,version,signal,seconds,resetAttempts) {
+  clearTimeout(volumeRetryTimers.get(row.uid))
+  const delay=Math.max(1,Number(seconds) || storageCacheSeconds)*1000+250
+  volumeRetryTimers.set(row.uid,setTimeout(()=>{
+    volumeRetryTimers.delete(row.uid)
+    if(version!==detailVersion || signal?.aborted) return
+    if(resetAttempts) volumeRetries.delete(row.uid)
+    row.sample_status=null; samplePodVolume(row,version,signal)
+  },delay))
+}
+async function autoSampleVolumes(version, signal) {
+  const all = (podVolumes.value || []).filter(volume => volume.bound_verified && !volume.usage)
+  for (const volume of all) if(volume.sample_status==='unavailable') armVolumeRetry(volume,version,signal,volume.sample_retry_after_seconds,true)
+  const volumes = all.filter(volume => volume.sample_status!=='unavailable')
+  for (const volume of volumes) volumeStatus[volume.uid] = 'pending'
+  for (const volume of volumes) {
+    if (version !== detailVersion || signal.aborted) break
+    await samplePodVolume(volume, version, signal)
+  }
+}
+function mountPaths(volume) { return [...new Set((volume.mounts || []).map(mount => `${mount.path}${mount.sub_path ? '（子路径）' : ''}`))].join('、') || '未挂载/未知' }
+async function removePod(row) {
+  if(podDeletes[row.uid])return
+  podDeletes[row.uid]='confirming'
+  try { await ElMessageBox.confirm(`Namespace：${row.namespace}\nPod：${row.name}\nUID：${row.uid}\n控制器：${row.controller ? row.controller.kind+' / '+row.controller.name : '未知'}\n异常原因：${row.state_reason || row.state_text}\n仅删除此 Pod，保留控制器、PVC 和 PV；控制器可能创建新 Pod。当前日志和事件可能丢失。`, '删除异常 Pod', {type:'warning',confirmButtonText:'删除 Pod'}) }
+  catch { delete podDeletes[row.uid]; return }
+  podDeletes[row.uid]='submitting'
+  try { const {data}=await deletePlatformPod(row); podDeletes[row.uid]=data.status; ElMessage.success(data.status==='deleted' ? '原 Pod 已删除' : '删除请求已受理'); refresh() }
+  catch(error) { podDeletes[row.uid]=!error.response || error.response.status>=500 ? 'unknown' : 'failed'; ElMessage.error(podDeletes[row.uid]==='unknown' ? '删除结果未知，请刷新核对，勿重复提交' : (error.response?.data?.detail || '删除失败')); refresh() }
+}
+async function clearPodResult(row) {
+  if (podDeletes[row.uid] === 'unknown') {
+    try { await ElMessageBox.confirm('请先刷新并核对该 Pod 的实际状态，确认后才可再次操作。', '删除结果未知', {type:'warning',confirmButtonText:'我已核对'}) } catch { return }
+  }
+  delete podDeletes[row.uid]
 }
 async function loadEvents() {
   if (!selected.value) return
@@ -193,11 +254,13 @@ onUnmounted(() => { disposed = true; clearInterval(refreshTimer); listController
     <section class="table-surface">
       <div class="table-heading">
         <div><h2>工作负载</h2><p>只读查看 Pod；实例操作以平台实例为目标。</p></div>
-        <span class="count-pill">{{ total == null ? '数量未知' : `共 ${total} 条` }}</span>
+        <span v-if="!['pvc','pv'].includes(category)" class="count-pill">{{ total == null ? '数量未知' : `共 ${total} 条` }}</span>
       </div>
       <el-tabs :model-value="category" class="workload-tabs" @update:model-value="changeCategory">
         <el-tab-pane v-for="tab in tabs" :key="tab.value" :label="tab.label" :name="tab.value" />
       </el-tabs>
+      <StorageMonitor v-if="['pvc','pv'].includes(category)" :kind="category" />
+      <template v-else>
       <div class="filters">
         <el-input v-model.trim="filters.keyword" placeholder="Pod 名称" clearable @keyup.enter="applyFilters"/>
         <el-input v-model.trim="filters.namespace" placeholder="Namespace" clearable @keyup.enter="applyFilters"/>
@@ -244,17 +307,20 @@ onUnmounted(() => { disposed = true; clearInterval(refreshTimer); listController
           <template #default="{row}">
             <div class="table-actions">
               <el-button v-if="!noPod" link type="primary" @click="openDetail(row)">详情</el-button>
+              <el-button v-if="row.category==='platform' && row.state==='abnormal'" link type="danger" :disabled="!!podDeletes[row.uid]" @click="removePod(row)">删除 Pod</el-button>
               <template v-if="category === 'instances'">
                 <el-button v-for="action in ['stop','restart','delete']" :key="action" link :type="action === 'delete' ? 'danger' : 'primary'" :disabled="!enabled(row, action)" @click="act(row, action)">{{ {stop:'停止实例',restart:'重启实例',delete:'删除实例'}[action] }}</el-button>
               </template>
             </div>
             <small v-if="category === 'instances' && pending[row.instance_id || row.id]">{{ pending[row.instance_id || row.id].status }} · {{ pending[row.instance_id || row.id].message }} <el-button link @click="clearResolved(row.instance_id || row.id)">清除提示</el-button></small>
+            <small v-if="podDeletes[row.uid]">{{ {confirming:'等待确认',submitting:'正在提交',accepted:'已受理',deleted:'已删除',failed:'删除失败，请刷新',unknown:'结果未知，请刷新核对'}[podDeletes[row.uid]] }} <el-button v-if="['failed','unknown'].includes(podDeletes[row.uid])" link @click="clearPodResult(row)">清除提示</el-button></small>
           </template>
         </el-table-column>
       </el-table>
       <div class="table-pagination">
         <el-pagination v-model:current-page="page" :page-size="pageSize" :total="total || 0" layout="total, prev, pager, next" @current-change="() => refresh(true)" />
       </div>
+      </template>
     </section>
 
     <el-drawer :model-value="!!selected" size="min(940px, 96vw)" append-to-body destroy-on-close class="workload-drawer" @close="closeDetail">
@@ -308,7 +374,7 @@ onUnmounted(() => { disposed = true; clearInterval(refreshTimer); listController
               <dl class="res-facts">
                 <div><dt>申请</dt><dd>{{ detail.cpu_requests_millicores == null ? '未设置/未知' : formatCpu(detail.cpu_requests_millicores) }}</dd></div>
                 <div><dt>限制</dt><dd>{{ detail.cpu_limits_millicores == null ? '未设置/未知' : formatCpu(detail.cpu_limits_millicores) }}</dd></div>
-                <div><dt>相对限制</dt><dd>{{ utilization(detail.cpu_usage_millicores, detail.cpu_limits_millicores) }}</dd></div>
+                <div><dt>使用率</dt><dd>{{ utilization(detail.cpu_usage_millicores, detail.cpu_limits_millicores) }}</dd></div>
               </dl>
             </article>
             <article class="resource-card res-mem">
@@ -320,10 +386,22 @@ onUnmounted(() => { disposed = true; clearInterval(refreshTimer); listController
               <dl class="res-facts">
                 <div><dt>申请</dt><dd>{{ detail.memory_requests_bytes == null ? '未设置/未知' : formatMemory(detail.memory_requests_bytes) }}</dd></div>
                 <div><dt>限制</dt><dd>{{ detail.memory_limits_bytes == null ? '未设置/未知' : formatMemory(detail.memory_limits_bytes) }}</dd></div>
-                <div><dt>相对限制</dt><dd>{{ utilization(detail.memory_usage_bytes, detail.memory_limits_bytes) }}</dd></div>
+                <div><dt>使用率</dt><dd>{{ utilization(detail.memory_usage_bytes, detail.memory_limits_bytes) }}</dd></div>
               </dl>
             </article>
+            <article v-for="volume in (podVolumes || []).filter(v=>v.bound_verified)" :key="volume.uid" class="resource-card">
+              <div class="res-head"><span class="res-badge">存储 · {{ volume.name }}</span><strong>{{ volume.usage ? formatMemory(volume.usage.used_bytes) : '暂无数据' }}</strong></div>
+              <div v-if="volume.usage && volume.request_bytes > 0" class="res-bar" :title="`${volume.usage.source} / PVC 申请容量`"><i :style="{width:`${usagePercent(volume.usage.used_bytes,volume.request_bytes)}%`}"></i></div>
+              <div v-else class="res-bar res-bar-unknown" aria-label="用量暂不可用"></div>
+              <dl class="res-facts">
+                <div><dt>申请</dt><dd>{{ volume.request_bytes == null ? '未知' : formatMemory(volume.request_bytes) }}</dd></div>
+                <div><dt>挂载点</dt><dd>{{ mountPaths(volume) }}</dd></div>
+                <div><dt>使用率</dt><dd>{{ volume.usage ? utilization(volume.usage.used_bytes,volume.request_bytes) : '暂无数据' }}</dd></div>
+              </dl>
+              <p v-if="!volume.usage && ['pending','sampling'].includes(volumeStatus[volume.uid])" class="hint">正在采集用量…</p>
+            </article>
           </div>
+          <p v-if="volumeError" class="hint">PVC 信息暂不可用。</p><p v-if="podVolumes?.some(v=>!v.bound_verified)" class="hint">部分 PVC 尚未可靠绑定，可在 PVC 标签查看。</p>
         </section>
 
         <section class="detail-section">
@@ -565,6 +643,7 @@ small { display: block; margin-top: 4px; color: var(--text-secondary); font-size
 .res-badge { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font-family: var(--font-mono); font-size: 11px; font-weight: 700; letter-spacing: .06em; color: var(--res-tone); background: var(--res-soft); }
 .res-head strong { font-family: var(--font-display); font-size: 20px; font-weight: 700; letter-spacing: -.02em; color: var(--text-primary); font-variant-numeric: tabular-nums; }
 .res-bar { margin: 12px 0 14px; height: 7px; border-radius: 999px; background: var(--track); overflow: hidden; }
+.res-bar-unknown { background: transparent; }
 .res-bar i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--res-tone), var(--accent)); transition: width .3s ease; }
 .res-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 0; }
 .res-facts dt { margin-bottom: 3px; font-size: 11px; color: var(--text-secondary); }

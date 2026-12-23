@@ -21,6 +21,7 @@ const router = createRouter({ history: createWebHistory(), routes: [
   { path: '/admin/users', component: UserManagementView, meta: { auth: true, admin: true } },
   { path: '/admin/monitoring', component: ClusterMonitoringView, meta: { auth: true, admin: true } },
   { path: '/admin/workloads', component: () => import('../views/admin/WorkloadMonitorView.vue'), meta: { auth: true, admin: true } },
+  { path: '/admin/controllers', component: () => import('../views/admin/ControllerConfigView.vue'), meta: { auth: true, admin: true } },
   { path: '/workspace/monitoring', component: WorkspaceMonitoringView, meta: { auth: true } },
   { path: '/instances', component: InstanceListView, meta: { auth: true } },
   { path: '/admin/images', component: ImageManagementView, meta: { auth: true, admin: true } },

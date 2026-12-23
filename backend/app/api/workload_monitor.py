@@ -21,6 +21,8 @@ from app.services.monitoring.metrics_server_provider import get_metrics, metric_
 from app.services.monitoring_service import cpu_millicores, memory_bytes
 from app.services.ui_audit import audit_ui_operation
 from app.services import workload_monitor as workloads
+from app.api.platform_management import audit, finish
+from app.services import workload_storage as storage
 
 router = APIRouter(prefix='/admin/workload-monitor', tags=['admin-workloads'])
 Name = Annotated[str, Path(max_length=253, pattern=r'^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$')]
@@ -57,14 +59,11 @@ def list_pods(category: Literal['all', 'abnormal', 'cluster', 'platform', 'insta
               snapshot_id: str | None = Query(None, max_length=36, pattern=r'^[a-f0-9-]+$'),
               user: User = Depends(require_admin), db: Session = Depends(get_db)):
     try:
-        rows, missing, metrics_available, snapshot_id, collected_at, fresh = workloads.page_snapshot(db, user, snapshot_id)
+        rows, missing, metrics_available, snapshot_id, collected_at, _fresh = workloads.page_snapshot(db, user, snapshot_id)
     except PermissionError:
         raise HTTPException(status_code=403, detail='无权限') from None
     except Exception:
         raise HTTPException(status_code=503, detail='工作负载快照暂不可用，请检查 Kubernetes 连接及读取权限') from None
-    reset = fresh and page > 1
-    if reset:
-        page = 1
     match = lambda value, pattern: not pattern or pattern.lower() in str(value or '').lower()
     base = [r for r in rows if match(r['namespace'], namespace) and match(r['node_name'], node)
             and match(r['name'], keyword) and match(r['owner_name'], owner) and match(r['instance_name'], instance)]
@@ -78,9 +77,12 @@ def list_pods(category: Literal['all', 'abnormal', 'cluster', 'platform', 'insta
         selected = [r for r in base if (category == 'all' or (category == 'abnormal' and r['state'] == 'abnormal')
                     or r['category'] == category) and (status == 'all' or r['state'] == status)]
     selected.sort(key=lambda r: (str(r.get('namespace') or ''), str(r.get('name') or ''), str(r.get('uid') or r.get('id') or '')))
+    requested_page = page
+    page = min(page, max(1, (len(selected) + page_size - 1) // page_size))
     return {'items': selected[(page-1)*page_size:page*page_size], 'total': len(selected), 'page': page,
             'counts': counts, 'no_pod_count': len(missing), 'metrics_available': metrics_available,
-            'collected_at': collected_at, 'snapshot_id': snapshot_id, 'snapshot_reset': reset}
+            'collected_at': collected_at, 'snapshot_id': snapshot_id, 'snapshot_reset': False,
+            'page_adjusted': page != requested_page}
 
 
 def _container_details(pod):
@@ -126,11 +128,69 @@ def pod_detail(namespace: Name, name: Name, uid: UID, user: User = Depends(requi
         for key, target, convert in [('cpu', 'cpu_usage_millicores', cpu_millicores), ('memory', 'memory_usage_bytes', memory_bytes)]:
             try: item[target] = convert(usage.get(key))
             except (ValueError, TypeError, ArithmeticError): item[target] = None
+    try:
+        volumes = storage.pod_claims(core, pod)
+        storage_error = False
+    except Exception:
+        volumes = []
+        storage_error = True
     try: workloads.ensure_same_pod(core, pod)
     except Exception: raise HTTPException(status_code=409, detail='Pod 已变化，请刷新') from None
-    return {**row, 'containers': containers, 'metrics_source': 'metrics-server',
+    return {**row, 'containers': containers, 'volumes':volumes, 'storage_error':storage_error,
+            'storage_cache_seconds':storage.settings.workload_storage_cache_seconds, 'metrics_source': 'metrics-server',
             'metrics_collected_at': metric.get('timestamp') if metric else None,
             'metrics_available': bool(available and metric)}
+
+
+@router.get('/pods/{namespace}/{name}/storage')
+def pod_storage(namespace: Name, name: Name, uid: UID, user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    _, pod, core = _visible(db, user, namespace, name, uid)
+    try:
+        claims = storage.pod_claims(core, pod)
+        workloads.ensure_same_pod(core, pod)
+        return {'items':claims, 'source':'kubernetes'}
+    except Exception: raise HTTPException(503, '存储信息暂不可用') from None
+
+
+@router.delete('/pods/{namespace}/{name}')
+def delete_platform_pod(namespace: Name, name: Name, uid: UID, user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    entry = audit(db,user,'delete','Pod',namespace,name,uid)
+    try:
+        row, pod, core = _visible(db, user, namespace, name, uid)
+        if row['category'] != 'platform' or row['state'] != 'abnormal':
+            raise HTTPException(409, '仅可删除当前异常的平台服务 Pod，请刷新')
+        current = kube.read_pod(core, namespace, name)
+        if (current.metadata.uid != uid or current.metadata.resource_version != pod.metadata.resource_version or
+            workloads.classify_status(current)[0] != 'abnormal' or
+            workloads._controller(current.metadata) != workloads._controller(pod.metadata)):
+            raise HTTPException(409, 'Pod 状态或归属已变化，请刷新')
+    except HTTPException as exc:
+        finish(db,entry,'blocked' if exc.status_code < 500 else 'failed','HTTP_'+str(exc.status_code)); raise
+    except Exception:
+        finish(db,entry,'failed','VERIFY_ERROR'); raise HTTPException(503, '无法核验 Pod 状态') from None
+    entry.request_payload = {**entry.request_payload, 'resource_version':pod.metadata.resource_version,
+                             'controller':row.get('controller')}
+    from app.services.operation_service import payload_hash
+    entry.payload_hash = payload_hash(entry.request_payload)
+    try:
+        core.delete_namespaced_pod(name, namespace, body=client.V1DeleteOptions(
+            preconditions=client.V1Preconditions(uid=uid,resource_version=pod.metadata.resource_version)), _request_timeout=8)
+        finish(db,entry,'succeeded')
+        result = 'accepted'
+        try:
+            after = kube.read_pod(core,namespace,name)
+            if after.metadata.uid != uid: result = 'deleted'
+        except ApiException as exc:
+            if exc.status == 404: result = 'deleted'
+        except Exception: pass
+        return {'status':result, 'operation_id':entry.operation_id}
+    except ApiException as exc:
+        finish(db,entry,'unknown' if not exc.status or exc.status >= 500 else 'failed','KUBERNETES_'+str(exc.status))
+        raise HTTPException(409 if exc.status in (404,409) else 403 if exc.status == 403 else 503,
+                            'Pod 已变化或删除结果未知，请刷新确认') from None
+    except Exception:
+        finish(db,entry,'unknown','CONNECTION_ERROR')
+        raise HTTPException(503,'删除结果未知，请刷新确认，勿自动重试') from None
 
 
 @router.get('/pods/{namespace}/{name}/events')

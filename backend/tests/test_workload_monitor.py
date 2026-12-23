@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from kubernetes import client
 
 from app.api.auth_dependencies import authenticated_user
-from app.api.workload_monitor import TargetVersion, _operate, _target
+from app.api.workload_monitor import TargetVersion, _operate, _target, pod_detail
 from app.db.dependencies import get_db
 from app.main import app
 from app.services import workload_monitor as service
@@ -41,6 +41,22 @@ def pod(name, namespace, *, phase='Running', label=None, owner=None, created=Non
 
 
 class WorkloadTests(unittest.TestCase):
+    def test_pod_detail_includes_storage_without_breaking_basic_detail_on_error(self):
+        item = pod('mysql', 'alice')
+        row = {'name':'mysql', 'namespace':'alice'}
+        claim = {'name':'data', 'bound_verified':True, 'mounts':[{'path':'/var/lib/mysql'}]}
+        with patch('app.api.workload_monitor._visible', return_value=(row,item,MagicMock())), \
+             patch('app.api.workload_monitor.client.CustomObjectsApi'), \
+             patch('app.api.workload_monitor.get_metrics', return_value=([],False)), \
+             patch('app.api.workload_monitor.workloads.ensure_same_pod'), \
+             patch('app.api.workload_monitor.storage.pod_claims', side_effect=[[claim], RuntimeError('unavailable')]):
+            result = pod_detail('alice','mysql','mysql-uid',user(1,'admin','admin'),MagicMock())
+            self.assertEqual(result['volumes'], [claim])
+            self.assertFalse(result['storage_error'])
+            result = pod_detail('alice','mysql','mysql-uid',user(1,'admin','admin'),MagicMock())
+            self.assertEqual(result['name'], 'mysql')
+            self.assertTrue(result['storage_error'])
+
     def test_overview_filter_uses_all_categories_and_defaults_to_ten_per_page(self):
         actor = user(1, 'admin', 'admin')
         app.dependency_overrides[authenticated_user] = lambda: actor
@@ -63,6 +79,12 @@ class WorkloadTests(unittest.TestCase):
                    return_value=(rows, [], True, 'a1', datetime.now(timezone.utc), False)):
             second = web.get('/admin/workload-monitor/pods', params={'category': 'all', 'page': 2, 'snapshot_id': 'a1'}).json()
             self.assertEqual((second['page'], second['total'], len(second['items'])), (2, 15, 5))
+        with patch('app.api.workload_monitor.workloads.page_snapshot',
+                   return_value=(rows, [], True, 'b2', datetime.now(timezone.utc), True)):
+            refreshed = web.get('/admin/workload-monitor/pods', params={'category': 'all', 'page': 2}).json()
+            self.assertEqual((refreshed['page'], len(refreshed['items']), refreshed['snapshot_reset']), (2, 5, False))
+            last_page = web.get('/admin/workload-monitor/pods', params={'category': 'all', 'page': 4}).json()
+            self.assertEqual((last_page['page'], len(last_page['items']), last_page['page_adjusted']), (2, 5, True))
 
     def test_status_and_promql_are_bounded(self):
         now = datetime.now(timezone.utc)

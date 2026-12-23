@@ -43,6 +43,9 @@ rules:
     resources: ['persistentvolumeclaims']
     verbs: ['get', 'list', 'create', 'delete']
   - apiGroups: ['']
+    resources: ['persistentvolumes']
+    verbs: ['get', 'list']
+  - apiGroups: ['']
     resources: ['events']
     verbs: ['get', 'list']
   - apiGroups: ['']
@@ -85,6 +88,39 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: mini-paas-backend-namespace-provisioner
+subjects:
+  - kind: ServiceAccount
+    name: mini-paas-backend
+    namespace: niu-service
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mini-paas-platform-workload-manager
+  namespace: niu-service
+rules:
+  - apiGroups: ['']
+    resources: ['pods']
+    verbs: ['delete']
+  - apiGroups: ['']
+    resources: ['pods/exec']
+    verbs: ['get', 'create']
+  - apiGroups: ['apps']
+    resources: ['deployments', 'statefulsets']
+    verbs: ['get', 'list', 'patch']
+  - apiGroups: ['batch']
+    resources: ['cronjobs', 'jobs']
+    verbs: ['get', 'list', 'patch']
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mini-paas-platform-workload-manager
+  namespace: niu-service
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: mini-paas-platform-workload-manager
 subjects:
   - kind: ServiceAccount
     name: mini-paas-backend

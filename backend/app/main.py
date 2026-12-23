@@ -15,6 +15,7 @@ from app.api.users import router as users_router
 from app.api.auth import router as auth_router
 from app.api.monitoring import router as monitoring_router
 from app.api.workload_monitor import router as workload_monitor_router
+from app.api.platform_management import router as platform_management_router
 from app.api.images import router as images_router
 from app.api.image_builds import router as builds_router
 from app.api.instances import router as instances_router
@@ -164,6 +165,7 @@ app.include_router(users_router)
 app.include_router(auth_router)
 app.include_router(monitoring_router)
 app.include_router(workload_monitor_router)
+app.include_router(platform_management_router)
 app.include_router(images_router)
 app.include_router(builds_router)
 app.include_router(instances_router)

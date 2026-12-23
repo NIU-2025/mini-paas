@@ -153,6 +153,9 @@ class Settings(BaseSettings):
     prometheus_max_range_days: int = Field(default=7, ge=1, le=7)
     prometheus_max_points: int = Field(default=600, ge=2, le=600)
     workload_startup_grace_seconds: int = Field(default=120, ge=1, le=3600)
+    workload_controller_allowlist: str = 'Deployment:backend,Deployment:frontend,Deployment:knowledge-qdrant,Deployment:knowledge-report-worker,Deployment:knowledge-worker,StatefulSet:mysql,StatefulSet:postgresql,CronJob:mini-paas-agent-recovery,CronJob:mini-paas-instance-reconciler,CronJob:mini-paas-package-catalog-sync,CronJob:knowledge-daily-snapshot,CronJob:knowledge-weekly-reports,CronJob:knowledge-monthly-reports,Job:mini-paas-migration,Job:checkpoint-migration'
+    workload_storage_cache_seconds: int = Field(default=300, ge=30, le=3600)
+    workload_storage_scan_timeout_seconds: int = Field(default=10, ge=1, le=60)
     workload_platform_namespaces: str = 'niu-service'
     workload_system_namespaces: str = 'kube-system,calico-system,monitoring'
     agent_max_iterations: int = 8
