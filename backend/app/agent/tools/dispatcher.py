@@ -7,6 +7,7 @@ from app.models.agent import AgentToolExecution
 from app.agent.tools.executor import execute
 from app.agent.tools.authorization import allowed_for_user
 from app.core.token_budget import BudgetError, count_object
+from app.services.personal_model_config import ModelConfigError
 
 
 def _now():
@@ -114,6 +115,8 @@ def dispatch(registry, db, user, run_id, conversation_id, tool_call_id, name, ar
         return finish('TOOL_TIMEOUT', '工具查询超时')
     try:
         data = execute(tool, db, user, parsed)
+    except ModelConfigError:
+        return finish('MODEL_CONFIG', '知识库检索需要配置可用的个人重排序模型')
     except PermissionError:
         return finish('FORBIDDEN', '没有权限访问该资源')
     except Exception:

@@ -75,6 +75,19 @@ class ObservedModel:
             code = body.get('code') or (nested.get('code') if isinstance(nested, dict) else None)
         if code == 'context_length_exceeded':
             raise BudgetError('PROVIDER_CONTEXT_EXCEEDED', '模型上下文超限，请缩短问题或联系管理员调低内部预算。') from None
+        from app.services.personal_model_config import ModelConfigError
+        from app.core.model_transport import ModelDestinationError, network_error_message
+        if isinstance(error, ModelDestinationError):
+            raise ModelConfigError(network_error_message(error)) from None
+        status = getattr(error, 'status_code', None)
+        if status in (401, 402, 403):
+            raise ModelConfigError('个人模型认证、权限或余额不足，请检查模型服务设置。') from None
+        if status == 429:
+            raise ModelConfigError('个人模型服务已限流，请稍后重试。') from None
+        if status in (400, 404, 422):
+            raise ModelConfigError('个人模型拒绝请求，请核对模型、协议和工具调用能力。') from None
+        if type(error).__module__.startswith(('openai', 'httpx', 'httpcore')):
+            raise ModelConfigError(network_error_message(error)) from None
         raise error
 
     async def ainvoke(self, messages, *, generation_name='model_call'):

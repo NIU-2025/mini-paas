@@ -28,6 +28,7 @@ const router = createRouter({ history: createWebHistory(), routes: [
   { path: '/agent', component: AgentView, meta: { auth: true, viewportLayout: true } },
   { path: '/agent/monitoring', component: AgentMonitoringView, meta: { auth: true } },
   { path: '/knowledge', component: () => import('../views/KnowledgeView.vue'), meta: { auth: true } },
+  { path: '/model-services', component: () => import('../views/ModelServicesView.vue'), meta: { auth: true, viewportLayout: true } },
   { path: '/admin/agent', component: AgentMonitoringView, meta: { auth: true, admin: true } },
 ] })
 

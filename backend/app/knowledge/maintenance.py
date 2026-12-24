@@ -31,10 +31,17 @@ def register(db, store, adopt=False):
     row = db.scalar(select(KnowledgeIndex).where(KnowledgeIndex.collection_name==store.name).with_for_update())
     if row:
         check_index(db)
-        store.ensure()
+        if adopt:
+            from .generation_verification import verify_generation
+            require_idle(db)
+            verify_generation(db, store)
+        else:
+            store.ensure(create=False)
         return
     require_idle(db)
     exists = store.client.collection_exists(store.name)
+    if adopt and not exists:
+        raise ValueError('Cannot adopt a missing collection')
     has_data = db.scalar(select(D.id).where(D.current_version_id.is_not(None), D.deleted_at.is_(None)).limit(1))
     if has_data and not exists:
         raise ValueError('Existing documents need a rebuild')
@@ -42,6 +49,11 @@ def register(db, store, adopt=False):
         if not adopt:
             raise ValueError('Confirm original provider and model with adopt before using legacy points')
         store.search_schema()
+        # Adopt only after verifying each retained version's exact vector
+        # payload, owner/scope, current flag, dimensions and index schema.
+        # This command still requires the documented offline write window.
+        from .generation_verification import verify_generation
+        verify_generation(db, store)
         for version in db.scalars(select(V).join(D).where(D.deleted_at.is_(None), V.status.in_(('active','superseded')))):
             if (version.embedding_model!=cfg.embedding_model or version.embedding_dimension!=cfg.embedding_dimensions
                     or version.embedding_identity not in (None, identity()) or version.index_generation not in (None,store.name)
@@ -105,7 +117,7 @@ def switch(db):
 
 
 def inspect(db, store, args):
-    check_index(db)
+    check_index(db, store.config)
     root = Path(cfg.knowledge_storage_path)
     threshold = utcnow()-timedelta(hours=24)
     candidates = []
@@ -159,7 +171,12 @@ def main():
         if not user or user.status!='active' or not admin(user):
             raise PermissionError
     with SessionLocal() as db:
-        store = QdrantStore(cfg)
+        from .platform_index import active_config, control
+        state = control(db, exclusive=True)
+        if state.job_id or (state.active_id and args.action not in ('check', 'scan')):
+            raise ValueError('Managed index: use the model services page for migrations')
+        config = active_config(db, state) if state.active_id else cfg
+        store = QdrantStore(config)
         details = dict(collection=store.name, target=args.target)
         if args.action=='adopt':
             register(db,store,True)
@@ -168,7 +185,7 @@ def main():
         elif args.action=='switch':
             switch(db)
         elif args.action=='check':
-            check_index(db)
+            check_index(db, config)
             details.update(bm25=store.search_schema(), points=store.client.count(store.name,exact=True).count)
         else:
             details = inspect(db,store,args)

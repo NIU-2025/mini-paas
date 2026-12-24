@@ -4,8 +4,12 @@ metadata:
   name: knowledge-config  
   namespace: niu-service  
 data:  # 以下各项以字符串形式注入容器环境。
-  # 首次部署先填这三项。向量模型由外部服务提供。
-  # 必填。向量服务的 API 根地址，通常以 /v1 结尾，程序会追加 /embeddings。
+  MODEL_SERVICE_NETWORK_MODE: "direct"
+  MODEL_SERVICE_PROXY_ALLOWED_HOSTS: "[]"
+  # 管理员在模型服务页确认接管后，平台模型由数据库管理。以下原配置仅供接管前使用。
+  EMBEDDING_RETENTION_HOURS: "24"
+  EMBEDDING_CAPACITY_QUERY: 'min(kubelet_volume_stats_available_bytes{namespace="niu-service",persistentvolumeclaim="knowledge-qdrant"})'
+  # 向量服务的 API 根地址，通常以 /v1 结尾，程序会追加 /embeddings。
   EMBEDDING_API_BASE_URL: "https://api.siliconflow.cn/v1"
   # 必填。服务商提供的文本向量模型名称，需与 API Key 开通的模型一致。
   EMBEDDING_MODEL: "Qwen/Qwen3-VL-Embedding-8B"
@@ -16,7 +20,7 @@ data:  # 以下各项以字符串形式注入容器环境。
   # 每次向量请求发送的文本分块数。超过供应商限制时调小。
   EMBEDDING_BATCH_SIZE: "4"
 
-  # 可选的外部重排服务。未配置时沿用召回顺序。
+  # 下列重排地址、模型和协议仅供离线评测，交互检索使用登录用户的配置。
   # 重排请求的完整 URL，包含接口路径，程序不会再追加 /rerank。
   RERANKER_API_URL: "https://api.siliconflow.cn/v1/rerank"
   # 重排模型名称。启用时还要在 knowledge-secret 中设置 RERANKER_API_KEY。

@@ -27,6 +27,7 @@ spec:
                 - configMapRef: {name: backend-config}
                 - secretRef: {name: backend-db-secret}
                 - secretRef: {name: backend-checkpoint-secret}
+                - secretRef: {name: model-service-master-key, optional: true}
               resources:
                 requests: {cpu: 100m, memory: 128Mi}
                 limits: {cpu: '1', memory: 512Mi}

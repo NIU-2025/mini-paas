@@ -8,6 +8,7 @@ from app.agent.runs import utcnow
 from app.agent.tools.platform import build_registry
 from app.agent.tools.authorization import allowed_for_user
 from app.core.config import settings
+from app.services.personal_model_config import ModelConfigError
 from app.db.session import SessionLocal
 from app.models import User, ContainerImage, Role, Instance
 from app.models.user import user_roles
@@ -60,6 +61,8 @@ def prepare_agent_operation(user_id, conversation_id, run_id, call, *, fence=Non
             if fence and (run.lease_owner != fence[0] or run.execution_epoch != fence[1]
                           or not run.lease_until or run.lease_until <= utcnow()):
                 raise OperationConflict('lease changed')
+            from app.services.agent_model_binding import resolve_run_model
+            resolve_run_model(db, user_id, run_id, 'llm')
             if action == 'image_build':
                 result = builds.plan(db, user, args, run=run, call_id=call.get('id'), inputs=inputs)
                 if result['result'] != 'new_build':
@@ -85,6 +88,9 @@ def prepare_agent_operation(user_id, conversation_id, run_id, call, *, fence=Non
                 execution_status='awaiting_approval', started_at=utcnow()))
             db.commit()
             return {'ok': True, 'operation_id': operation_id}
+        except ModelConfigError:
+            db.rollback()
+            return {'ok': False, 'message': '原任务绑定的个人模型已失效，请重新配置并发起操作'}
         except BuildError as error:
             db.rollback()
             return {'ok': False, 'message': str(error)}
@@ -145,6 +151,11 @@ def execute_agent_operation(user_id, conversation_id, run_id, operation_id, leas
                 raise OperationConflict('authorization or lease changed')
             if operation.intent_committed_at is not None:
                 return {'ok': True, 'message': '该操作已提交，请查看操作记录'}
+            # A revoked run-bound credential must never authorize a new intent.
+            # The user row is held for the remainder of the transaction, so a
+            # concurrent revocation cannot race the following commit.
+            from app.services.agent_model_binding import resolve_run_model
+            resolve_run_model(db, user_id, run_id, 'llm')
             if operation.request_payload != snapshot or operation.action_type != action:
                 raise OperationConflict('approved payload changed')
             if getattr(run, 'graph_version', None) == 'multi-op-v1' or getattr(operation, 'plan_item_id', None):
@@ -183,6 +194,12 @@ def execute_agent_operation(user_id, conversation_id, run_id, operation_id, leas
             else:
                 result = _set_lifecycle(snapshot['arguments']['instance_id'], action, user, db, operation, inspected=inspected)
             return {'ok': True, 'message': result['message']}
+        except ModelConfigError:
+            db.rollback()
+            reason = '原任务绑定的个人模型已失效，请重新配置并发起操作'
+            _record_outcome(db, run_id, operation_id, lease_owner, epoch, uncertain=False, reason=reason,
+                            error_code='MODEL_CONFIG_UNAVAILABLE')
+            return {'ok': False, 'message': reason}
         except (PreflightError, ValidationError, QuotaError, IntegrityError, OperationConflict, OperationNotFound, KeyError, TypeError, ValueError):
             db.rollback()
             _record_outcome(db, run_id, operation_id, lease_owner, epoch, uncertain=False)
@@ -199,7 +216,8 @@ def execute_agent_operation(user_id, conversation_id, run_id, operation_id, leas
             return {'ok': False, 'message': '操作未完成或结果待确认，请查看操作记录'}
 
 
-def _record_outcome(db, run_id, operation_id, owner, epoch, *, uncertain, reason='操作条件已变化，请重新发起'):
+def _record_outcome(db, run_id, operation_id, owner, epoch, *, uncertain, reason='操作条件已变化，请重新发起',
+                    error_code='CONDITIONS_CHANGED'):
     """Record only a still-fenced result; never reissue a committed intent."""
     run = db.scalars(select(AgentRun).where(AgentRun.id == run_id).with_for_update()).first()
     if not run or run.lease_owner != owner or run.execution_epoch != epoch or not run.lease_until or run.lease_until <= utcnow():
@@ -216,9 +234,9 @@ def _record_outcome(db, run_id, operation_id, owner, epoch, *, uncertain, reason
             operation.error_code = 'EXTERNAL_RESULT_UNKNOWN'
     elif operation.approval_status == 'approved' and operation.execution_status == 'pending':
         operation.execution_status = 'blocked'
-        operation.error_code = 'CONDITIONS_CHANGED'
+        operation.error_code = error_code
         operation.result_summary = reason
         operation.finished_at = utcnow()
         db.execute(update(AgentToolExecution).where(AgentToolExecution.operation_id == operation_id)
-                   .values(execution_status='failed', error_code='CONDITIONS_CHANGED', finished_at=utcnow()))
+                   .values(execution_status='failed', error_code=operation.error_code, finished_at=utcnow()))
     db.commit()

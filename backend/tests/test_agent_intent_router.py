@@ -20,6 +20,7 @@ def response(domains, ambiguous=False):
 
 class IntentRouting(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch.object(chat, '_bound_llm')).return_value.endpoint = 'https://offline.example/v1'
         self.enterContext(patch.multiple(
             settings, knowledge_retrieval_enabled=True, knowledge_report_enabled=True,
             embedding_model='offline', embedding_dimensions=4096, qdrant_api_key='offline',

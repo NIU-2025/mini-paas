@@ -6,6 +6,7 @@ const workspace = { title: '工作空间', items: [
 const intelligence = { title: '智能能力', items: [
   { to: '/agent', label: 'AI 助手', icon: 'agent' },
   { to: '/knowledge', label: '知识库', icon: 'knowledge' },
+  { to: '/model-services', label: '模型服务', icon: 'agent' },
 ] }
 const administration = { title: '平台管理', items: [
   { to: '/admin/monitoring', label: '集群监控', icon: 'cluster' },

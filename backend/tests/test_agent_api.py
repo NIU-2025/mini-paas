@@ -8,6 +8,7 @@ from app.main import app
 from app.api.admin_agent import runs
 from app.api.agent import _conversation_owned, _prepare_run
 from app.agent.runs import RunConflict
+from app.services.personal_model_config import ModelConfigError
 
 
 class AgentApiTests(unittest.TestCase):
@@ -60,12 +61,15 @@ class AgentApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
         self.assertIn('agent_memories.user_id', str(self.db.scalars.call_args.args[0]))
 
+    @patch('app.agent.prompts.manager.load_prompt', return_value=('prompt', 'v1'))
+    @patch('app.api.agent._prepare_run', side_effect=ModelConfigError('请先配置个人大语言模型'))
     @patch('app.api.agent._conversation_owned', return_value=True)
-    @patch('app.core.config.settings.llm_api_key', '')
-    def test_chat_reports_missing_model_configuration(self, owned):
+    @patch('app.core.config.settings.llm_api_key', 'system-key-must-not-be-used')
+    def test_chat_reports_missing_model_configuration(self, owned, prepare, prompt):
         response = self.client.post('/agent/conversations/conversation-1/chat',
                                     json={'request_id': '4a62b08b-a413-4264-b78c-a53f9e756a31', 'message': 'hello'})
-        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.status_code, 409)
+        self.assertIn('个人大语言模型', response.json()['detail'])
         owned.assert_called_once_with(1, 'conversation-1')
 
     @patch('app.api.agent.SessionLocal')

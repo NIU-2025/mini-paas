@@ -98,6 +98,7 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
             <template #dropdown>
               <el-dropdown-menu>
                 <el-dropdown-item disabled>{{ user.user?.email }}</el-dropdown-item>
+                <el-dropdown-item @click="$router.push('/model-services')">模型服务</el-dropdown-item>
                 <el-dropdown-item divided @click="logout">退出登录</el-dropdown-item>
               </el-dropdown-menu>
             </template>

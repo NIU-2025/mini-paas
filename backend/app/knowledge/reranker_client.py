@@ -1,16 +1,46 @@
 import math
+import json
 import httpx
 
 from app.core.config import settings
+from app.core.model_transport import ModelDestinationError, network_error_message
 
 
 class RerankerClient:
+    def __init__(self, config=None, snapshot=None):
+        self.config = settings if config is None else config
+        self.snapshot = snapshot
+
     def rank(self, query, texts, timeout):
-        body = dict(model=settings.reranker_model, query=query, documents=texts, top_n=len(texts))
-        if settings.reranker_provider != 'generic':
+        try:
+            return self._rank(query, texts, timeout)
+        except (ModelDestinationError, httpx.TransportError, OSError) as error:
+            raise ValueError(network_error_message(error)) from None
+
+    def _rank(self, query, texts, timeout):
+        from app.core.model_transport import checked_sync_client
+        config = self.config
+        if self.snapshot is not None:
+            snapshot = self.snapshot
+            body = dict(model=snapshot.model_name, query=query, documents=texts, top_n=len(texts))
+            if snapshot.protocol != 'generic':
+                raise ValueError('unsupported reranker protocol')
+            with checked_sync_client(snapshot.endpoint, timeout=timeout) as client:
+                with client.stream('POST', snapshot.endpoint, json=body,
+                    headers={'Authorization': 'Bearer ' + snapshot.api_key}) as result:
+                    result.raise_for_status()
+                    data = bytearray()
+                    for part in result.iter_bytes():
+                        data.extend(part)
+                        if len(data) > 262144:
+                            raise ValueError('reranker response too large')
+                    return self.parse(json.loads(data)['results'], len(texts))
+        body = dict(model=config.reranker_model, query=query, documents=texts, top_n=len(texts))
+        if config.reranker_provider != 'generic':
             raise ValueError('unsupported reranker protocol')
-        result = httpx.post(settings.reranker_api_url, json=body, timeout=timeout,
-                            headers={'Authorization': 'Bearer ' + settings.reranker_api_key})
+        with checked_sync_client(config.reranker_api_url, timeout=timeout) as client:
+            result = client.post(config.reranker_api_url, json=body,
+                                 headers={'Authorization': 'Bearer ' + config.reranker_api_key})
         result.raise_for_status()
         return self.parse(result.json()['results'], len(texts))
 

@@ -8,6 +8,7 @@ from app.agent.tools.platform import build_registry
 
 class ChatTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch('app.agent.chat._bound_llm')).return_value.endpoint = 'https://offline.example/v1'
         self.enterContext(patch('app.agent.chat._set_prompt_version'))
         self.enterContext(patch('app.agent.chat.route', return_value=()))
 

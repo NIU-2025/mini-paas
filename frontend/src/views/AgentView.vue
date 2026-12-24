@@ -8,6 +8,7 @@ import BuildProgress from '../components/image-build/BuildProgress.vue'
 import ConversationList from '../components/ConversationList.vue'
 import { useMobileViewport } from '../composables/useMobileViewport'
 import * as agent from '../api/agent'
+import api from '../api/client'
 import { formatMessageTime } from '../utils/messageTime'
 import { activeRun, completedCount, itemLabels, pendingCards } from '../utils/operationPlan'
 import KnowledgeDetail from '../components/KnowledgeDetail.vue'
@@ -25,7 +26,12 @@ const compact = useMobileViewport(1024)
 const historyOpen = ref(false)
 const creating = ref(false), loading = ref(false), loadingOlder = ref(false)
 const locked = computed(() => busy.value || creating.value || !!deciding.value)
-const composerDisabled = computed(() => locked.value || loading.value || !!runId.value)
+const models = ref(null)
+const composerDisabled = computed(() => locked.value || loading.value || !!runId.value || !models.value?.llm?.configured)
+onMounted(async () => {
+  try { models.value = (await api.get('/model-services/personal')).data }
+  catch { models.value = {} }
+})
 const messageList = ref(null), messageStack = ref(null)
 const lifetime = new AbortController()
 let timer, observer, statusController, selection = 0
@@ -331,9 +337,13 @@ onUnmounted(() => {
     <div class="page-heading">
       <div>
         <h1>AI 助手</h1>
-        <p>通过自然语言查询工作空间和平台状态。</p>
+        <p v-if="models && !models.llm">配置读取失败，请刷新重试。</p>
+        <p v-else-if="models && !models.llm.configured">请在模型服务中配置并启用个人大语言模型。</p>
+        <p v-else-if="models && !models.reranker.configured">知识库问答还需配置个人重排序模型，普通对话可用。</p>
+        <p v-else>通过自然语言查询工作空间和平台状态。</p>
       </div>
       <div class="page-actions">
+        <el-button @click="$router.push('/model-services')">模型服务</el-button>
         <el-button v-if="compact" plain type="primary" @click="historyOpen = true">会话列表</el-button>
         <el-button @click="operationPage = 1; loadOperations()">操作记录</el-button>
         <el-button @click="openMemories">管理记忆</el-button>

@@ -19,6 +19,7 @@ from app.agent.runs import begin_run, ConversationNotFound, RunConflict, utcnow
 from app.agent.monitoring import run_page, trace_detail
 from app.core.config import settings
 from app.core.token_budget import BudgetError, count_text
+from app.services.personal_model_config import ModelConfigError
 
 router = APIRouter(prefix='/agent')
 
@@ -145,9 +146,12 @@ def _conversation_owned(user_id, conversation_id):
 
 
 def _prepare_run(user_id, conversation_id, request_id, message, version):
+    from app.agent.tools.knowledge import question_kind
+    from app.agent.prompts.manager import knowledge_available
     with SessionLocal() as db:
         try:
-            run, created = begin_run(db, user_id, conversation_id, request_id, message, settings.llm_model, version)
+            run, created = begin_run(db, user_id, conversation_id, request_id, message, None, version,
+                personal_models=True, require_reranker=(knowledge_available() and question_kind(message) in ('document', 'technical')))
             return run.id, run.status, created
         except Exception:
             db.rollback()
@@ -159,8 +163,6 @@ async def chat(conversation_id: str, body: ChatRequest, request: Request, user: 
     user_id = user.id
     if not await run_in_threadpool(_conversation_owned, user_id, conversation_id):
         raise HTTPException(status_code=404, detail='对话不存在')
-    if not settings.llm_api_key or not settings.llm_model:
-        raise HTTPException(status_code=503, detail='助手模型尚未配置')
     message = body.message.strip()
     if not message:
         raise HTTPException(status_code=422, detail='消息不能为空')
@@ -179,6 +181,8 @@ async def chat(conversation_id: str, body: ChatRequest, request: Request, user: 
         raise HTTPException(status_code=404, detail='对话不存在') from None
     except RunConflict:
         raise HTTPException(status_code=409, detail='对话正在执行或请求冲突') from None
+    except ModelConfigError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     if not created:
         return JSONResponse({'run_id': run_id, 'status': run_status}, status_code=200)
     from app.agent.titles import start_title

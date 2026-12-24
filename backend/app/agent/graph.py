@@ -7,6 +7,7 @@ from langchain_core.messages.utils import message_chunk_to_message
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import interrupt
+from app.services.personal_model_config import ModelConfigError
 
 
 class RunCancelled(Exception):
@@ -22,7 +23,7 @@ async def parallel_reads(calls, dispatch_tool, limit, check_cancel=None):
                 await check_cancel()
             try:
                 return await dispatch_tool(call)
-            except RunCancelled:
+            except (RunCancelled, ModelConfigError):
                 raise
             except Exception as exc:
                 timeout = isinstance(exc, TimeoutError)

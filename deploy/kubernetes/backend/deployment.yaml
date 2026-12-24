@@ -38,6 +38,7 @@ spec:
             - secretRef: {name: backend-db-secret}
             - secretRef: {name: backend-auth-secret}
             - secretRef: {name: backend-agent-secret, optional: true}
+            - secretRef: {name: model-service-master-key, optional: true}
             - secretRef: {name: backend-checkpoint-secret}
           startupProbe: # 启动探针，用于检查容器是否已经启动完成，避免在启动过程中被误判为失败。
             httpGet: {path: /health/live, port: 8000}

@@ -12,6 +12,8 @@ from .errors import LeaseLost
 from .ingestion_service import Ingestion
 from .job_queue import claim, heartbeat, reconcile_switch
 from .qdrant_store import QdrantStore
+from app.db.session import SessionLocal
+from .platform_index import control, active_config
 
 log = logging.getLogger(__name__)
 
@@ -27,12 +29,17 @@ def renew(lease, stop):
 
 def consume():
     logging.basicConfig(level=logging.WARNING)
-    store = QdrantStore(settings)
-    embedding = EmbeddingClient(settings)
+    from .index_migration import migration_loop
+    Thread(target=migration_loop, daemon=True).start()
     while True:
+        store = None
         try:
-            reconcile_switch(store)
-            lease = claim()
+            with SessionLocal.begin() as db:
+                cfg = active_config(db, control(db))
+                store = QdrantStore(cfg)
+                embedding = EmbeddingClient(cfg)
+                reconcile_switch(store)
+                lease = claim()
             if not lease:
                 time.sleep(2)
                 continue
@@ -54,14 +61,20 @@ def consume():
         except Exception as exc:
             log.error('Worker interrupted (%s)', type(exc).__name__)
             time.sleep(5)
+        finally:
+            if store:
+                store.client.close()
 
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--init']:
-        from app.db.session import SessionLocal
         from .maintenance import register
         with SessionLocal.begin() as db:
-            register(db, QdrantStore(settings))
+            state = control(db, exclusive=True)
+            if state.active_id:
+                active_config(db, state)
+            elif not state.job_id:
+                register(db, QdrantStore(settings))
         print('Knowledge collection ready')
     elif settings.knowledge_worker_concurrency == 1:
         consume()

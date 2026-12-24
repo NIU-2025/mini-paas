@@ -22,7 +22,7 @@ def fallback_conversation_title(db, user_id):
     return f'会话{count}'
 
 
-def begin_run(db, user_id, conversation_id, request_id, message, model_name, prompt_version):
+def begin_run(db, user_id, conversation_id, request_id, message, model_name, prompt_version, *, personal_models=False, require_reranker=False):
     conversation = db.scalars(select(AgentConversation).where(AgentConversation.id == conversation_id,
         AgentConversation.user_id == user_id).with_for_update()).first()
     if conversation is None:
@@ -49,6 +49,16 @@ def begin_run(db, user_id, conversation_id, request_id, message, model_name, pro
     db.add(user_message)
     from app.agent.memory import remember_explicit
     db.flush()
+    if personal_models:
+        from app.services.agent_model_binding import bind_run
+        from app.services.personal_model_config import resolve_version
+        binding = bind_run(db, user_id, run.id)
+        if require_reranker and not binding.reranker_version_id:
+            from app.services.personal_model_config import ModelConfigError
+            raise ModelConfigError('知识库问答需要先配置个人重排序模型')
+        if require_reranker:
+            resolve_version(db, user_id, 'reranker', binding.reranker_version_id)
+        run.model_name = resolve_version(db, user_id, 'llm', binding.llm_version_id).model_name
     remember_explicit(db, user_id, conversation_id, user_message.id, message)
     conversation.active_run_id = run.id
     conversation.last_message_at = now

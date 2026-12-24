@@ -7,6 +7,7 @@ from qdrant_client import models as m
 from sqlalchemy import select
 
 from app.core.config import settings as cfg
+from app.services.personal_model_config import ModelConfigError, resolve_version
 from app.models import User
 from app.models.knowledge import KnowledgeVersion as V, KnowledgeDocument as D, KnowledgeChunk as C
 from .permission_service import visible, admin
@@ -62,19 +63,20 @@ def constraints(db, user, args):
     return query.where(D.current_version_id.is_not(None)), selector(**values)
 
 
-def authorized(db, user, args, keys):
+def authorized(db, user, args, keys, config=None):
     if not keys:
         return []
+    config = cfg if config is None else config
     db.rollback()  # fresh MySQL read view, including role changes during an external call
     if user.status != 'active':
         raise PermissionError
-    check_index(db)
+    check_index(db, config)
     query, _ = constraints(db, user, args)
     rows = db.execute(query.add_columns(V, C).join(V, V.id == D.current_version_id)
                       .join(C, C.version_id == V.id).where(
                           C.chunk_uid.in_([key[0] for key in keys]), C.document_id == D.id, V.document_id == D.id,
-                          V.status == 'active', V.embedding_identity == identity(),
-                          V.index_generation == cfg.qdrant_collection, C.parse_status == 'succeeded',
+                          V.status == 'active', V.embedding_identity == identity(config),
+                          V.index_generation == config.qdrant_collection, C.parse_status == 'succeeded',
                           C.embedding_status == 'succeeded', C.index_status == 'succeeded'))
     hits = {}
     for d, v, c in rows:
@@ -86,8 +88,10 @@ def authorized(db, user, args, keys):
 
 
 class KnowledgeRetriever:
-    def __init__(self, db, user):
+    def __init__(self, db, user, config=None, reranker_snapshot=None):
         self.db, self.user = db, user
+        self.config = (cfg if config is None else config).model_copy()
+        self.reranker_snapshot = reranker_snapshot
         self.timings = {}
         self.candidates = []
         self.requests = 0
@@ -111,6 +115,7 @@ class KnowledgeRetriever:
             self.timings[stage] = round((monotonic()-start)*1000)
 
     def search(self, args, mode='hybrid', *, evaluation=False):
+        cfg = self.config
         self.evaluation = evaluation
         self.start = monotonic()
         self.deadline = self.start + cfg.knowledge_search_timeout_seconds
@@ -119,10 +124,18 @@ class KnowledgeRetriever:
             self.result['warnings'].append('检索功能未启用或服务繁忙')
             return self.result
         try:
-            self.execute(args, mode)
+            if self.reranker_snapshot is not None:
+                from .platform_index import read_generation
+                self.db.rollback()
+                with read_generation() as self.config:
+                    self.execute(args, mode)
+            else:
+                self.execute(args, mode)
             self.remaining(1)
         except PermissionError:
             self.result.update(status='forbidden', hits=[], warnings=['用户或范围不可用'])
+        except ModelConfigError:
+            raise
         except IngestionError as exc:
             self.result.update(status='unavailable', hits=[], warnings=[str(exc)])
         except Exception:
@@ -141,6 +154,7 @@ class KnowledgeRetriever:
             return dict(self.result, status='unavailable', hits=[], warnings=['分词器不可用，请检查配置'])
 
     def execute(self, args, mode):
+        cfg = self.config
         db, user, result = self.db, self.user, self.result
         docs, filters = constraints(db, user, args)
         ids = docs.with_only_columns(D.id)
@@ -155,7 +169,7 @@ class KnowledgeRetriever:
         if not allowed:
             result['status'] = 'no_data'
             return
-        check_index(db)
+        check_index(db, cfg)
         db.rollback()
         store = QdrantStore(cfg, timeout=min(6, int(self.remaining(6))))
         store.evaluation_scores = self.evaluation
@@ -188,7 +202,7 @@ class KnowledgeRetriever:
         start = monotonic()
         keys = fusion(lanes.values(), cfg.knowledge_fusion_top_k)
         self.timings['fusion'] = round((monotonic()-start)*1000, 2)
-        hits = authorized(db, user, args, keys)
+        hits = authorized(db, user, args, keys, cfg)
         self.candidates = hits
         result['candidate_count'] = len(hits)
         if not hits:
@@ -196,18 +210,21 @@ class KnowledgeRetriever:
             return
         db.rollback()
         if mode == 'hybrid':
-            if all((cfg.reranker_api_url, cfg.reranker_api_key, cfg.reranker_model)):
+            if self.reranker_snapshot:
+                self.reranker_snapshot = resolve_version(db, user.id, 'reranker', self.reranker_snapshot.id)
+                db.rollback()
+            if self.reranker_snapshot or (self.evaluation and all((cfg.reranker_api_url, cfg.reranker_api_key, cfg.reranker_model))):
                 try:
-                    order = self.timed('reranker', lambda: RerankerClient().rank(args.query,
+                    order = self.timed('reranker', lambda: RerankerClient(cfg, self.reranker_snapshot).rank(args.query,
                         [h['content'] for h in hits], self.remaining(cfg.reranker_timeout_seconds)))
                     hits = [hits[i] for i in order]
                     result['rerank_status'] = 'available'
                 except Exception:
                     result['rerank_status'] = 'unavailable'
-                    result['warnings'].append('重排服务暂不可用，沿用召回顺序')
+                    result['warnings'].append('个人重排服务暂不可用，请检查地址、协议和密钥，已沿用召回顺序')
             else:
                 result['rerank_status'] = 'not_configured'
                 result['warnings'].append('未配置重排服务')
         keys = [(h['chunk_uid'], h['doc_id'], h['version_id']) for h in hits]
-        result['hits'] = authorized(db, user, args, keys)[:cfg.knowledge_final_top_k]
+        result['hits'] = authorized(db, user, args, keys, cfg)[:cfg.knowledge_final_top_k]
         result['status'] = ('degraded' if result['warnings'] else 'available') if result['hits'] else 'no_match'
