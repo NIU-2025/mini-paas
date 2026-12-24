@@ -17,6 +17,8 @@ from app.services.operation_service import payload_hash
 from app.services import platform_controllers as ctl, workload_storage as storage
 from app.services.monitoring.log_sanitizer import redact
 import json
+import hashlib
+import hmac
 from app.services.workload_monitor import _all, TIMEOUT
 
 router = APIRouter(prefix='/admin/platform', tags=['platform-management'])
@@ -142,27 +144,54 @@ class Edit(BaseModel):
     uid: str = Field(min_length=1,max_length=128)
     resource_version: str = Field(min_length=1,max_length=128)
     yaml: str = Field(min_length=1,max_length=262144)
+    check_token: str | None = Field(default=None, min_length=64, max_length=64, pattern=r'^[0-9a-f]{64}$')
 
 
-def validate_edit(kind, namespace, name, body, db):
+def check_token(kind, namespace, name, body):
+    key = ctl.settings.jwt_secret_key
+    if not key or len(key) < 32:
+        raise RuntimeError('检查服务未配置，请联系管理员')
+    value = json.dumps([kind, namespace, name, body.uid, body.resource_version, body.yaml],
+                       ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    return hmac.new(key.encode('utf-8'), b'controller-preview-v1\0' + value, hashlib.sha256).hexdigest()
+
+
+def validate_edit(kind, namespace, name, body, db, *, preview=False):
     obj = ctl.read(db,kind,namespace,name)
     baseline = ctl.raw_document(kind,namespace,name,obj)
     patch, paths = ctl.prepare(obj,kind,namespace,name,body.uid,body.resource_version,body.yaml,baseline)
     if paths: ctl.patch_controller(kind,namespace,name,patch,True)
+    if preview:
+        parsed = ctl.parse_yaml(body.yaml)
+        details = ctl.semantic_changes(baseline, parsed)
+        if bool(paths) != bool(details):
+            raise ValueError('无法完整确认变更，请重新检查 YAML')
+        before_yaml = yaml.safe_dump(baseline, allow_unicode=True, sort_keys=False)
+        if len(before_yaml.splitlines()) > 5000 or len(body.yaml.splitlines()) > 5000:
+            raise ValueError('YAML 超过 5000 行，无法完整预览，请缩小配置范围')
+        return patch, paths, details, before_yaml
     return patch, paths
 
 
 @router.post('/controllers/{kind}/{namespace}/{name}/check')
 def check_controller(kind: Kind, namespace: Name, name: Name, body: Edit, user: User = Depends(require_admin), db: Session = Depends(get_db)):
     try:
-        _, paths = validate_edit(kind,namespace,name,body,db)
-        return {'changed_fields':paths, 'valid':True}
+        _, paths, details, before_yaml = validate_edit(kind,namespace,name,body,db,preview=True)
+        return {'changed_fields':paths, 'valid':True, 'changes':details, 'before_yaml':before_yaml,
+                'check_token':check_token(kind, namespace, name, body)}
     except Exception as exc: raise error(exc) from None
 
 
 @router.put('/controllers/{kind}/{namespace}/{name}')
 def save_controller(kind: Kind, namespace: Name, name: Name, body: Edit, user: User = Depends(require_admin), db: Session = Depends(get_db)):
     entry = audit(db,user,'update',kind,namespace,name,body.uid,body.resource_version)
+    try:
+        if not body.check_token or not hmac.compare_digest(body.check_token, check_token(kind, namespace, name, body)):
+            finish(db, entry, 'blocked', 'CHECK_TOKEN_INVALID')
+            raise HTTPException(409, '检查结果已失效，请重新检查')
+    except RuntimeError as exc:
+        finish(db, entry, 'failed', 'CHECK_SERVICE_UNAVAILABLE')
+        raise HTTPException(503, str(exc)) from None
     try: patch, paths = validate_edit(kind,namespace,name,body,db)
     except Exception as exc:
         response = error(exc); finish(db,entry,'blocked' if response.status_code < 500 else 'failed','HTTP_'+str(response.status_code))

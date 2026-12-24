@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from kubernetes import client
 from app.api.auth_dependencies import authenticated_user
 from app.api.workload_monitor import delete_platform_pod
-from app.api.platform_management import Edit, validate_edit, associate_owners
+from app.api.platform_management import Edit, validate_edit, associate_owners, check_token, check_controller, save_controller
 from app.db.dependencies import get_db
 from app.main import app
 from app.services import platform_controllers as ctl, workload_storage as storage
@@ -25,6 +25,84 @@ def deployment():
 
 
 class PlatformManagementTests(unittest.TestCase):
+    def test_semantic_diff_nests_named_container_and_keeps_annotation_distinct(self):
+        before = ctl.editable_document(deployment(), 'Deployment')
+        before['metadata']['annotations'] = {'kubectl.kubernetes.io/last-applied-configuration': '{"image":"v1"}'}
+        after = json.loads(json.dumps(before))
+        after['spec']['template']['spec']['containers'][0]['image'] = 'example:v2'
+        diff = ctl.semantic_changes(before, after)
+        self.assertEqual(len(diff), 1)
+        self.assertEqual(diff[0]['path'], '/spec/template/spec/containers/0/image')
+        self.assertEqual((diff[0]['before'], diff[0]['after']), ('example:v1', 'example:v2'))
+        self.assertIn('backend', diff[0]['label'])
+        after['metadata']['annotations']['kubectl.kubernetes.io/last-applied-configuration'] = '{"image":"v2"}'
+        self.assertEqual(len(ctl.semantic_changes(before, after)), 2)
+        after['spec']['template']['spec']['containers'][0]['image'] = 'example:v1'
+        only = ctl.semantic_changes(before, after)
+        self.assertEqual(len(only), 1)
+        self.assertTrue(only[0]['path'].startswith('/metadata/annotations/'))
+
+    def test_semantic_diff_handles_order_missing_types_and_escaped_keys(self):
+        before = {'spec': {'containers': [{'name':'a','image':'one'}, {'name':'b','image':'two'}],
+                           'a/b~c': None, 'value': True}, 'metadata': {}}
+        after = {'spec': {'containers': [{'name':'b','image':'two'}, {'name':'a','image':'new'}],
+                          'added': None, 'value': 1}, 'metadata': {}}
+        diff = ctl.semantic_changes(before, after)
+        self.assertTrue(any(d['type'] == 'order' for d in diff))
+        self.assertTrue(any(d['path'] == '/spec/containers/0/image' for d in diff))
+        moved = next(d for d in diff if d['path'] == '/spec/containers/0/image')
+        self.assertEqual(moved['after_path'], '/spec/containers/1/image')
+        self.assertTrue(any(d['path'] == '/spec/a~1b~0c' and d['type'] == 'remove' for d in diff))
+        self.assertTrue(any(d['path'] == '/spec/added' and not d['before_present'] and d['after_present'] for d in diff))
+        self.assertTrue(any(d['path'] == '/spec/value' for d in diff))
+        self.assertTrue(ctl.changes([True], [1]))
+
+    def test_ambiguous_array_is_whole_and_duplicate_yaml_is_rejected(self):
+        before = {'spec': {'containers': [{'name':'a','x':1},{'name':'a','x':2}]}}
+        after = {'spec': {'containers': [{'name':'a','x':3},{'name':'a','x':2}]}}
+        diff = ctl.semantic_changes(before, after)
+        self.assertEqual((len(diff), diff[0]['path'], diff[0]['before']), (1, '/spec/containers', before['spec']['containers']))
+        with self.assertRaises(ValueError): ctl.parse_yaml('x: 1\nx: 2')
+        self.assertEqual(ctl.semantic_changes({'spec': {'a': 1, 'b': 'x'}},
+                                              {'spec': {'b': 'x', 'a': 1}}), [])
+
+    def test_save_requires_token_bound_to_exact_yaml_and_target(self):
+        body = Edit(uid='uid1', resource_version='5', yaml='spec: {}')
+        with patch.object(ctl.settings, 'jwt_secret_key', 'k' * 32):
+            token = check_token('Deployment', 'niu-service', 'backend', body)
+            self.assertEqual(len(token), 64)
+            self.assertNotEqual(token, check_token('Deployment', 'niu-service', 'other', body))
+            body.yaml += '\n# edit'
+            body.check_token = token
+            with patch('app.api.platform_management.audit') as audit, \
+                 patch('app.api.platform_management.finish') as finish, \
+                 patch.object(ctl, 'patch_controller') as send:
+                with self.assertRaises(HTTPException) as error:
+                    save_controller('Deployment', 'niu-service', 'backend', body, Obj(id=1), MagicMock())
+                self.assertEqual(error.exception.status_code, 409)
+                audit.assert_called_once()
+                self.assertEqual(finish.call_args.args[2:], ('blocked', 'CHECK_TOKEN_INVALID'))
+                send.assert_not_called()
+
+    def test_check_preview_uses_dry_run_baseline_and_fails_on_conflict(self):
+        obj = deployment()
+        baseline = ctl.editable_document(obj, 'Deployment')
+        changed = json.loads(json.dumps(baseline))
+        changed['spec']['template']['spec']['containers'][0]['image'] = 'example:v2'
+        body = Edit(uid='uid1', resource_version='5', yaml=yaml.safe_dump(changed))
+        with patch.object(ctl.settings, 'jwt_secret_key', 'k' * 32), \
+             patch.object(ctl, 'read', return_value=obj), \
+             patch.object(ctl, 'raw_document', return_value=baseline), \
+             patch.object(ctl, 'patch_controller') as send:
+            result = check_controller('Deployment', 'niu-service', 'backend', body, Obj(id=1), MagicMock())
+            self.assertTrue(send.call_args.args[-1])
+            self.assertEqual(result['changes'][0]['path'], '/spec/template/spec/containers/0/image')
+            self.assertEqual(yaml.safe_load(result['before_yaml']), baseline)
+            self.assertEqual(result['check_token'], check_token('Deployment', 'niu-service', 'backend', body))
+            body.resource_version = '4'
+            with self.assertRaises(HTTPException) as error:
+                check_controller('Deployment', 'niu-service', 'backend', body, Obj(id=1), MagicMock())
+            self.assertEqual(error.exception.status_code, 409)
     def test_yaml_identity_version_and_minimal_patch(self):
         obj = deployment(); doc=ctl.editable_document(obj,'Deployment')
         doc['spec']['replicas']=2

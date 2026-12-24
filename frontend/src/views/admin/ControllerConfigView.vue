@@ -1,5 +1,6 @@
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import ControllerDiffDialog from '../../components/ControllerDiffDialog.vue'
 import { parseAllDocuments } from 'yaml'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { listControllers, readController, checkController, saveController } from '../../api/platformManagement'
@@ -7,17 +8,9 @@ import { collectedAt } from '../../utils/monitoring'
 
 const filters = reactive({ keyword:'', namespace:'', kind:'' })
 const rows = ref([]), total = ref(0), page = ref(1), busy = ref(false), failure = ref(''), unavailable = ref([]), collected = ref(null)
-const selected = ref(null), text = ref(''), original = ref(''), loading = ref(false), saving = ref(false), checked = ref(null), editError = ref(''), outcome = ref(''), locked = ref(false)
-const diff = computed(() => {
-  const before=original.value.split('\n'), after=text.value.split('\n'); let start=0, end=0
-  while(start<before.length && start<after.length && before[start]===after[start]) start++
-  while(end<before.length-start && end<after.length-start && before[before.length-1-end]===after[after.length-1-end]) end++
-  const lines=[...before.slice(start,before.length-end).map(x=>'- '+x),...after.slice(start,after.length-end).map(x=>'+ '+x)]
-  return lines.slice(0,300).join('\n')+(lines.length>300?'\n…差异过长，已截断':'')
-})
-const diffRows = computed(() => diff.value ? diff.value.split('\n').map(line => ({
-  tone: line.startsWith('+ ') ? 'add' : line.startsWith('- ') ? 'del' : 'note', line
-})) : [])
+const selected = ref(null), text = ref(''), loading = ref(false), saving = ref(false), checked = ref(null), editError = ref(''), outcome = ref(''), locked = ref(false)
+const previewOpen = ref(false), confirming = ref(false)
+let checkVersion = 0
 const kindTone = kind => ({ Deployment: 'primary', StatefulSet: 'success', CronJob: 'warning', Job: 'info' }[kind] || 'info')
 let requestVersion = 0, followTimer, followVersion = 0
 const kinds = ['Deployment','StatefulSet','CronJob','Job']
@@ -29,13 +22,13 @@ async function load() {
 }
 function search() { page.value=1; load() }
 async function open(row) {
-  clearTimeout(followTimer); const version=++followVersion
-  selected.value=row; text.value=''; original.value=''; loading.value=true; editError.value=''; checked.value=null; outcome.value=''; locked.value=false
-  try { const {data}=await readController(row); if(version!==followVersion)return; selected.value=data; text.value=data.yaml; original.value=data.yaml }
+  clearTimeout(followTimer); checkVersion++; previewOpen.value=false; const version=++followVersion
+  selected.value=row; text.value=''; loading.value=true; editError.value=''; checked.value=null; outcome.value=''; locked.value=false
+  try { const {data}=await readController(row); if(version!==followVersion)return; selected.value=data; text.value=data.yaml }
   catch (error) { if(version===followVersion) editError.value=error.response?.data?.detail || '读取控制器失败' }
   finally { if(version===followVersion) loading.value=false }
 }
-function close() { clearTimeout(followTimer); followVersion++; selected.value=null }
+function close() { clearTimeout(followTimer); followVersion++; checkVersion++; checked.value=null; previewOpen.value=false; selected.value=null }
 function follow(target, oldVersion) {
   const version=++followVersion; let attempts=0
   const poll=async()=>{
@@ -56,36 +49,44 @@ function follow(target, oldVersion) {
   }
   followTimer=setTimeout(poll,5000)
 }
-watch(text, () => { checked.value=null })
+watch(text, () => { checkVersion++; checked.value=null; previewOpen.value=false; loading.value=false }, { flush:'sync' })
 function body() { return { uid:selected.value.uid, resource_version:selected.value.resource_version, yaml:text.value } }
 async function check() {
-  editError.value=''; checked.value=null
+  editError.value=''; checked.value=null; previewOpen.value=false
+  const target=selected.value, snapshot=body(), version=++checkVersion
   try {
-    const docs=parseAllDocuments(text.value, { maxAliasCount: 0 })
+    const docs=parseAllDocuments(snapshot.yaml, { maxAliasCount: 0, uniqueKeys: true })
     if (docs.length!==1 || docs[0].errors.length) throw new Error(docs[0]?.errors[0]?.message || '需要一个 YAML 对象')
     loading.value=true
-    const {data}=await checkController(selected.value,body()); checked.value=data.changed_fields
-  } catch (error) { editError.value=error.response?.data?.detail || error.message || '检查失败' }
-  finally { loading.value=false }
+    const {data}=await checkController(target,snapshot)
+    if (version!==checkVersion || selected.value!==target || text.value!==snapshot.yaml) return
+    checked.value={...data, yaml:snapshot.yaml, uid:snapshot.uid, resource_version:snapshot.resource_version}
+    previewOpen.value=true
+  } catch (error) {
+    if (version===checkVersion) editError.value=error.response?.data?.detail || error.message || '检查失败'
+  } finally { if (version===checkVersion) loading.value=false }
 }
 async function save() {
-  if (!checked.value?.length || saving.value) return
-  const target=selected.value
-  try { await ElMessageBox.confirm(`将更新 ${target.namespace} / ${target.kind} / ${target.name}，可能影响该控制器的所有副本和平台服务。PVC 或挂载变更可能影响数据。\n变更字段：${checked.value.join('、')}`, '确认保存配置', {type:'warning',confirmButtonText:'确认保存'}) }
+  if (!checked.value?.changes?.length || saving.value || confirming.value) return
+  const target=selected.value, approved=checked.value, version=checkVersion
+  confirming.value=true
+  try { await ElMessageBox.confirm(`将更新 ${target.namespace} / ${target.kind} / ${target.name}，可能影响该控制器的所有副本和平台服务。PVC 或挂载变更可能影响数据。\n变更字段：${approved.changes.length} 项语义变更`, '确认保存配置', {type:'warning',confirmButtonText:'确认保存'}) }
   catch { return }
+  finally { confirming.value=false }
+  if (version!==checkVersion || checked.value!==approved || selected.value!==target || text.value!==approved.yaml) return
   saving.value=true; editError.value=''
   try {
-    const {data}=await saveController(target,body())
+    const {data}=await saveController(target,{uid:approved.uid, resource_version:approved.resource_version, yaml:approved.yaml, check_token:approved.check_token})
     outcome.value=data.status==='unchanged' ? '配置未变更' : '配置已提交，实际更新状态请重新加载查看。'
-    ElMessage.success(outcome.value); checked.value=null; locked.value=true; load()
+    ElMessage.success(outcome.value); checked.value=null; previewOpen.value=false; locked.value=true; load()
     if(data.status==='submitted' && selected.value?.uid===target.uid) follow(target,target.resource_version)
   } catch (error) {
     editError.value = !error.response || error.response.status>=500 ? '提交结果未知，请重新加载确认；不要重复提交。' : (error.response.data?.detail || '保存失败')
-    checked.value=null; if (!error.response || error.response.status>=500 || error.response.status===409) locked.value=true
+    checked.value=null; previewOpen.value=false; if (!error.response || error.response.status>=500 || error.response.status===409) locked.value=true
   } finally { saving.value=false }
 }
 onMounted(load)
-onUnmounted(()=>{clearTimeout(followTimer);followVersion++;requestVersion++})
+onUnmounted(()=>{clearTimeout(followTimer);followVersion++;requestVersion++;checkVersion++})
 </script>
 
 <template>
@@ -154,33 +155,17 @@ onUnmounted(()=>{clearTimeout(followTimer);followVersion++;requestVersion++})
           </div>
         </section>
 
-        <section v-if="checked" class="change-panel">
-          <div class="change-head">
-            <div>
-              <h3>变更预览</h3>
-              <p class="hint">以下是本次修改涉及的字段与差异，请核对后再保存。</p>
-            </div>
-            <span class="count-pill" :class="{ empty: !checked.length }">{{ checked.length ? `${checked.length} 项变更` : '无变更' }}</span>
-          </div>
-          <template v-if="checked.length">
-            <div class="field-chips" aria-label="变更字段"><span v-for="field in checked" :key="field">{{ field }}</span></div>
-            <div class="diff-shell">
-              <div class="diff-bar">DIFF · 差异预览</div>
-              <div class="diff-body" role="region" aria-label="YAML 差异"><code v-for="(row, index) in diffRows" :key="index" :class="row.tone">{{ row.line || ' ' }}</code></div>
-            </div>
-          </template>
-          <p v-else class="hint">当前 YAML 与集群中的配置一致，没有需要保存的变更。</p>
-        </section>
+
       </div>
       <template #footer>
         <div v-if="selected" class="drawer-actions">
           <el-button :disabled="saving" @click="open(selected)">重新加载</el-button>
           <span class="spacer"></span>
           <el-button v-if="!selected.terminal" :loading="loading" :disabled="saving || locked" @click="check">检查和预览差异</el-button>
-          <el-button v-if="!selected.terminal" type="primary" :loading="saving" :disabled="!checked?.length || loading || locked" @click="save">保存</el-button>
         </div>
       </template>
     </el-drawer>
+    <ControllerDiffDialog v-model="previewOpen" :target="selected" :preview="checked" :saving="saving || confirming" @save="save" />
   </main>
 </template>
 <style scoped>
@@ -246,22 +231,6 @@ onUnmounted(()=>{clearTimeout(followTimer);followVersion++;requestVersion++})
 .yaml-editor :deep(.el-textarea__inner::selection) { background:rgb(91 76 240 / 45%); }
 .yaml-editor :deep(.el-textarea__inner:read-only) { color:#aebbd2; }
 .yaml-editor :deep(.el-textarea__inner:focus-visible) { outline:2px solid var(--accent); outline-offset:-2px; }
-
-.change-panel { padding:16px; border:1px solid var(--border); border-radius:16px; background:var(--surface); box-shadow:0 1px 2px rgb(21 27 53 / 4%); }
-.change-head { display:flex; align-items:flex-start; justify-content:space-between; flex-wrap:wrap; gap:12px; }
-.change-head h3 { margin:0; font-family:var(--font-display); font-size:16px; font-weight:700; letter-spacing:-.015em; color:var(--text-primary); }
-.change-head .hint { margin:5px 0 0; }
-.count-pill { display:inline-flex; align-items:center; padding:4px 11px; border-radius:999px; background:var(--primary-soft); color:var(--primary); font-family:var(--font-mono); font-size:11.5px; font-weight:700; white-space:nowrap; }
-.count-pill.empty { background:var(--surface-muted); color:var(--text-secondary); }
-.field-chips { display:flex; flex-wrap:wrap; gap:8px; margin-top:14px; }
-.field-chips span { padding:4px 10px; border:1px solid #dcd7ff; border-radius:8px; background:var(--primary-soft); color:var(--primary); font-family:var(--font-mono); font-size:11.5px; font-weight:600; overflow-wrap:anywhere; }
-.diff-shell { margin-top:14px; border:1px solid #1b2742; border-radius:12px; overflow:hidden; background:#101828; }
-.diff-bar { padding:8px 14px; background:#162136; border-bottom:1px solid #1e2a45; color:#93a4c3; font-family:var(--font-mono); font-size:11px; letter-spacing:.08em; }
-.diff-body { display:flex; flex-direction:column; max-height:240px; overflow:auto; padding:10px 0; }
-.diff-body code { display:block; padding:1px 14px; color:#c4d0e6; font-family:var(--font-mono); font-size:12px; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }
-.diff-body code.add { color:#7fe3c0; background:rgb(63 191 155 / 10%); }
-.diff-body code.del { color:#f4a4ae; background:rgb(224 105 122 / 10%); }
-.diff-body code.note { color:#93a4c3; font-style:italic; }
 
 .drawer-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; width:100%; }
 .drawer-actions .spacer { flex:1 1 auto; }

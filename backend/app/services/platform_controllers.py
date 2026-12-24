@@ -15,6 +15,25 @@ KINDS = {'Deployment': ('apps/v1', client.AppsV1Api, 'deployment'),
 MAX_YAML = 256 * 1024
 
 
+class UniqueSafeLoader(yaml.SafeLoader):
+    pass
+
+
+def _unique_mapping(loader, node, deep=False):
+    mapping = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if not isinstance(key, str):
+            raise ValueError('YAML 键必须是字符串')
+        if key in mapping:
+            raise ValueError('YAML 不允许重复字段')
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+UniqueSafeLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _unique_mapping)
+
+
 def permitted(db, kind, namespace, name, *, obj=None, parents=None, namespace_checked=False):
     platform = {x.strip() for x in settings.workload_platform_namespaces.split(',') if x.strip()}
     system = {x.strip() for x in settings.workload_system_namespaces.split(',') if x.strip()}
@@ -86,7 +105,7 @@ def parse_yaml(value):
     if len(value.encode('utf-8')) > MAX_YAML:
         raise ValueError('YAML 超过大小限制')
     try:
-        documents = list(yaml.safe_load_all(value))
+        documents = list(yaml.load_all(value, Loader=UniqueSafeLoader))
     except (yaml.YAMLError, RecursionError):
         raise ValueError('YAML 语法错误') from None
     if len(documents) != 1 or not isinstance(documents[0], dict):
@@ -108,6 +127,15 @@ def parse_yaml(value):
     return documents[0]
 
 
+def same_value(old, new):
+    if type(old) is not type(new): return False
+    if isinstance(old, dict):
+        return old.keys() == new.keys() and all(same_value(old[k], new[k]) for k in old)
+    if isinstance(old, list):
+        return len(old) == len(new) and all(same_value(a, b) for a, b in zip(old, new))
+    return old == new
+
+
 def changes(old, new, path='/spec'):
     if isinstance(old, dict) and isinstance(new, dict):
         result = []
@@ -116,7 +144,70 @@ def changes(old, new, path='/spec'):
         for key in sorted(new.keys() - old.keys()): result.append({'op': 'add', 'path': path + '/' + escape(key), 'value': new[key]})
         for key in sorted(old.keys() & new.keys()): result += changes(old[key], new[key], path + '/' + escape(key))
         return result
-    return [] if old == new else [{'op': 'replace', 'path': path, 'value': new}]
+    return [] if same_value(old, new) else [{'op': 'replace', 'path': path, 'value': new}]
+
+
+def semantic_changes(old, new):
+    """Explain the actual object change without changing JSON Patch semantics."""
+    result = []
+    missing = object()
+
+    def escape(key):
+        return str(key).replace('~', '~0').replace('/', '~1')
+
+    def add(kind, path, before=missing, after=missing, label=None, after_path=None):
+        if len(result) >= 2000:
+            raise ValueError('差异超过 2000 项，无法完整预览，请缩小本次修改范围')
+        result.append({'type': kind, 'path': path, 'after_path': after_path or path, 'label': label,
+                       'before_present': before is not missing, 'after_present': after is not missing,
+                       'before': None if before is missing else before,
+                       'after': None if after is missing else after})
+
+    def names(items):
+        if not items or not all(isinstance(x, dict) and isinstance(x.get('name'), str) and x['name'] for x in items):
+            return None
+        values = [x['name'] for x in items]
+        return values if len(values) == len(set(values)) else None
+
+    def walk(a, b, path, label=None, after_path=None):
+        after_path = after_path or path
+        if isinstance(a, dict) and isinstance(b, dict):
+            for key in sorted(a.keys() | b.keys()):
+                p = path + '/' + escape(key)
+                q = after_path + '/' + escape(key)
+                if key not in a: add('add', q, after=b[key], label=label)
+                elif key not in b: add('remove', p, before=a[key], label=label)
+                else: walk(a[key], b[key], p, label, q)
+            return
+        if isinstance(a, list) and isinstance(b, list):
+            if same_value(a, b):
+                return
+            old_names, new_names = names(a), names(b)
+            key = path.rsplit('/', 1)[-1]
+            if key in ('containers', 'initContainers', 'env', 'volumeMounts') and old_names is not None and new_names is not None:
+                old_idx, new_idx = {n:i for i,n in enumerate(old_names)}, {n:i for i,n in enumerate(new_names)}
+                if old_names != new_names:
+                    add('order', path, old_names, new_names, label, after_path)
+                for name in old_names:
+                    item_label = (f'容器 {name}' if key in ('containers', 'initContainers') else f'{label + " → " if label else ""}{key} {name}')
+                    if name not in new_idx: add('remove', f'{path}/{old_idx[name]}', before=a[old_idx[name]], label=item_label)
+                    else: walk(a[old_idx[name]], b[new_idx[name]], f'{path}/{old_idx[name]}', item_label, f'{after_path}/{new_idx[name]}')
+                for name in new_names:
+                    if name not in old_idx: add('add', f'{after_path}/{new_idx[name]}', after=b[new_idx[name]], label=f'{key} {name}')
+                return
+            add('modify', path, a, b, label, after_path)
+            return
+        if type(a) is not type(b) or a != b:
+            add('modify', path, a, b, label, after_path)
+
+    walk(old.get('spec'), new.get('spec'), '/spec')
+    for key in ('labels', 'annotations'):
+        a, b = old.get('metadata', {}), new.get('metadata', {})
+        path = '/metadata/' + key
+        if key not in a and key in b: add('add', path, after=b[key])
+        elif key in a and key not in b: add('remove', path, before=a[key])
+        elif key in a and key in b: walk(a[key], b[key], path)
+    return result
 
 
 def prepare(obj, kind, namespace, name, uid, version, text, baseline=None):
@@ -129,7 +220,7 @@ def prepare(obj, kind, namespace, name, uid, version, text, baseline=None):
     if any(new.get(k) != old.get(k) for k in ('apiVersion', 'kind')):
         raise ValueError('不能修改对象身份或元数据')
     old_meta, new_meta = old.get('metadata', {}), new.get('metadata', {})
-    if not isinstance(new_meta, dict) or {k:v for k,v in old_meta.items() if k not in ('labels','annotations')} != {k:v for k,v in new_meta.items() if k not in ('labels','annotations')}:
+    if not isinstance(new_meta, dict) or not same_value({k:v for k,v in old_meta.items() if k not in ('labels','annotations')}, {k:v for k,v in new_meta.items() if k not in ('labels','annotations')}):
         raise ValueError('不能修改对象身份或系统元数据')
     if set(new) != set(old) or not isinstance(new.get('spec'), dict):
         raise ValueError('只能修改 spec、标签及注解')
