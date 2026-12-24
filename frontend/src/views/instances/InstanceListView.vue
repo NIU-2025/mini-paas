@@ -171,7 +171,7 @@ onUnmounted(() => { disposed = true; clearTimeout(timer); closeSSH() })
           </template>
         </el-table-column>
         <el-table-column prop="created_at" label="创建时间（UTC）" min-width="170" />
-        <el-table-column label="操作" min-width="170">
+        <el-table-column label="操作" min-width="390">
           <template #default="{row}">
             <InstanceActions :row="row" :busy="operatingIds.has(row.id)" @detail="detail = row" @terminal="terminalRow = row" @ssh="showSSH(row)" @action="action => act(row, action)" @logs="showLogs(row)" @recreate="open(row)" />
           </template>

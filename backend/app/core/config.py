@@ -1,10 +1,19 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import AnyHttpUrl, Field, field_validator, model_validator
+from typing import Literal
+from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
 from sqlalchemy import URL
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file='.env', extra='ignore')
+    model_service_master_key: SecretStr = SecretStr('')
+    model_service_trusted_targets: str = '{}'
+    model_service_network_mode: Literal['direct', 'proxy'] = 'direct'
+    model_service_proxy_url: SecretStr = SecretStr('')
+    model_service_proxy_allowed_hosts: str = '[]'
+    embedding_retention_hours: int = Field(24, ge=1, le=8760)
+    embedding_capacity_query: str = 'min(kubelet_volume_stats_available_bytes{namespace="niu-service",persistentvolumeclaim="knowledge-qdrant"})'
+    embedding_chunk_limit: int | None = None
     app_env: str = 'development'
     db_host: str = '127.0.0.1'
     db_port: int = 3306

@@ -128,7 +128,10 @@ class GroundedStream:
 
 def search(db, user, args):
     from app.knowledge.retriever import KnowledgeRetriever
-    return KnowledgeRetriever(db, user).search(args)
+    from app.services.agent_model_binding import resolve_run_model
+    run_id = db.info.get('agent_run_id')
+    snapshot = resolve_run_model(db, user.id, run_id, 'reranker')
+    return KnowledgeRetriever(db, user, reranker_snapshot=snapshot).search(args)
 
 
 def metrics(db, user, args):

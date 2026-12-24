@@ -94,6 +94,8 @@ def info(run):
 
 
 def restart(db, actor, run_id, regenerate, expected):
+    from ..platform_index import permit_write
+    permit_write(db)
     run = db.scalar(select(Run).where(Run.id==run_id).with_for_update())
     if not run or run.report_type=='snapshot' and regenerate:
         raise HTTPException(404, '报告不存在')

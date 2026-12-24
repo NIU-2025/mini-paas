@@ -10,6 +10,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import settings as cfg
+from app.core.model_transport import checked_sync_client, ModelDestinationError, network_error_message
 from app.core.token_budget import BudgetError, prepare_messages
 from .periods import TITLES, USER_WEEK, MONTH, zone
 
@@ -68,10 +69,11 @@ def analyse(data):
             raise BudgetError('REPORT_BYTES_EXCEEDED', '报告材料超过传输字节上限，分析暂不可用')
         messages = [{'role':'system','content':prompt}, {'role':'user','content':content}]
         prepare_messages(messages, {'response_format': {'type':'json_object'}}, scene='report_analysis')
-        response = httpx.post((cfg.llm_base_url or 'https://api.openai.com/v1').rstrip('/')+'/chat/completions',
-            headers={'Authorization': 'Bearer '+cfg.llm_api_key}, timeout=60, json={
-                'model': cfg.llm_model, 'messages': messages,
-                'max_tokens': cfg.knowledge_report_max_output_tokens, 'response_format': {'type':'json_object'}})
+        with checked_sync_client(cfg.llm_base_url, timeout=60) as client:
+            response = client.post(cfg.llm_base_url.rstrip('/')+'/chat/completions',
+                headers={'Authorization': 'Bearer '+cfg.llm_api_key}, json={
+                    'model': cfg.llm_model, 'messages': messages,
+                    'max_tokens': cfg.knowledge_report_max_output_tokens, 'response_format': {'type':'json_object'}})
         response.raise_for_status()
         payload = response.json()
         metadata['usage'] = {k:v for k,v in (payload.get('usage') or {}).items()
@@ -88,6 +90,8 @@ def analyse(data):
         metadata['reason'] = '模型上下文超限，请联系管理员调低内部预算' if code == 'context_length_exceeded' else '模型服务暂不可用'
     except BudgetError as error:
         metadata['reason'] = error.public_message
+    except (ModelDestinationError, httpx.TransportError) as error:
+        metadata['reason'] = network_error_message(error)
     except (OSError, UnicodeError):
         metadata['reason'] = '缺少可用的报告 Prompt'
     except Exception:

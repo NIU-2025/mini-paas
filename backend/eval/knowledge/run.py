@@ -51,6 +51,12 @@ def seed(db, users, upgrade):
 
 
 def evaluate(db, users, cfg):
+    from app.knowledge.platform_index import read_generation
+    with read_generation() as snapshot:
+        return evaluate_generation(db, users, snapshot)
+
+
+def evaluate_generation(db, users, cfg):
     from app.knowledge.retriever import KnowledgeRetriever
     from app.knowledge.search_schema import AdminSearch, Search
     from app.models.knowledge import KnowledgeDocument as D, KnowledgeChunk as C, KnowledgeVersion as V
@@ -78,7 +84,7 @@ def evaluate(db, users, cfg):
             if 'target_user_id' in filters:
                 filters['target_user_id'] = users[filters['target_user_id']].id
             args = (AdminSearch if actor=='admin' else Search)(query=case['query'],**filters)
-            retriever = KnowledgeRetriever(db, users[actor])
+            retriever = KnowledgeRetriever(db, users[actor], config=cfg)
             result = retriever.search(args,mode,evaluation=True)
             wanted = {mapping[k][2] for k in case['relevant_doc_ids']}
             found = [h['chunk_uid'] for h in retriever.candidates[:20]]

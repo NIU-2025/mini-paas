@@ -126,10 +126,16 @@ def process(lease):
         task.model_name = data['generation'].get('model')
         task.report_data = data
         task.status = 'rendering'
-    stored = save_generated_markdown(renderer.title(data), renderer.markdown(data))
-    # On ambiguous commit, leave the random file to the grace-period reconciliation command.
     with SessionLocal.begin() as db:
+        from ..platform_index import control
         task = locked(db, lease)
+        if control(db).frozen:
+            task.status = 'queued'
+            task.attempt_count -= 1
+            task.next_attempt_at = utcnow() + timedelta(seconds=20)
+            release(task)
+            return
+        stored = save_generated_markdown(renderer.title(data), renderer.markdown(data))
         service.publish(db, task, stored)
         release(task)
 

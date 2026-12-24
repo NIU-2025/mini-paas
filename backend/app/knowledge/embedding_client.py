@@ -30,8 +30,24 @@ def _vectors(rows, count, dimension):
     return vectors
 
 
+def checked_post(url, **kwargs):
+    from app.core.model_transport import checked_sync_client, ModelDestinationError, network_error_message
+    try:
+        with checked_sync_client(url, timeout=kwargs['timeout']) as client:
+            with client.stream('POST', url, **kwargs) as response:
+                content = bytearray()
+                for part in response.iter_bytes(chunk_size=65536):
+                    content.extend(part)
+                    if len(content) > 32 * 1024**2:
+                        raise IngestionError('embedding_size', '向量响应过大，请减小批次')
+                return httpx.Response(response.status_code, content=bytes(content))
+    except (ModelDestinationError, httpx.TransportError, OSError) as error:
+        raise IngestionError('embedding_connection', network_error_message(error),
+                             not isinstance(error, ModelDestinationError)) from None
+
+
 class EmbeddingClient:
-    def __init__(self, config, post=httpx.post):
+    def __init__(self, config, post=checked_post):
         self.config = config
         self.post = post
 

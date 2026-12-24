@@ -24,6 +24,7 @@ spec:
             - configMapRef: {name: knowledge-config}
             - secretRef: {name: backend-db-secret}
             - secretRef: {name: knowledge-secret}
+            - secretRef: {name: model-service-master-key, optional: true}
           volumeMounts:
             - {name: documents, mountPath: /data/mini-paas/documents}
           resources:

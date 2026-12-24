@@ -22,6 +22,7 @@ class Ingestion:
     def __init__(self, lease, embedding, store):
         self.lease = lease
         self.embedding = embedding
+        self.config = getattr(embedding, 'config', settings)
         self.store = store
         self.batch = []
         self.ocr_pages = {}
@@ -79,7 +80,7 @@ class Ingestion:
             if hashlib.file_digest(handle, 'sha256').hexdigest() != v.content_sha256:
                 raise IngestionError('file_changed', '原文件校验失败，请重新上传')
         if v.status=='superseded':
-            if not v.chunk_count or v.embedding_identity != identity() or v.index_generation != settings.qdrant_collection:
+            if not v.chunk_count or v.embedding_identity != identity(self.config) or v.index_generation != self.config.qdrant_collection:
                 raise IngestionError('restore_identity', '历史索引代际不匹配，请先执行索引迁移')
             with transaction(self.lease) as (db, job):
                 self.store.require_identity(db)
@@ -101,6 +102,9 @@ class Ingestion:
         self.progress('chunking', 36)
         params = dict(tokenizer=settings.knowledge_tokenizer, size=settings.knowledge_chunk_size,
                       overlap=settings.knowledge_chunk_overlap)
+        if self.config.embedding_chunk_limit:
+            params['size'] = min(params['size'], self.config.embedding_chunk_limit)
+            params['overlap'] = min(params['overlap'], params['size'] // 4)
         pieces = []
         for piece in chunker.split(blocks, **params):
             if len(pieces) >= settings.knowledge_max_chunks:
@@ -160,10 +164,10 @@ class Ingestion:
             advance(job, 'embedding', 41)
             self.store.require_identity(db)
             version = db.get(Version, v.id)
-            version.embedding_identity = identity()
-            version.index_generation = settings.qdrant_collection
-            version.embedding_model = settings.embedding_model
-            version.embedding_dimension = settings.embedding_dimensions
+            version.embedding_identity = identity(self.config)
+            version.index_generation = self.config.qdrant_collection
+            version.embedding_model = self.config.embedding_model
+            version.embedding_dimension = self.config.embedding_dimensions
         # Keep only one batch in memory. Retry regenerates the scratch file.
         with TemporaryFile() as scratch:
             for rows in self.batches('embedding', 41, 30):
@@ -173,12 +177,12 @@ class Ingestion:
                 self.complete_batch(embedding_status='succeeded')
             scratch.seek(0)
             self.progress('indexing', 71)
-            self.store.ensure()
+            self.store.ensure(create=False)
             for rows in self.batches('indexing', 72, 17):
                 vectors = []
                 for _ in rows:
                     values = array('f')
-                    values.fromfile(scratch, settings.embedding_dimensions)
+                    values.fromfile(scratch, self.config.embedding_dimensions)
                     vectors.append(values.tolist())
                 # Fence this write against a second worker reclaiming the same job.
                 with transaction(self.lease) as (db, _):

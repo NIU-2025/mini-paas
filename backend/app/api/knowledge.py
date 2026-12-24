@@ -26,11 +26,17 @@ Size = Annotated[int, Query(ge=1, le=100)]
 @router.post('/search')
 def search(body: dict, db: DB, user: Actor):
     from app.knowledge.retriever import KnowledgeRetriever
+    from app.services.personal_model_config import resolve_current, ModelConfigError
     try:
         args = (AdminSearch if admin(user) else Search).model_validate(body)
     except ValidationError:
         raise HTTPException(422, '请检查检索条件、权限范围和日期') from None
-    result = KnowledgeRetriever(db, user).search(args)
+    try:
+        resolve_current(db, user.id, 'llm')
+        reranker = resolve_current(db, user.id, 'reranker')
+        result = KnowledgeRetriever(db, user, reranker_snapshot=reranker).search(args)
+    except ModelConfigError as error:
+        raise HTTPException(409, str(error)) from None
     if result['status'] == 'forbidden':
         raise HTTPException(403, '没有权限查询指定范围')
     return result

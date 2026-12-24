@@ -125,6 +125,8 @@ def _finish_recovery(run_id, user_id, conversation_id, operation_id, owner, epoc
         uncertain = op.execution_status == 'unknown'
         if uncertain:
             text = '操作已提交，但结果暂时无法确认，请查看操作记录。'
+        elif op.error_code == 'MODEL_CONFIG_UNAVAILABLE':
+            text = '原任务绑定的个人模型已失效，未提交新操作。请重新配置后发起。'
         elif op.execution_status in ('failed', 'blocked'):
             text = '操作未能完成，请查看操作记录。'
         if not committed:

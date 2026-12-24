@@ -40,6 +40,7 @@ def payload(doc, chunk):
 
 class QdrantStore:
     def __init__(self, config, timeout=20):
+        self.config = config
         self.client = QdrantClient(url=config.qdrant_url, api_key=config.qdrant_api_key or None,
                                    timeout=timeout, check_compatibility=False)
         self.name = config.qdrant_collection
@@ -74,13 +75,15 @@ class QdrantStore:
                 for p in valid]
 
     @remote
-    def ensure(self):
+    def ensure(self, *, create=True):
         client, name = self.client, self.name
         if not self.dimension:
             raise IngestionError('embedding_config', '请配置向量维度')
         if tuple(map(int, client.info().version.split('.')[:2])) < (1, 20):
             raise IngestionError('qdrant_version', '请将 Qdrant 升级到 1.20.0 或以上版本')
         if not client.collection_exists(name):
+            if not create:
+                raise IngestionError('qdrant_missing', '受管向量集合缺失，拒绝自动创建')
             try:
                 client.create_collection(name, vectors_config={
                     'dense': m.VectorParams(size=self.dimension, distance=m.Distance.COSINE, on_disk=True)
@@ -147,7 +150,7 @@ class QdrantStore:
 
     def require_identity(self, db):
         from .identity import check_index
-        check_index(db)
+        check_index(db, self.config)
 
     @remote
     def prune(self, doc_id, version_id):

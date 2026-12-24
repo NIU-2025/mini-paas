@@ -12,8 +12,7 @@ DOMAIN_FILES = {
 
 def knowledge_available():
     from app.core.config import settings
-    if not (settings.knowledge_retrieval_enabled and settings.embedding_model and
-            settings.embedding_dimensions and settings.qdrant_url and settings.qdrant_api_key):
+    if not (settings.knowledge_retrieval_enabled and settings.qdrant_url and settings.qdrant_api_key):
         return False
     try:
         from tiktoken import get_encoding

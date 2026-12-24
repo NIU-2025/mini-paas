@@ -98,6 +98,8 @@ def latest(db, doc_id):
 
 
 def create_job(db, doc, version, job_type='ingest', actor_id=None):
+    from .platform_index import permit_write
+    permit_write(db)
     job = Job(document_id=doc.id, version_id=version.id, job_type=job_type,
               job_uid=str(uuid4()), status='queued', current_step='queued',
               actor_id=actor_id, previous_version_id=doc.current_version_id,
@@ -116,6 +118,8 @@ def enqueue(db, doc, version, job_type='ingest', actor_id=None):
 
 
 def upload(db, user, file, doc_id=None, title='', description='', kind='technical_document'):
+    from .platform_index import permit_write
+    permit_write(db)
     if doc_id is not None:
         require_document(db, user, doc_id)
     db.scalar(select(User.id).where(User.id==user.id).with_for_update())
@@ -167,6 +171,8 @@ def require_job(db, user, job_id):
 
 
 def retry(db, user, job_id):
+    from .platform_index import permit_write
+    permit_write(db)
     job = require_job(db, user, job_id)
     doc = require_document(db, user, job.document_id, lock=True, include_deleted=job.job_type == 'delete')
     if doc.source_type == 'report' and (not admin(user) or job.job_type == 'ingest'):
@@ -189,6 +195,8 @@ def retry(db, user, job_id):
 
 
 def history_action(db, user, doc_id, version_id, action):
+    from .platform_index import permit_write
+    permit_write(db)
     doc = require_document(db, user, doc_id, lock=True)
     if not admin(user) and (action == 'prune' or doc.source_type != 'upload'):
         raise HTTPException(403, '没有操作权限')
@@ -209,6 +217,8 @@ def history_action(db, user, doc_id, version_id, action):
 
 
 def soft_delete(db, user, doc_id):
+    from .platform_index import permit_write
+    permit_write(db)
     doc = require_document(db, user, doc_id, lock=True)
     if doc.source_type == 'report' and not admin(user):
         raise HTTPException(403, '个人报告仅供阅读')
