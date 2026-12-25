@@ -18,7 +18,7 @@ data:
   AGENT_MAX_PARALLEL_WRITE_OPERATIONS: "2" # 每个计划最多并发执行 1 至 3 项
   CHECKPOINT_RETRY_INTERVAL_SECONDS: "5" # 检查点重连与健康检查间隔
   DEPENDENCY_KUBERNETES_PROBE_TIMEOUT_SECONDS: "45" # Kubernetes API 检查子进程总时限（秒）
-  AGENT_MAX_PARALLEL_READ_TOOLS: "3"
+  AGENT_MAX_PARALLEL_READ_TOOLS: "3" # 
 
   PROMETHEUS_BASE_URL: "http://monitoring-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090"
   PROMETHEUS_TIMEOUT_SECONDS: "5"
