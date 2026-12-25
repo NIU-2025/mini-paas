@@ -3,6 +3,9 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
+import { useUserStore } from '../stores/user'
+import { actionLabel, statusLabel, statusRetryDelay } from '../utils/platformOperation'
+import PlatformOperation from '../components/PlatformOperation.vue'
 import ImageBuildPreview from '../components/image-build/ImageBuildPreview.vue'
 import BuildProgress from '../components/image-build/BuildProgress.vue'
 import ConversationList from '../components/ConversationList.vue'
@@ -35,6 +38,7 @@ onMounted(async () => {
 const messageList = ref(null), messageStack = ref(null)
 const lifetime = new AbortController()
 let timer, observer, statusController, selection = 0
+let runFailures = 0
 let followLatest = true
 
 watch(compact, () => { historyOpen.value = false })
@@ -58,7 +62,45 @@ function handleComposerKeydown(event) {
 
 const runLabels = { queued: '排队中', running: '执行中', preparing_approval: '准备确认', awaiting_approval: '等待确认', resume_pending: '等待恢复', waiting_external: '等待外部确认', partial: '部分完成', succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' }
 const buildTaskId = ref(null)
-const actionLabel = { image_build: '构建镜像', create: '创建', start: '启动', stop: '停止', restart: '重启', delete: '删除' }
+const platformResult = ref(null), platformOffline = ref(false)
+const operationKey = 'mini-paas-platform-operation-' + useUserStore().user?.id
+const trackedId = ref(sessionStorage.getItem(operationKey))
+let operationTimer, checkingOperation = false, failedChecks = 0, nextCheck = 0
+
+function trackOperation(op) {
+  if (!op?.platform_preview) return
+  trackedId.value = op.operation_id
+  sessionStorage.setItem(operationKey, op.operation_id)
+  platformResult.value = op
+  platformOffline.value = false
+  failedChecks = nextCheck = 0
+}
+
+async function refreshOperation() {
+  const id = trackedId.value
+  if (!id || checkingOperation || lifetime.signal.aborted) return
+  checkingOperation = true
+  try {
+    const result = await agent.getOperation(id)
+    if (id === trackedId.value && !lifetime.signal.aborted) trackOperation(result)
+  } catch {
+    if (id === trackedId.value) {
+      platformOffline.value = true
+      failedChecks++
+      const delay = statusRetryDelay(failedChecks, 4000)
+      nextCheck = delay === null ? Infinity : Date.now() + delay
+    }
+  } finally { checkingOperation = false }
+}
+
+function dismissOperation() {
+  sessionStorage.removeItem(operationKey)
+  trackedId.value = null
+  platformResult.value = null
+  platformOffline.value = false
+  failedChecks = nextCheck = 0
+}
+
 const previewLabel = { instance_id: '实例 ID', name: '名称', image_id: '镜像 ID', image_ref: '镜像', cpu_millicores: 'CPU (m)', memory_mib: '内存 (MiB)', storage_gib: '磁盘 (GiB)', ssh_enabled: '启用 SSH' }
 const expiryTime = value => value ? Date.parse(/[zZ]|[+-]\d\d:\d\d$/.test(value) ? value : value + 'Z') : 0
 const remaining = value => Math.max(0, Math.ceil((expiryTime(value) - now.value) / 1000))
@@ -72,6 +114,7 @@ const messageKey = (message, index) => message.sequence_no ?? 'pending-' + index
 const html = text => DOMPurify.sanitize(marked.parse(text || '', { breaks: true }), { FORBID_TAGS: ['a','img','iframe','form','svg','video','audio','style'] })
 async function refresh() { conversations.value = await agent.listConversations() }
 function resetConversation(item) {
+  runFailures = 0
   buildTaskId.value = null
   selection++
   cancelStatusCheck()
@@ -212,13 +255,13 @@ async function send(retry = false) {
     }, lifetime.signal)
     if (lifetime.signal.aborted) return
     if (existingRun) await checkRun()
-    else if (!terminalEvent) stage.value = '连接已中断，任务可能仍在执行，请查询状态或重试请求'
+    else if (!terminalEvent) stage.value = '连接中断，结果待核验，请查询任务状态。'
     await refresh()
     setTimeout(() => { if (!lifetime.signal.aborted && current.value?.id === id) refresh().catch(() => {}) }, 11000)
   } catch (error) {
     if (lifetime.signal.aborted) return
     stage.value = '连接中断，任务可能仍在执行，请刷新对话或查询状态'
-    ElMessage.error(error.message || '请求失败')
+    ElMessage.warning(stage.value)
   }
   finally { busy.value = false; scheduleCheck() }
 }
@@ -250,6 +293,7 @@ async function checkRun() {
     stage.value = `任务状态：${runLabels[run.status] || run.status}`
     plan.value = run.operation_plan || null
     approvals.value = pendingCards(run)
+    if (run.operation?.approval_status === 'approved') trackOperation(run.operation)
     if (!activeRun(run.status)) {
       const loaded = await agent.listMessages(conversationId, undefined, controller.signal)
       if (controller.signal.aborted || runId.value !== id) return
@@ -267,8 +311,15 @@ async function checkRun() {
       if (!previous.length) hasOlder.value = loaded.length === 100
       await refresh()
     }
+    runFailures = 0
   } catch (error) {
-    if (!controller.signal.aborted) throw error
+    if (!controller.signal.aborted) {
+      runFailures++
+      stage.value = statusRetryDelay(runFailures) === null
+        ? '已暂停自动查询，连接恢复后请手动查询状态，勿重复提交。'
+        : '连接中断，结果待核验，正在等待重连。'
+      if (platformResult.value?.run_id === id && !platformResult.value.finished_at) platformOffline.value = true
+    }
   } finally {
     if (statusController === controller) { statusController = null; scheduleCheck() }
   }
@@ -277,6 +328,7 @@ async function decide(approval, decision) {
   if (!approval || deciding.value || remaining(approval.expires_at) <= 0) return
   deciding.value = approval.operation_id
   cancelStatusCheck()
+  trackOperation(approval)
   const operationId = approval.operation_id, conversationId = current.value?.id
   try {
     await agent.decideOperation(operationId, decision)
@@ -284,7 +336,15 @@ async function decide(approval, decision) {
     approvals.value = approvals.value.filter(card => card.operation_id !== operationId)
     stage.value = '决定已提交，正在更新状态'
     await checkRun()
-  } catch (error) { ElMessage.error(typeof error.response?.data?.detail === 'string' ? error.response.data.detail : '提交决定失败，请刷新状态后重试'); if (current.value?.id === conversationId) await checkRun() }
+  } catch (error) {
+    if (approval.platform_preview) {
+      platformOffline.value = true
+      approvals.value = approvals.value.filter(card => card.operation_id !== operationId)
+      await refreshOperation()
+    }
+    ElMessage.warning(error.response?.data?.detail || '决定状态待核验，请查询操作记录，勿重复提交。')
+    if (current.value?.id === conversationId) await checkRun().catch(() => {})
+  }
   finally { deciding.value = ''; scheduleCheck() }
 }
 async function openMemories() { memoryOpen.value = true; memoryLoading.value = true; try { memories.value = await agent.listMemories(); memoryError.value = false } catch { memoryError.value = true; ElMessage.error('无法加载记忆') } finally { memoryLoading.value = false } }
@@ -302,11 +362,12 @@ async function removeMemory(item) {
 }
 function scheduleCheck() {
   clearTimeout(timer)
-  if (runId.value && !lifetime.signal.aborted) {
+  const delay = statusRetryDelay(runFailures)
+  if (delay !== null && runId.value && !lifetime.signal.aborted) {
     timer = setTimeout(() => {
       if (locked.value || loading.value) scheduleCheck()
       else checkRun().catch(() => {})
-    }, 3000)
+    }, delay)
   }
 }
 
@@ -322,10 +383,15 @@ onMounted(() => {
     const item = conversations.value.find(c => c.id === lastId) || conversations.value.find(c => c.active_run_id)
     if (item) select(item)
   }).catch(() => ElMessage.error('无法加载对话'))
+  refreshOperation()
+  operationTimer = setInterval(() => {
+    if (trackedId.value && !platformResult.value?.finished_at && Date.now() >= nextCheck) refreshOperation()
+  }, 4000)
   countdown = setInterval(() => { if (approvals.value.length) now.value = Date.now() }, 1000)
 })
 onUnmounted(() => {
   selection++
+  clearInterval(operationTimer)
   clearInterval(countdown)
   observer.disconnect()
   cancelStatusCheck()
@@ -385,6 +451,18 @@ onUnmounted(() => {
           </div>
         </div>
 
+        <section v-if="trackedId" class="approval-card">
+          <div class="approval-details">
+            <strong>平台操作 · {{ trackedId }}</strong>
+            <p v-if="platformOffline">连接中断或暂时无法核验，请保留编号，恢复后查看操作记录，勿重复提交。</p>
+            <template v-if="platformResult">
+              <p>{{ actionLabel[platformResult.action_type] }} · {{ statusLabel(platformResult.approval_status) }} · {{ statusLabel(platformResult.execution_status) }}</p>
+              <PlatformOperation :operation="platformResult" />
+            </template>
+            <el-button link type="primary" @click="refreshOperation">刷新状态</el-button>
+            <el-button link @click="dismissOperation">收起</el-button>
+          </div>
+        </section>
         <section v-if="plan || approvals.length" class="plan-panel" aria-label="操作计划与审批">
           <div v-if="plan" class="plan-summary" aria-live="polite">
             <strong>操作计划 · {{ completedCount(plan) }}/{{ plan.total_items }} 项已结束</strong>
@@ -399,7 +477,11 @@ onUnmounted(() => {
           <div v-for="approval in approvals" :key="approval.operation_id" class="approval-card" role="region" aria-label="操作确认">
           <div class="approval-details">
             <strong>请确认操作：{{ actionLabel[approval.action_type] || approval.action_type }}</strong>
-            <ImageBuildPreview v-if="approval.preview?.build" :plan="approval.preview.build" />
+            <template v-if="approval.platform_preview">
+              <PlatformOperation :operation="approval" />
+              <router-link :to="{ path: '/admin/tools', query: { tab: 'operations', operation_id: approval.operation_id } }" target="_blank">查看业务操作审计</router-link>
+            </template>
+            <ImageBuildPreview v-else-if="approval.preview?.build" :plan="approval.preview.build" />
             <p v-else>实例：{{ approval.resource_name }}　工作空间：{{ approval.namespace }}</p>
             <dl v-if="approval.preview"><template v-for="(value, key) in approval.preview" :key="key"><template v-if="previewLabel[key]"><dt>{{ previewLabel[key] }}</dt><dd>{{ typeof value === 'boolean' ? (value ? '是' : '否') : value }}</dd></template></template></dl>
             <p v-if="approval.preview?.image">镜像：{{ approval.preview.image.display_name || approval.preview.image.image_id }}（{{ approval.preview.image.image_ref }}）；支持 SSH：{{ approval.preview.image.ssh_supported ? '是' : '否' }}</p>
@@ -436,7 +518,19 @@ onUnmounted(() => {
       <div class="dialog-summary"><strong>操作记录</strong><p>查看本账号提交的操作及审批、执行状态。</p></div>
       <div class="operation-filters"><el-input v-model="operationAction" placeholder="操作类型" clearable/><el-input v-model="operationStatus" placeholder="执行状态" clearable/><el-button @click="operationPage=1; loadOperations()">筛选</el-button></div>
       <el-alert v-if="operationsError" :title="operations.length ? '加载失败，当前显示上次获取的记录' : '操作记录暂不可用'" type="warning" :closable="false" />
-      <el-table v-loading="operationsLoading" :data="operations" :empty-text="operationsError ? '操作记录暂不可用' : '暂无操作'"><el-table-column prop="action_type" label="操作"/><el-table-column prop="resource_name" label="实例"/><el-table-column prop="source" label="来源"/><el-table-column prop="approval_status" label="审批"/><el-table-column prop="execution_status" label="执行状态"/><el-table-column prop="created_at" label="时间" min-width="160"/></el-table>
+      <el-table v-loading="operationsLoading" :data="operations" :empty-text="operationsError ? '操作记录暂不可用' : '暂无操作'">
+        <el-table-column type="expand"><template #default="{ row }">
+          <PlatformOperation v-if="row.platform_preview" :operation="row" />
+          <p v-else>{{ row.result_summary || row.error_code || '暂无结果' }}</p>
+          <el-button v-if="row.platform_preview" link @click="trackOperation(row); operationOpen = false; refreshOperation()">跟踪状态</el-button>
+        </template></el-table-column>
+        <el-table-column label="操作" min-width="130"><template #default="{ row }">{{ actionLabel[row.action_type] || row.action_type }}</template></el-table-column>
+        <el-table-column prop="resource_name" label="资源"/><el-table-column prop="namespace" label="命名空间"/>
+        <el-table-column prop="source" label="来源"/>
+        <el-table-column label="审批"><template #default="{ row }">{{ statusLabel(row.approval_status) }}</template></el-table-column>
+        <el-table-column label="执行状态"><template #default="{ row }">{{ statusLabel(row.execution_status) }}</template></el-table-column>
+        <el-table-column prop="created_at" label="时间" min-width="160"/>
+      </el-table>
       <template #footer><el-button :disabled="operationsLoading || operationPage <= 1" @click="operationPage--; loadOperations()">上一页</el-button><span> 第 {{ operationPage }} 页 </span><el-button :disabled="operationsLoading || operations.length < 20" @click="operationPage++; loadOperations()">下一页</el-button></template>
     </el-dialog>
     <el-dialog v-model="memoryOpen" title="我的记忆" width="min(700px, 92vw)">

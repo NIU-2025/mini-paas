@@ -32,7 +32,7 @@ def audit(db, user, action, resource, namespace, name, uid, version=None, paths=
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     entry = OperationAudit(operation_id=str(uuid4()), actor_user_id=user.id, actor_name_snapshot=user.username,
         actor_role_snapshot='admin', source='ui', action_type=action, resource_type='controller' if resource != 'Pod' else 'pod',
-        resource_name=name[:128], namespace_snapshot=namespace[:128], request_payload=payload, payload_hash=payload_hash(payload),
+        resource_name=name[:253], namespace_snapshot=namespace[:128], request_payload=payload, payload_hash=payload_hash(payload),
         approval_status='not_required', execution_status='executing', started_at=now)
     db.add(entry); db.commit(); return entry
 
@@ -60,75 +60,18 @@ def error(exc):
     return HTTPException(503, '数据暂不可用，请稍后重试')
 
 
-def controller_row(obj, kind):
-    status = obj.status
-    conditions = getattr(status, 'conditions', None) or []
-    failed = any(c.status == 'True' and c.type in ('ReplicaFailure','Failed') or c.type == 'Progressing' and c.status == 'False' for c in conditions)
-    desired = getattr(obj.spec, 'replicas', None)
-    ready = getattr(status, 'ready_replicas', None)
-    observed = getattr(status, 'observed_generation', None)
-    if failed: progress = 'failed'
-    elif kind == 'Job': progress = 'completed' if ctl.terminal(obj) else 'updating'
-    elif kind == 'CronJob': progress = 'submitted'
-    elif observed is None or obj.metadata.generation is None or desired is None or (desired and ready is None): progress = 'unknown'
-    elif observed >= obj.metadata.generation and (desired or 0) == (ready or 0) and (getattr(status, 'updated_replicas', None) or 0) == (desired or 0): progress = 'completed'
-    else: progress = 'updating'
-    return {'kind':kind, 'name':obj.metadata.name, 'namespace':obj.metadata.namespace, 'uid':obj.metadata.uid,
-            'resource_version':obj.metadata.resource_version, 'created_at':obj.metadata.creation_timestamp,
-            'generation':obj.metadata.generation, 'observed_generation':getattr(status, 'observed_generation', None),
-            'desired':getattr(obj.spec, 'replicas', None), 'ready':getattr(status, 'ready_replicas', None),
-            'succeeded':getattr(status, 'succeeded', None), 'failed':getattr(status, 'failed', None),
-            'last_schedule_time':getattr(status, 'last_schedule_time', None),
-            'terminal':kind == 'Job' and ctl.terminal(obj), 'strategy':getattr(getattr(obj.spec, 'update_strategy', None), 'type', None), 'progress':progress}
-
-
-def associate_owners(db, claims, volumes):
-    mapping = {(user.namespace_name, instance.pvc_name):(instance,user) for instance,user in db.execute(
-        select(Instance,User).join(User,Instance.user_id == User.id)).all() if user.namespace_name and instance.pvc_name}
-    for claim in claims:
-        match = mapping.get((claim['namespace'],claim['name']))
-        labels = claim.pop('_ownership_labels', {})
-        if match and all(labels.get(key) == value for key,value in {
-            'app.kubernetes.io/managed-by':'mini-paas','mini-paas.io/managed-by':'mini-paas',
-            'mini-paas.io/user-id':str(match[1].id),'mini-paas.io/instance-id':str(match[0].id)}.items()):
-            claim.update(instance_id=match[0].id, instance_name=match[0].name, owner_id=match[1].id, owner_name=match[1].username)
-    by_claim = {(c['namespace'],c['name']):c for c in claims if c['bound_verified']}
-    for volume in volumes:
-        claim = by_claim.get((volume['claim_namespace'],volume['claim_name']))
-        if claim and claim['pv_name']==volume['name']:
-            volume.update({key:claim[key] for key in ('instance_id','instance_name','owner_id','owner_name') if key in claim})
+controller_row = ctl.controller_row
+associate_owners = storage.associate_owners
 
 
 @router.get('/controllers')
 def controllers(keyword: str = Query('', max_length=128), namespace: str = Query('', max_length=253),
                 kind: str = Query('', max_length=32), page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=100),
                 user: User = Depends(require_admin), db: Session = Depends(get_db)):
-    rows, unavailable, attempted = [], [], 0
-    namespaces = [s.strip() for s in ctl.settings.workload_platform_namespaces.split(',') if s.strip()]
-    for ns in namespaces:
-        if namespace and namespace.lower() not in ns.lower(): continue
-        if db.scalar(select(User.id).where(User.namespace_name == ns).limit(1)) is not None: continue
-        parents = None
-        for resource_kind in ctl.KINDS:
-            if kind and kind != resource_kind: continue
-            attempted += 1
-            api, resource = ctl.api(resource_kind)
-            try:
-                method = getattr(api, 'list_namespaced_' + resource)
-                objects = _all(lambda **kw: method(ns, **kw))
-                if resource_kind == 'CronJob': parents = {o.metadata.name:o.metadata.uid for o in objects}
-                if resource_kind == 'Job' and parents is None:
-                    cron_api, _ = ctl.api('CronJob')
-                    parents = {o.metadata.name:o.metadata.uid for o in _all(lambda **kw: cron_api.list_namespaced_cron_job(ns, **kw))}
-                for obj in objects:
-                    if keyword.lower() in obj.metadata.name.lower() and ctl.permitted(db, resource_kind, ns, obj.metadata.name, obj=obj, parents=parents, namespace_checked=True):
-                        rows.append(controller_row(obj, resource_kind))
-            except Exception: unavailable.append(f'{ns}/{resource_kind}')
-    if attempted and len(unavailable) == attempted:
-        raise HTTPException(503, '控制器数据暂不可用，请检查 Kubernetes 连接及权限')
-    rows.sort(key=lambda x:(x['namespace'], x['kind'], x['name']))
-    return {'items':rows[(page-1)*page_size:page*page_size], 'total':len(rows), 'unavailable':unavailable,
-            'collected_at':datetime.now(timezone.utc)}
+    try:
+        return ctl.inventory(db, keyword, namespace, kind, page, page_size)
+    except ConnectionError as exc:
+        raise HTTPException(503, str(exc)) from None
 
 
 @router.get('/controllers/{kind}/{namespace}/{name}')

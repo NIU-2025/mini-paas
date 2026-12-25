@@ -120,10 +120,15 @@ def _finish_recovery(run_id, user_id, conversation_id, operation_id, owner, epoc
         if not op:
             return
         committed = op.intent_committed_at is not None
+        from app.schemas.platform_action import ACTIONS
+        platform = op.action_type in ACTIONS
         accepted = committed and op.execution_status in ('accepted', 'succeeded')
         rejected = op.approval_status in ('rejected', 'expired', 'cancelled')
         uncertain = op.execution_status == 'unknown'
-        if uncertain:
+        observing = platform and committed and not op.finished_at
+        if platform and committed:
+            text = (op.result_summary or '结果待核验，勿重复提交。') + ' 操作编号 ' + operation_id
+        elif uncertain:
             text = '操作已提交，但结果暂时无法确认，请查看操作记录。'
         elif op.error_code == 'MODEL_CONFIG_UNAVAILABLE':
             text = '原任务绑定的个人模型已失效，未提交新操作。请重新配置后发起。'
@@ -133,14 +138,17 @@ def _finish_recovery(run_id, user_id, conversation_id, operation_id, owner, epoc
             op.execution_status = 'cancelled' if rejected else 'blocked'
             op.finished_at = utcnow()
         tool = db.scalars(select(AgentToolExecution).where(AgentToolExecution.operation_id == operation_id)).first()
-        if tool:
-            tool.execution_status = 'cancelled' if rejected else ('unknown' if uncertain else ('succeeded' if accepted else 'failed'))
+        if tool and op.action_type == 'image_build' and committed:
+            tool.execution_status = op.execution_status
+            tool.finished_at = op.finished_at
+        elif tool and not (platform and committed):
+            tool.execution_status = op.approval_status if rejected else ('unknown' if uncertain else ('succeeded' if accepted else 'failed'))
             tool.finished_at = utcnow()
-        db.commit()
-    with SessionLocal() as db:
+        # Commit the run and audit together so a concurrent observation cannot
+        # finish the operation between reading its status and closing the run.
         finish_run(db, user_id, conversation_id, run_id,
-            'cancelled' if rejected else ('succeeded' if accepted and not uncertain else 'failed'), text,
-            'EXTERNAL_RESULT_UNKNOWN' if uncertain else (None if accepted or rejected else 'OPERATION_BLOCKED'), lease_owner=owner, execution_epoch=epoch)
+            'partial' if observing or (platform and uncertain) else 'cancelled' if rejected else ('succeeded' if accepted and not uncertain else 'failed'), text,
+            None if observing else 'EXTERNAL_RESULT_UNKNOWN' if uncertain else (None if accepted or rejected else 'OPERATION_BLOCKED'), lease_owner=owner, execution_epoch=epoch)
 
 
 def validate_recovery_snapshot(snapshot, operation_id):
@@ -165,6 +173,14 @@ async def resume_run(run_id, checkpointer):
         if not identity:
             return
         user_id, conversation_id, operation_id, decision, _ = identity
+        from app.models.agent import OperationAudit
+        from app.schemas.platform_action import ACTIONS
+        with SessionLocal() as db:
+            committed = db.scalar(select(OperationAudit.id).where(OperationAudit.operation_id==operation_id,
+                OperationAudit.action_type.in_(tuple(ACTIONS)),OperationAudit.intent_committed_at.is_not(None)))
+        if committed:
+            await asyncio.to_thread(_finish_recovery,run_id,user_id,conversation_id,operation_id,owner,epoch,None,'')
+            return
         async def execute(op_id):
             if op_id != operation_id or decision != 'approved':
                 return {'ok': False, 'message': '操作未获批准或已取消'}
@@ -281,7 +297,7 @@ def expire_approvals():
                 op.execution_status = 'cancelled'
                 op.finished_at = utcnow()
                 db.execute(update(AgentToolExecution).where(AgentToolExecution.operation_id == op.operation_id)
-                           .values(execution_status='cancelled', finished_at=utcnow()))
+                           .values(execution_status='expired', finished_at=utcnow()))
                 stop_approval_wait(run)
                 run.status = 'cancelled'
                 run.finished_at = utcnow()
@@ -354,6 +370,28 @@ async def cleanup_checkpoints(saver):
             logger.warning('Checkpoint cleanup failed for run %s: %s', run_id, type(error).__name__)
 
 
+def finish_committed_platform_runs():
+    # Only finalize already committed intents. Never enter the graph or issue a mutation.
+    from app.models.agent import OperationAudit
+    from app.schemas.platform_action import ACTIONS
+    with SessionLocal() as db:
+        rows = db.execute(select(AgentRun.id, AgentRun.user_id, AgentRun.conversation_id, OperationAudit.operation_id)
+            .join(OperationAudit, OperationAudit.run_id == AgentRun.id)
+            .where(AgentRun.status=='resume_pending', OperationAudit.action_type.in_(tuple(ACTIONS)),
+                   OperationAudit.source=='agent', OperationAudit.actor_user_id==AgentRun.user_id,
+                   OperationAudit.intent_committed_at.is_not(None),
+                   (AgentRun.lease_until.is_(None) | (AgentRun.lease_until <= utcnow())))
+            .limit(settings.agent_recovery_batch_size)).all()
+    for run_id,user_id,conversation_id,op_id in rows:
+        claim = _claim(run_id)
+        if not claim:
+            continue
+        try:
+            _finish_recovery(run_id,user_id,conversation_id,op_id,*claim,None,'')
+        finally:
+            _release(run_id,*claim)
+
+
 async def recover_agent_runs():
     # 这个函数会在后台线程中执行过期审批和终止过时的准备工作，然后获取所有状态为 
     # "resume_pending" 的代理运行 ID，并使用 checkpoint_pool 来清理检查点和恢复运行。
@@ -361,6 +399,9 @@ async def recover_agent_runs():
     from app.agent.checkpoints import checkpoint_pool # 引入 checkpoint_pool 以便在恢复过程中使用
     from app.models.agent import OperationAudit
     import asyncio
+    from app.services.platform_operations import reconcile_batch
+    await asyncio.to_thread(reconcile_batch)
+    await asyncio.to_thread(finish_committed_platform_runs)
     await asyncio.to_thread(expire_approvals) # 在后台线程中处理掉过期的审批
     await asyncio.to_thread(terminate_stale_preparations) # 在后台线程中清理长时间没有心跳的审批准备流程
     with SessionLocal() as db:

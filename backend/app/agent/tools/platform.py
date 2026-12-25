@@ -353,4 +353,10 @@ def build_registry(*, enable_writes=False, catalog=False):
         register(registry, EmptyInput, _write_requires_workflow, enable_writes, enabled=settings.image_build_enabled)
     from app.agent.tools.knowledge import register as register_knowledge
     register_knowledge(registry, catalog=catalog)
+    from app.agent.tools.platform_ops import register as register_platform_ops
+    register_platform_ops(registry, Input)
+    from app.schemas.platform_action import WRITES, scope, approval_only
+    for name, (_, schema, description) in WRITES.items():
+        registry.register(Tool(name, description, schema, approval_only, frozenset({'admin'}),
+            resource_scope=scope(name), risk_level='write', requires_approval=True, enabled=enable_writes))
     return registry

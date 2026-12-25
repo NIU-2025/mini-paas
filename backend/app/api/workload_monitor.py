@@ -157,13 +157,10 @@ def delete_platform_pod(namespace: Name, name: Name, uid: UID, user: User = Depe
     entry = audit(db,user,'delete','Pod',namespace,name,uid)
     try:
         row, pod, core = _visible(db, user, namespace, name, uid)
-        if row['category'] != 'platform' or row['state'] != 'abnormal':
-            raise HTTPException(409, '仅可删除当前异常的平台服务 Pod，请刷新')
-        current = kube.read_pod(core, namespace, name)
-        if (current.metadata.uid != uid or current.metadata.resource_version != pod.metadata.resource_version or
-            workloads.classify_status(current)[0] != 'abnormal' or
-            workloads._controller(current.metadata) != workloads._controller(pod.metadata)):
-            raise HTTPException(409, 'Pod 状态或归属已变化，请刷新')
+        try:
+            workloads.verify_abnormal(row, pod, core)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
     except HTTPException as exc:
         finish(db,entry,'blocked' if exc.status_code < 500 else 'failed','HTTP_'+str(exc.status_code)); raise
     except Exception:
@@ -173,8 +170,7 @@ def delete_platform_pod(namespace: Name, name: Name, uid: UID, user: User = Depe
     from app.services.operation_service import payload_hash
     entry.payload_hash = payload_hash(entry.request_payload)
     try:
-        core.delete_namespaced_pod(name, namespace, body=client.V1DeleteOptions(
-            preconditions=client.V1Preconditions(uid=uid,resource_version=pod.metadata.resource_version)), _request_timeout=8)
+        workloads.delete_current_pod(core, namespace, name, uid, pod.metadata.resource_version)
         finish(db,entry,'succeeded')
         result = 'accepted'
         try:

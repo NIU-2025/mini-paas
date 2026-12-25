@@ -229,7 +229,7 @@ def get_run(run_id: str, user: User = Depends(authenticated_user), db: Session =
 
 @router.get('/operation-audits')
 def operation_audits(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
-                     action: str | None = Query(None, max_length=16),
+                     action: str | None = Query(None, max_length=48),
                      status: str | None = Query(None, max_length=24),
                      user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
     query = select(OperationAudit).where(OperationAudit.actor_user_id == user.id)
@@ -248,6 +248,9 @@ def get_operation(operation_id: str, user: User = Depends(authenticated_user), d
         OperationAudit.actor_user_id == user.id)).first()
     if operation is None:
         raise HTTPException(status_code=404, detail='操作不存在')
+    if any(role.role_code=='admin' for role in user.roles):
+        from app.services.platform_operations import refresh_observation
+        refresh_observation(db, operation)
     return operation_info(operation)
 
 
@@ -267,8 +270,9 @@ async def decide(operation_id: str, body: OperationDecision, request: Request,
         OperationAudit.actor_user_id == user_id)).first()
     if not operation:
         raise HTTPException(status_code=404, detail='操作不存在')
-    if getattr(operation, 'action_type', None) == 'image_build' and not any(role.role_code == 'admin' for role in user.roles):
-        raise HTTPException(status_code=403, detail='仅管理员可以审批构建')
+    from app.schemas.platform_action import ACTIONS
+    if getattr(operation, 'action_type', None) in {*ACTIONS, 'image_build'} and not any(role.role_code == 'admin' for role in user.roles):
+        raise HTTPException(status_code=403, detail='仅管理员可以审批平台操作')
     run = db.get(AgentRun, operation.run_id) if operation.run_id else None
     if not run or run.graph_version not in ('phase2-v1', 'phase4-v1', 'multi-op-v1'):
         raise HTTPException(status_code=409, detail='审批版本不可恢复')

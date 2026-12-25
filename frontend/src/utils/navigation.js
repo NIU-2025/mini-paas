@@ -15,6 +15,7 @@ const administration = { title: '平台管理', items: [
   { to: '/admin/users', label: '用户管理', icon: 'users' },
   { to: '/admin/images', label: '镜像管理', icon: 'images' },
   { to: '/admin/agent', label: '助手监控', icon: 'agent' },
+  { to: '/admin/tools', label: '工具管理', icon: 'agent' },
 ] }
 const personalMonitoring = { to: '/agent/monitoring', label: '助手监控', icon: 'agent' }
 export const navigationFor = admin => admin

@@ -30,6 +30,7 @@ const router = createRouter({ history: createWebHistory(), routes: [
   { path: '/knowledge', component: () => import('../views/KnowledgeView.vue'), meta: { auth: true } },
   { path: '/model-services', component: () => import('../views/ModelServicesView.vue'), meta: { auth: true, viewportLayout: true } },
   { path: '/admin/agent', component: AgentMonitoringView, meta: { auth: true, admin: true } },
+  { path: '/admin/tools', component: () => import('../views/admin/ToolManagementView.vue'), meta: { auth: true, admin: true } },
 ] })
 
 router.beforeEach(async to => {

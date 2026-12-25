@@ -219,7 +219,9 @@ class ToolStatusTests(unittest.TestCase):
         self.assertFalse(write['enabled'])
         self.assertIn('配置缺失', write['reason'])
         self.assertTrue(next(row for row in rows if row['name'] == 'list_my_instances')['enabled'])
-        self.assertFalse(any(row['name'] == 'create_instance' for row in rows))
+        internal = next(row for row in rows if row['name'] == 'create_instance')
+        self.assertTrue(internal['internal'])
+        self.assertTrue(internal['requires_approval'])
         app.state.checkpointer = object()
         app.state.checkpoint_status = 'available'
         rows = client.get('/admin/agent/tools').json()

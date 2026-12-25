@@ -84,7 +84,8 @@ class AgentToolTests(unittest.TestCase):
     def test_only_readonly_tools_are_registered(self):
         registry = build_registry()
         tools = registry.visible({'admin'})
-        self.assertEqual(len(tools), 20)
+        self.assertIn('list_my_instances', {tool.name for tool in tools})
+        self.assertIn('list_abnormal_workloads', {tool.name for tool in tools})
         self.assertTrue(all(tool.risk_level == 'readonly' and not tool.requires_approval for tool in tools))
         self.assertNotIn('get_cluster_overview', {tool.name for tool in registry.visible({'user'})})
 

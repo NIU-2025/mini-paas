@@ -2,13 +2,13 @@
 import logging
 from datetime import timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from kubernetes.client.exceptions import ApiException
 
 from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models import ContainerImage, ImageBuildTask as Task, OperationAudit, User
-from app.models.agent import AgentConversation, AgentMessage, AgentRun
+from app.models.agent import AgentToolExecution, AgentConversation, AgentMessage, AgentRun
 from app.services.image_build_executor import Executor, RegistryCheckError, name
 from app.services.image_build_registry import BuildError, inspect_image
 from app.services.image_build_service import check_plan, now, require_builder
@@ -197,6 +197,10 @@ def reconcile():
                 finish(active, op, 'failed', f'Kubernetes 拒绝构建请求（HTTP {exc.status}），请检查权限、配额和配置')
             else:
                 raise  # retry read-before-create on the next tick
+        if op.source == 'agent' and op.finished_at:
+            db.execute(update(AgentToolExecution).where(AgentToolExecution.operation_id == op.operation_id)
+                       .values(execution_status=op.execution_status, finished_at=op.finished_at,
+                               error_code=op.error_code,result_summary='镜像构建已结束'))
 
 
 async def worker():

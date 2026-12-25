@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from app.models.agent import AgentConversation, AgentMessage, AgentRun, OperationAudit, AgentToolExecution
 
@@ -107,6 +107,11 @@ def finish_run(db, user_id, conversation_id, run_id, status, content=None, error
                             message_metadata={'knowledge_sources': sources} if sources else None,
                             message_status='complete' if status == 'succeeded' or getattr(run, 'graph_version', None) == 'multi-op-v1' else 'partial'))
         conversation.last_message_at = now
+    if status in ('cancelled','failed','interrupted'):
+        db.execute(update(AgentToolExecution).where(AgentToolExecution.run_id==run_id,
+            AgentToolExecution.execution_status=='started',AgentToolExecution.operation_id.is_(None))
+            .values(execution_status='cancelled' if status=='cancelled' else 'failed',
+                    error_code=error_code or 'RUN_CANCELLED',finished_at=now))
     run.status = status
     run.error_code = error_code
     if token_usage is not None:
@@ -135,6 +140,9 @@ def recover_stale_runs(db, timeout_seconds):
                 (run.lease_until is None or run.lease_until < utcnow())):
             run.status = 'interrupted'
             run.error_code = 'RUN_INTERRUPTED'
+            db.execute(update(AgentToolExecution).where(AgentToolExecution.run_id==run_id,
+                AgentToolExecution.execution_status=='started', AgentToolExecution.operation_id.is_(None))
+                .values(execution_status='failed',error_code='RUN_INTERRUPTED',finished_at=utcnow()))
             run.finished_at = utcnow()
             if conversation and conversation.active_run_id == run.id:
                 conversation.active_run_id = None

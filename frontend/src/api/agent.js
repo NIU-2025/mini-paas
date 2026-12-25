@@ -13,9 +13,11 @@ export const updateMemory = (id, memory_value) => api.patch(`/agent/memories/${i
 export const deleteMemory = id => api.delete(`/agent/memories/${id}`)
 export const cancelRun = id => api.post(`/agent/runs/${id}/cancel`).then(r => r.data)
 export const getRun = (id, signal) => api.get(`/agent/runs/${id}`, { signal }).then(r => r.data)
+export const getOperation = id => api.get(`/agent/operations/${encodeURIComponent(id)}`).then(r => r.data)
 export const decideOperation = (id, decision) => api.post(`/agent/operations/${id}/decision`, { decision }).then(r => r.data)
 export const operationAudits = params => api.get('/agent/operation-audits', { params }).then(r => r.data)
 export const adminOperationAudits = params => api.get('/admin/agent/operation-audits', { params }).then(r => r.data)
+export const adminOperationAudit = id => api.get(`/admin/agent/operation-audits/${encodeURIComponent(id)}`).then(r => r.data)
 export const agentMetrics = () => api.get('/admin/agent/metrics').then(r => r.data)
 export const agentRuns = params => api.get('/admin/agent/runs', { params }).then(r => r.data)
 export const agentTrace = (id, cursor) => api.get(`/admin/agent/runs/${id}/trace`, { params: cursor ? { cursor } : {} }).then(r => r.data)
@@ -26,6 +28,7 @@ export const monitoringApi = admin => admin
   : { runs: personalRuns, trace: personalTrace }
 export const agentTools = () => api.get('/admin/agent/tools').then(r => r.data)
 export const agentExecutions = params => api.get('/admin/agent/tool-executions', { params }).then(r => r.data)
+export const agentToolStatistics = params => api.get('/admin/agent/tool-statistics', { params }).then(r => r.data)
 
 export async function chat(id, payload, onEvent, signal) {
   const token = sessionStorage.getItem('mini-paas-token')

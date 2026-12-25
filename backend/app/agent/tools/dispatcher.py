@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import json
+import re
 from time import monotonic
 from pydantic import ValidationError
 from sqlalchemy import update
@@ -62,11 +63,12 @@ def dispatch(registry, db, user, run_id, conversation_id, tool_call_id, name, ar
     started = monotonic()
     tool = registry.get(name)
     # Values are omitted until a tool-specific redaction policy explicitly permits them.
-    audit = AgentToolExecution(run_id=run_id, conversation_id=conversation_id, user_id=user.id,
-        tool_call_id=tool_call_id, tool_name=tool.name if tool else 'unknown', arguments={},
-        risk_level=tool.risk_level if tool else 'readonly',
-        authorization_status='denied', execution_status='denied', started_at=_now())
-    db.add(audit)
+    from app.agent.tools.audit import begin, call_id
+    audit = begin(db,run_id,conversation_id,user.id,call_id(tool_call_id),tool,arguments={},
+                  authorization_status='denied',execution_status='denied')
+    if audit is None:
+        return {'ok':False,'tool_name':tool.name if tool else 'unknown','data':None,
+                'error':{'code':'DUPLICATE_CALL','message':'该调用已处理'},'duration_ms':0}
     executing = False
 
     def finish(code, message, data=None):
@@ -95,6 +97,8 @@ def dispatch(registry, db, user, run_id, conversation_id, tool_call_id, name, ar
 
     if tool is None or not tool.enabled:
         return finish('UNKNOWN_TOOL', '工具不存在或不可用')
+    if tool.internal or tool.risk_level == 'write':
+        return finish('FORBIDDEN', '该工具不能通过普通工具调用执行')
     roles = {role.role_code for role in user.roles}
     schema = tool.admin_input_schema if 'admin' in roles and tool.admin_input_schema else tool.input_schema
     try:
@@ -103,6 +107,10 @@ def dispatch(registry, db, user, run_id, conversation_id, tool_call_id, name, ar
         return finish('INVALID_ARGUMENTS', '工具参数无效')
     audit.arguments = {key: value for key, value in parsed.model_dump().items()
                        if key in {'instance_id', 'user_id', 'tail_lines', 'limit'} and type(value) is int}
+    if tool.allowed_roles == frozenset({'admin'}):
+        audit.arguments.update({k:v for k,v in parsed.model_dump(exclude_none=True).items()
+            if k in ('namespace','kind','name','uid','container','pod_name','source','hours','page','previous','operation_id')
+            and (type(v) in (int,bool) or (isinstance(v,str) and not v.startswith('sk-') and re.fullmatch(r'[A-Za-z0-9_.-]{1,253}',v)))})
     if not allowed_for_user(user, tool):
         return finish('FORBIDDEN', '没有权限执行该查询')
     audit.authorization_status = 'allowed'
@@ -115,6 +123,8 @@ def dispatch(registry, db, user, run_id, conversation_id, tool_call_id, name, ar
         return finish('TOOL_TIMEOUT', '工具查询超时')
     try:
         data = execute(tool, db, user, parsed)
+    except LookupError:
+        return finish('NOT_FOUND','目标不存在、已变化或不在可见范围')
     except ModelConfigError:
         return finish('MODEL_CONFIG', '知识库检索需要配置可用的个人重排序模型')
     except PermissionError:
