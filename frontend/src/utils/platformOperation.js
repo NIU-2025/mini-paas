@@ -1,5 +1,6 @@
 export const actionLabel = {
   image_build: '构建镜像', create: '创建', start: '启动', stop: '停止', restart: '重启', delete: '删除',
+  recreate: '重建实例',
   controller_image: '更新容器镜像', controller_resources: '调整容器资源', deployment_scale: '调整副本数',
   cronjob_schedule: '修改调度时间', cronjob_suspend: '暂停或恢复调度', platform_pod_delete: '删除异常平台 Pod',
   update: '修改配置', patch: '修改配置',

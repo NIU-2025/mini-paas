@@ -38,16 +38,27 @@ def operation_info(operation):
     if platform:
         preview = {}
     safe = platform and payload_hash(payload) == operation.payload_hash
+    raw_fields = payload.get('changed_fields')
+    changed_fields = ([item[:300] for item in raw_fields[:100] if isinstance(item, str)]
+                      if isinstance(raw_fields, list) else None)
+    raw_kind = payload.get('kind')
+    target_kind = raw_kind if isinstance(raw_kind, str) and len(raw_kind) <= 32 else None
     return {'platform_preview': payload.get('platform_preview') if safe else None,
             'platform_status': {k:v for k,v in (operation.after_state or {}).items()
                 if k in ('request','actual','deadline','expected_generation','checked_at','evidence')} if safe else None,
             'target_user_id': getattr(operation, 'target_user_id', None),
+            'target_name': getattr(operation, 'target_name_snapshot', None),
+            'actor_role': getattr(operation, 'actor_role_snapshot', None),
+            'approved_at': getattr(operation, 'approved_at', None),
+            'decision_at': getattr(operation, 'decision_at', None),
+            'started_at': getattr(operation, 'started_at', None),
             'intent_committed_at': getattr(operation, 'intent_committed_at', None),
             'finished_at': getattr(operation, 'finished_at', None),
             'operation_id': operation.operation_id, 'run_id': operation.run_id, 'source': operation.source,
             'plan_item_id': getattr(operation, 'plan_item_id', None),
             'action_type': operation.action_type, 'resource_type': operation.resource_type,
             'resource_id': operation.resource_id, 'resource_name': operation.resource_name,
+            'target_kind': target_kind, 'changed_fields': changed_fields,
             'namespace': operation.namespace_snapshot, 'approval_status': operation.approval_status,
             'execution_status': operation.execution_status, 'expires_at': operation.expires_at,
             'result_summary': operation.result_summary, 'error_code': operation.error_code,
