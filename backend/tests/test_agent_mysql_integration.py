@@ -116,9 +116,8 @@ class AgentMySQLTests(unittest.TestCase):
         self.db.expire_all()
         self.assertEqual(self.db.query(AgentToolExecution).filter_by(run_id=run_id).one().execution_status, 'timed_out')
 
-    @patch('app.api.admin_agent.fetch_metrics', return_value={'status': 'unavailable', 'tokens': None, 'cost': None, 'updated_at': None})
-    def test_monitoring_aggregates_mysql_without_user_content(self, external):
-        result = metrics(days=7, admin=self.db.get(User, self.user_id), db=self.db)
+    def test_monitoring_aggregates_mysql_without_user_content(self):
+        result = metrics(days=7, user_id=None, admin=self.db.get(User, self.user_id), db=self.db)
         self.assertIn('runs', result)
         self.assertIn('tool_calls', result)
-        self.assertIsNone(result['tokens'])
+        self.assertIn('total_tokens', result['llm'])

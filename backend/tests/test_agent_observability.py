@@ -1,10 +1,45 @@
 import unittest
 from unittest.mock import MagicMock, patch
 from langchain_core.messages import AIMessageChunk
-from app.agent.observability import ObservedModel, create_trace, fetch_metrics, fetch_trace, resolve_project_id, trace_summary, _metrics_cache, _trace_cache
+from app.agent.observability import ObservedModel, create_trace
+from app.agent import accounting, remote_trace
+import httpx
 
 
 class ObservedModelStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_one_http_attempt_for_repeated_stream_usage_through_proxy(self):
+        import json
+        from types import SimpleNamespace
+        from app.agent.observability import ChatOpenAI
+        from langchain_core.messages import HumanMessage
+
+        async def respond(request):
+            trace = request.extensions['trace']
+            for method in (b'CONNECT', b'POST'):
+                await trace('http11.send_request_headers.started', {'request': SimpleNamespace(method=method)})
+                await trace('http11.send_request_headers.complete', {})
+            chunks = [{'choices':[{'index':0,'delta':{'role':'assistant','content':'answer'},'finish_reason':'stop'}]}]
+            chunks.extend({'choices':[], 'usage':{'total_tokens': n}} for n in (3, 9, 9))
+            content = ''.join('data: ' + json.dumps(dict(part, id='completion', model='demo',
+                              object='chat.completion.chunk', created=1)) + '\n\n' for part in chunks)
+            return httpx.Response(200, headers={'content-type':'text/event-stream','x-request-id':'provider-1'},
+                                  content=content + 'data: [DONE]\n\n')
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond),
+                event_hooks={'request':[accounting.on_request], 'response':[accounting.on_response]}) as client:
+            model = ChatOpenAI(model='demo', api_key='offline', base_url='https://offline.example/v1',
+                               http_async_client=client, max_retries=0, stream_usage=True)
+            with accounting.run_scope('run', 1), patch.object(accounting,'persist'), \
+                    patch.object(accounting.Request, 'close', autospec=True) as close:
+                chunks = [c async for c in ObservedModel(model, None, 'demo').astream([HumanMessage(content='hi')])]
+                self.assertEqual(''.join(c.content for c in chunks), 'answer')
+                close.assert_called_once()
+                call = close.call_args.args[0]
+                self.assertEqual((call.attempt, call.request_id, call.step.stage), (1, 'provider-1', 'final_answer'))
+                self.assertEqual(call.fields['total_tokens'], 9)
+                self.assertIsNone(call.fields['input_tokens'])
+                self.assertIsNone(call.fields['output_tokens'])
+
     async def test_chunks_and_usage_are_recorded(self):
         async def stream(messages):
             yield AIMessageChunk(content='a')
@@ -41,8 +76,7 @@ class ObservedModelStreamTests(unittest.IsolatedAsyncioTestCase):
 
 class ObservabilityTests(unittest.TestCase):
     def setUp(self):
-        _metrics_cache.clear()
-        _trace_cache.clear()
+        remote_trace._cache.clear()
 
     @patch('app.agent.observability.settings.langfuse_public_key', 'public')
     @patch('app.agent.observability.settings.langfuse_secret_key', 'secret')
@@ -50,113 +84,32 @@ class ObservabilityTests(unittest.TestCase):
     def test_langfuse_initialization_failure_does_not_raise(self, client):
         self.assertIsNone(create_trace('run', 'conversation', 1, 'version'))
 
-    @patch('app.agent.observability.settings.langfuse_base_url', '')
-    @patch('app.agent.observability.settings.langfuse_project_id', '')
-    def test_missing_project_returns_unavailable_not_zero(self):
-        result = fetch_metrics(7)
-        self.assertEqual(result['status'], 'unavailable')
-        self.assertIsNone(result['tokens'])
-        self.assertIsNone(result['cost'])
 
-    @patch('app.agent.observability.settings.langfuse_project_id', 'project')
-    @patch('app.agent.observability.settings.langfuse_secret_key', 'secret')
-    @patch('app.agent.observability.settings.langfuse_base_url', 'https://langfuse.example')
-    @patch('app.agent.observability.httpx.get')
-    def test_metrics_cache_avoids_repeated_requests(self, get):
-        response = MagicMock()
-        response.json.return_value = {'data': [{'sum_totalTokens': 100, 'sum_totalCost': 0.2}]}
-        get.return_value = response
-        self.assertEqual(fetch_metrics(7)['tokens'], 100)
-        self.assertEqual(fetch_metrics(7)['cost'], 0.2)
-        self.assertEqual(get.call_count, 1)
+    def test_nullable_usage(self):
+        for n in (-1, 1.5, True, '0', 2**64):
+            self.assertIsNone(accounting.usage_fields({'total_tokens': n})['total_tokens'])
+        self.assertEqual(accounting.usage_fields({'input_tokens':0, 'output_tokens':0, 'total_tokens':0})['usage_completeness'], 'complete')
+        self.assertEqual(accounting.usage_fields({'input_tokens':1, 'output_tokens':2, 'total_tokens':4})['usage_completeness'], 'partial')
+        self.assertIsNone(accounting.usage_fields({'search_units':3},'reranker')['total_tokens'])
 
-    @patch('app.agent.observability.settings.langfuse_project_id', 'project')
-    @patch('app.agent.observability.settings.langfuse_secret_key', 'secret')
-    @patch('app.agent.observability.settings.langfuse_base_url', 'https://langfuse.example')
-    @patch('app.agent.observability.httpx.get', side_effect=RuntimeError('down'))
-    def test_outage_returns_stale_values_with_timestamp(self, get):
-        _metrics_cache[7] = (-1000000, {'status': 'available', 'tokens': 100, 'cost': 0.2, 'updated_at': 'previous'})
-        result = fetch_metrics(7)
-        self.assertEqual(result['status'], 'stale')
-        self.assertEqual(result['tokens'], 100)
-        self.assertEqual(result['updated_at'], 'previous')
 
-    @patch('app.agent.observability.settings.langfuse_project_id', 'project')
-    @patch('app.agent.observability.settings.langfuse_secret_key', 'secret')
-    @patch('app.agent.observability.settings.langfuse_base_url', 'https://langfuse.example')
-    @patch('app.agent.observability.httpx.get')
-    def test_trace_does_not_return_private_input_or_output(self, get):
-        response = MagicMock()
-        response.json.return_value = {'data': [{'id': 'span', 'input': 'private', 'output': 'private'}], 'meta': {}}
-        get.return_value = response
-        self.assertEqual(fetch_trace('trace')['items'], [{'id': 'span'}])
-
-    @patch('app.agent.observability.settings.langfuse_project_id', '')
-    @patch('app.agent.observability.settings.langfuse_public_key', 'public')
-    @patch('app.agent.observability.settings.langfuse_secret_key', 'secret')
-    @patch('app.agent.observability.settings.langfuse_base_url', 'https://langfuse.example')
-    @patch('app.agent.observability.httpx.get')
-    def test_project_id_can_be_discovered_with_existing_keys(self, get):
-        response = MagicMock()
-        response.json.return_value = {'data': [{'id': 'project-discovered'}]}
-        get.return_value = response
-        self.assertEqual(resolve_project_id(), 'project-discovered')
-
-    @patch('app.agent.observability.fetch_trace')
-    def test_trace_summary_uses_root_duration_and_generations_from_all_pages(self, fetch):
-        fetch.side_effect = [
-            {'status': 'available', 'items': [
-                {'name': 'agent_run', 'parentObservationId': None, 'latency': 27.655, 'type': 'SPAN', 'totalCost': 50},
-                {'name': 'child', 'parentObservationId': 'root', 'latency': 10, 'type': 'SPAN'},
-                {'type': 'GENERATION', 'totalCost': 0.02},
-            ], 'cursor': 'next'},
-            {'status': 'available', 'items': [{'type': 'GENERATION', 'totalCost': 0.035417}], 'cursor': None},
-        ]
-        result = trace_summary('trace', 1000)
-        self.assertEqual(result['duration_seconds'], 27.655)
-        self.assertEqual(result['total_cost_usd'], 0.055417)
-        self.assertEqual(result['generation_count'], 2)
-        self.assertTrue(result['cost_available'])
-        self.assertEqual(fetch.call_args_list[1].args, ('trace', 'next'))
-
-    @patch('app.agent.observability.fetch_trace')
-    def test_trace_summary_falls_back_to_run_duration_and_zero_for_no_generation(self, fetch):
-        fetch.return_value = {'status': 'available', 'items': [{'type': 'SPAN', 'totalCost': 10}], 'cursor': None}
-        self.assertEqual(trace_summary('trace', 4597), {'duration_seconds': 4.597, 'total_cost_usd': 0.0,
-                                                        'cost_available': True, 'generation_count': 0})
-
-    @patch('app.agent.observability.fetch_trace')
-    def test_trace_summary_does_not_return_partial_or_missing_generation_cost(self, fetch):
-        fetch.return_value = {'status': 'available', 'items': [
-            {'type': 'GENERATION', 'totalCost': 0.5}, {'type': 'GENERATION', 'totalCost': None}], 'cursor': None}
-        result = trace_summary('trace', 1000)
-        self.assertIsNone(result['total_cost_usd'])
-        self.assertFalse(result['cost_available'])
-        self.assertEqual(result['generation_count'], 2)
-
-    @patch('app.agent.observability.fetch_trace')
-    def test_trace_summary_unavailable_or_incomplete_keeps_run_fallback(self, fetch):
-        fetch.side_effect = [
-            {'status': 'available', 'items': [{'type': 'GENERATION', 'totalCost': 0.5}], 'cursor': 'next'},
-            {'status': 'unavailable', 'items': [], 'cursor': None},
-        ]
-        result = trace_summary('trace', 4597)
-        self.assertEqual(result['duration_seconds'], 4.597)
-        self.assertIsNone(result['total_cost_usd'])
-        self.assertFalse(result['cost_available'])
-
-    @patch('app.agent.observability.fetch_trace')
-    def test_repeated_cursor_cannot_produce_a_partial_total(self, fetch):
-        fetch.return_value = {'status': 'available', 'items': [{'type': 'GENERATION', 'totalCost': 1}], 'cursor': 'same'}
-        result = trace_summary('trace', 1000)
-        self.assertFalse(result['cost_available'])
-        self.assertIsNone(result['total_cost_usd'])
-
-    @patch('app.agent.observability.fetch_trace')
-    def test_nested_or_multiple_roots_are_not_added_together(self, fetch):
-        fetch.return_value = {'status': 'available', 'cursor': None, 'items': [
-            {'name': 'agent_run', 'parentObservationId': 'parent', 'latency': 99},
-            {'name': 'agent_run', 'parentObservationId': None, 'latency': 2},
-            {'name': 'agent_run', 'parentObservationId': None, 'latency': 3},
-        ]}
-        self.assertEqual(trace_summary('trace', 1000)['duration_seconds'], 2)
+class RemoteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pagination_filter_and_stale(self):
+        async def get(url, **kwargs):
+            if url == 'projects':
+                data = {'data':[{'id':'p'}]}
+            elif 'cursor' in kwargs['params']:
+                data = {'data':[{'id':'second', 'traceId':'trace'}]}
+            else:
+                data = {'data':[{'id':'first','input':'private','metadata':{'secret':'secret'}}], 'meta':{'cursor':'page2'}}
+            return httpx.Response(200, json=data, request=httpx.Request('GET', 'https://example.org'))
+        with patch.multiple(remote_trace.settings, langfuse_project_id='', langfuse_base_url='https://example.org',
+                langfuse_public_key='public', langfuse_secret_key='secret', langfuse_trace_cache_ttl_seconds=0), \
+                patch.object(httpx.AsyncClient,'get',side_effect=get) as send:
+            result = await remote_trace.fetch_trace('trace')
+            self.assertEqual(result['items'], [{'id':'first'},{'id':'second'}])
+            self.assertEqual(send.await_count,3)
+            send.side_effect = httpx.ReadTimeout('private')
+            cached = await remote_trace.fetch_trace('trace')
+            self.assertEqual(cached['status'],'stale')
+            self.assertEqual(cached['last_updated'], result['last_updated'])

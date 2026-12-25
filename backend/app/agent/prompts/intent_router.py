@@ -84,7 +84,7 @@ def _selection(intent, question, available):
     return ordered_domains(selected & available)
 
 
-async def route(model, model_name, trace, question, recent, available, record_usage):
+async def route(model, model_name, trace, question, recent, available):
     # The existing RAG isolation path already exposes only the search tool.
     if available == {'knowledge'}:
         return ('knowledge',)
@@ -93,11 +93,13 @@ async def route(model, model_name, trace, question, recent, available, record_us
         router = ObservedModel(model.bind(max_tokens=96, temperature=0), trace, model_name)
         async with asyncio.timeout(ROUTE_TIMEOUT):
             result = await router.ainvoke(messages, generation_name='prompt_router')
-        # Even malformed results are billed.
-        record_usage(result.usage_metadata)
         intent = Intent.model_validate_json(result.content)
         return _selection(intent, question, available)
     except Exception as exc:
+        from app.agent.accounting import Step, error_code
+        async with Step('router_fallback') as fallback:
+            fallback.status = 'warning'
+            fallback.code = error_code(exc)
         # Validation errors and provider exceptions can include user content.
         log.warning('Prompt routing fallback (%s)', type(exc).__name__)
         return ordered_domains(available)

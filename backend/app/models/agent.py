@@ -1,4 +1,4 @@
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.mysql import BIGINT, LONGTEXT, MEDIUMTEXT
 from sqlalchemy.orm import mapped_column
 from app.db.base import Base
@@ -81,6 +81,8 @@ class AgentRun(Base):
     trace_ids = mapped_column(JSON)
     error_code = mapped_column(String(64))
     error_message = mapped_column(Text)
+    accounting_version = mapped_column(Integer, nullable=False, server_default='0')
+    accounting_incomplete = mapped_column(Boolean, nullable=False, server_default='0')
     token_usage = mapped_column(JSON)
     started_at = mapped_column(DateTime)
     finished_at = mapped_column(DateTime)
@@ -198,3 +200,46 @@ class OperationAudit(Base):
     finished_at = mapped_column(DateTime)
     created_at = mapped_column(DateTime, nullable=False, server_default=func.utc_timestamp())
     updated_at = mapped_column(DateTime, nullable=False, server_default=func.utc_timestamp(), onupdate=func.utc_timestamp())
+
+
+class _AgentObservation:
+    id = mapped_column(String(36), primary_key=True)
+    run_id = mapped_column(String(36), ForeignKey('agent_runs.id', ondelete='CASCADE'), nullable=False)
+    user_id = mapped_column(BIGINT(unsigned=True), nullable=False)
+    stage_code = mapped_column(String(64), nullable=False)
+    started_at = mapped_column(DateTime, nullable=False)
+    finished_at = mapped_column(DateTime)
+    duration_ms = mapped_column(BIGINT(unsigned=True))
+    status = mapped_column(String(16), nullable=False)
+    error_code = mapped_column(String(64))
+    observation_id = mapped_column(String(64))
+
+
+class AgentTraceStep(_AgentObservation, Base):
+    __tablename__ = 'agent_trace_steps'
+    __table_args__ = (Index('ix_agent_steps_run_time', 'run_id', 'started_at', 'id'),
+                      Index('ix_agent_steps_time', 'started_at'))
+    parent_step_id = mapped_column(String(36))
+    step_kind = mapped_column(String(24), nullable=False)
+    tool_call_id = mapped_column(String(64))
+
+
+class AgentModelCall(_AgentObservation, Base):
+    __tablename__ = 'agent_model_calls'
+    __table_args__ = (UniqueConstraint('logical_call_id', 'attempt_no', name='uq_agent_model_attempt'),
+                      Index('ix_agent_calls_run_time', 'run_id', 'started_at', 'id'),
+                      Index('ix_agent_calls_user_time', 'user_id', 'started_at'))
+    step_id = mapped_column(String(36))
+    logical_call_id = mapped_column(String(36), nullable=False)
+    attempt_no = mapped_column(Integer, nullable=False)
+    model_kind = mapped_column(String(16), nullable=False)
+    model_name = mapped_column(String(128))
+    provider = mapped_column(String(32))
+    provider_request_id = mapped_column(String(128))
+    input_tokens = mapped_column(BIGINT(unsigned=True))
+    output_tokens = mapped_column(BIGINT(unsigned=True))
+    total_tokens = mapped_column(BIGINT(unsigned=True))
+    unit = mapped_column(String(24))
+    quantity = mapped_column(BIGINT(unsigned=True))
+    usage_source = mapped_column(String(32), nullable=False)
+    usage_completeness = mapped_column(String(16), nullable=False)

@@ -15,6 +15,7 @@ from .identity import check_index, identity
 from .embedding_client import EmbeddingClient
 from .qdrant_store import QdrantStore, selector
 from .reranker_client import RerankerClient
+from app.agent.accounting import Step, skipped_retrieval
 from .reports.periods import utc, local
 from .errors import IngestionError
 from .evidence import pack
@@ -107,7 +108,11 @@ class KnowledgeRetriever:
         start = monotonic()
         self.requests += 1
         try:
-            return callback()
+            if stage == 'reranker':
+                return callback()
+            names = {'embedding': 'query_embedding', 'qdrant_dense': 'dense_search', 'qdrant_bm25': 'bm25_search'}
+            with Step(names.get(stage, stage), 'retrieval'):
+                return callback()
         except Exception:
             self.errors += 1
             raise
@@ -143,6 +148,10 @@ class KnowledgeRetriever:
             self.result.update(status='unavailable', hits=[], warnings=['知识检索暂不可用，请检查索引、数据库和连接'])
         finally:
             slots.release()
+            phases = {'embedding': 'query_embedding', 'qdrant_dense': 'dense_search',
+                      'qdrant_bm25': 'bm25_search', 'fusion': 'rank_fusion',
+                      'reranker': 'reranker', 'evidence_selection': 'evidence_selection'}
+            skipped_retrieval([name for key, name in phases.items() if key not in self.timings])
         self.result.update(duration_ms=round(1000*(monotonic()-self.start)), timings=self.timings)
         if evaluation:
             return self.result
@@ -200,8 +209,11 @@ class KnowledgeRetriever:
         result['thresholds'] = {'dense': cfg.knowledge_dense_score_threshold, 'bm25': cfg.knowledge_bm25_score_threshold}
         result['retrieval_mode'] = 'hybrid' if len(lanes) == 2 else next(iter(lanes))
         start = monotonic()
-        keys = fusion(lanes.values(), cfg.knowledge_fusion_top_k)
-        self.timings['fusion'] = round((monotonic()-start)*1000, 2)
+        try:
+            with Step('rank_fusion', 'retrieval'):
+                keys = fusion(lanes.values(), cfg.knowledge_fusion_top_k)
+        finally:
+            self.timings['fusion'] = round((monotonic()-start)*1000, 2)
         hits = authorized(db, user, args, keys, cfg)
         self.candidates = hits
         result['candidate_count'] = len(hits)
@@ -226,5 +238,10 @@ class KnowledgeRetriever:
                 result['rerank_status'] = 'not_configured'
                 result['warnings'].append('未配置重排服务')
         keys = [(h['chunk_uid'], h['doc_id'], h['version_id']) for h in hits]
-        result['hits'] = authorized(db, user, args, keys, cfg)[:cfg.knowledge_final_top_k]
+        start = monotonic()
+        try:
+            with Step('evidence_selection', 'retrieval'):
+                result['hits'] = authorized(db, user, args, keys, cfg)[:cfg.knowledge_final_top_k]
+        finally:
+            self.timings['evidence_selection'] = round((monotonic()-start)*1000, 2)
         result['status'] = ('degraded' if result['warnings'] else 'available') if result['hits'] else 'no_match'

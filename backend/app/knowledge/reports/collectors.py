@@ -73,10 +73,10 @@ def activity(db, uid, start, end):
                  .where(interval(ImageBuildTask.finished_at, start, end), ImageBuildTask.started_at.is_not(None))) if b >= a]
     if durations:
         facts['build.duration.avg'] = (sum(durations)/len(durations), 's', '已完成构建')
-    tokens = [u['total_tokens'] for u in db.scalars(select(AgentRun.token_usage)
-              .where(interval(AgentRun.finished_at, start, end))) if u and isinstance(u.get('total_tokens'), int)]
-    if tokens:
-        facts['agent.tokens'] = (sum(tokens), 'Token', '有用量记录的会话')
+    from app.agent.monitoring import usage
+    llm = usage(db, [interval(AgentRun.finished_at, start, end)])['llm']
+    if llm['total_tokens'] is not None:
+        facts['agent.tokens'] = (llm['total_tokens'], 'Token', '周期内结束的运行，LLM 已知总量（含历史汇总）')
     return facts
 
 

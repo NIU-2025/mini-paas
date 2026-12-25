@@ -10,6 +10,7 @@ from sqlalchemy import select, update
 from uuid import uuid4
 
 from app.agent.runs import utcnow
+from app.agent import accounting
 from app.models.agent import AgentRun
 from app.db.session import SessionLocal
 from app.core.config import settings
@@ -217,7 +218,11 @@ async def resume_run(run_id, checkpointer):
         from app.agent.plan_scheduler import plan_identity, schedule
         plan_id = await asyncio.to_thread(plan_identity, run_id)
         if plan_id:
-            return await schedule(run_id, plan_id, owner, epoch, checkpointer)
+            with SessionLocal() as db:
+                plan_owner = db.scalar(select(AgentRun.user_id).where(AgentRun.id == run_id))
+            with accounting.run_scope(run_id, plan_owner):
+                async with accounting.Step('plan_resume'):
+                    return await schedule(run_id, plan_id, owner, epoch, checkpointer)
         from app.agent.observability import create_trace, _safe
         identity = await asyncio.to_thread(_run_identity, run_id)
         if not identity:
@@ -242,7 +247,9 @@ async def resume_run(run_id, checkpointer):
             except Exception as error:
                 logger.warning('Recovery trace persistence failed: %s', type(error).__name__)
         try:
-            return await resume_graph_inner(run_id, owner, epoch)
+            with accounting.run_scope(run_id, user_id):
+                async with accounting.Step('approval_resume', observation=trace):
+                    return await resume_graph_inner(run_id, owner, epoch)
         finally:
             if trace:
                 _safe(trace.end)
@@ -400,6 +407,7 @@ async def recover_agent_runs():
     from app.models.agent import OperationAudit
     import asyncio
     from app.services.platform_operations import reconcile_batch
+    await asyncio.to_thread(accounting.cleanup)
     await asyncio.to_thread(reconcile_batch)
     await asyncio.to_thread(finish_committed_platform_runs)
     await asyncio.to_thread(expire_approvals) # 在后台线程中处理掉过期的审批

@@ -1,0 +1,312 @@
+"""Request-scoped observations. Only confirmed HTTP sends create model attempts."""
+import asyncio
+import logging
+import re
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from datetime import timedelta
+from time import monotonic
+from uuid import uuid4
+
+import httpx
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.agent.runs import utcnow
+from app.core.config import settings
+from app.core.token_budget import BudgetError
+from app.db.session import SessionLocal
+from app.models.agent import AgentModelCall, AgentRun, AgentTraceStep
+
+_context = ContextVar('agent_trace_context', default=None)
+_request = ContextVar('agent_model_request', default=None)
+_remote = ContextVar('agent_remote_parent', default=None)
+logger = logging.getLogger(__name__)
+
+
+def identifier(value):
+    if isinstance(value, str) and re.fullmatch(r'[\w./:+-]{1,128}', value) and not value.lower().startswith(('sk-', 'bearer')):
+        return value
+
+
+def number(value):
+    return value if type(value) is int and 0 <= value < 2**63 else None
+
+
+def usage_fields(raw, kind='llm', source='provider_response'):
+    data = raw if isinstance(raw, dict) else {}
+    total = number(data.get('total_tokens'))
+    inp = out = unit = quantity = None
+    if kind == 'llm':
+        inp = number(data.get('prompt_tokens', data.get('input_tokens')))
+        out = number(data.get('completion_tokens', data.get('output_tokens')))
+        complete = None not in (inp, out, total) and inp + out == total
+    else:
+        for key in ('search_units', 'documents', 'requests'):
+            if number(data.get(key)) is not None:
+                unit, quantity = key, data[key]
+                break
+        complete = total is not None
+    known = any(n is not None for n in (inp, out, total, quantity))
+    return dict(input_tokens=inp, output_tokens=out, total_tokens=total, unit=unit, quantity=quantity,
+                usage_source=source if known else 'missing',
+                usage_completeness='complete' if complete else 'partial' if known else 'unavailable')
+
+
+def error_code(exc):
+    if isinstance(exc, BudgetError):
+        return exc.code
+    if isinstance(exc, (asyncio.CancelledError, GeneratorExit)) or type(exc).__name__ == 'RunCancelled':
+        return 'CANCELLED'
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)) or type(exc).__name__ == 'APITimeoutError':
+        return 'TIMEOUT'
+    if isinstance(exc, SQLAlchemyError):
+        return 'DATABASE_ERROR'
+    status = getattr(exc, 'status_code', None) or getattr(getattr(exc, 'response', None), 'status_code', None)
+    if status in (401, 403):
+        return 'MODEL_AUTH'
+    if status == 429:
+        return 'MODEL_RATE_LIMIT'
+    if isinstance(exc, httpx.TransportError):
+        return 'NETWORK_ERROR'
+    if status or isinstance(exc, (ValueError, KeyError)):
+        return 'RESPONSE_ERROR'
+    return 'AGENT_ERROR'
+
+
+def persist(write):
+    for attempt in range(2):
+        try:
+            with SessionLocal.begin() as db:
+                write(db)
+            return True
+        except Exception as exc:
+            logger.warning('Agent observation write failed attempt=%s type=%s', attempt + 1, type(exc).__name__)
+    return False
+
+
+def cleanup():
+    cutoff = utcnow() - timedelta(days=settings.agent_trace_retention_days)
+    def purge(db):
+        ids = db.scalars(select(AgentTraceStep.id).where(AgentTraceStep.started_at < cutoff)
+                         .order_by(AgentTraceStep.started_at).limit(1000)).all()
+        if ids:
+            db.execute(delete(AgentTraceStep).where(AgentTraceStep.id.in_(ids)))
+    persist(purge)
+
+
+@contextmanager
+def run_scope(run_id, user_id):
+    token = _context.set((run_id, user_id, None))
+    try:
+        yield
+    finally:
+        _context.reset(token)
+
+
+class Step:
+    def __init__(self, stage, kind='stage', *, tool=None, observation=None):
+        self.context = _context.get()
+        self.id = str(uuid4())
+        self.stage = stage
+        self.kind = kind
+        self.tool = tool
+        self.span = observation
+        self.observation = identifier(getattr(observation, 'id', None))
+        self.status = 'succeeded'
+        self.code = None
+        self.start = utcnow()
+        self.clock = monotonic()
+
+    def __enter__(self):
+        if self.context:
+            self.token = _context.set((*self.context[:2], self.id))
+            parent = _remote.get()
+            self.owns_span = callable(getattr(parent, 'start_span', None)) and self.span is None
+            if self.owns_span:
+                from app.agent.observability import _safe
+                self.span = _safe(parent.start_span, name=self.stage, metadata={'step_id': self.id})
+                self.observation = identifier(getattr(self.span, 'id', None))
+            self.remote_token = _remote.set(self.span)
+        return self
+
+    def finish(self, exc):
+        if exc and not self.code:
+            self.code = error_code(exc)
+            self.status = 'cancelled' if self.code == 'CANCELLED' else 'failed'
+        if self.context:
+            _context.reset(self.token)
+            _remote.reset(self.remote_token)
+            if self.owns_span and self.span:
+                from app.agent.observability import _safe
+                _safe(self.span.end)
+            run_id, user_id, parent = self.context
+            return dict(id=self.id, run_id=run_id, user_id=user_id, parent_step_id=parent,
+                        tool_call_id=self.tool, step_kind=self.kind, stage_code=self.stage,
+                        started_at=self.start, finished_at=utcnow(), status=self.status, error_code=self.code,
+                        duration_ms=None if self.status == 'skipped' else int(1000 * (monotonic() - self.clock)),
+                        observation_id=self.observation)
+
+    def __exit__(self, typ, exc, tb):
+        values = self.finish(exc)
+        if values:
+            persist(lambda db: db.merge(AgentTraceStep(**values)))
+
+    async def __aenter__(self):
+        return self.__enter__()
+
+    async def __aexit__(self, typ, exc, tb):
+        values = self.finish(exc)
+        if values:
+            await asyncio.to_thread(persist, lambda db: db.merge(AgentTraceStep(**values)))
+
+
+def skipped_retrieval(stages):
+    context = _context.get()
+    if not context or not stages:
+        return
+    run_id, user_id, parent = context
+    rows = [dict(id=str(uuid4()), run_id=run_id, user_id=user_id, parent_step_id=parent,
+                 stage_code=name, step_kind='retrieval', started_at=utcnow(), status='skipped')
+            for name in stages]
+    persist(lambda db: db.execute(AgentTraceStep.__table__.insert(), rows))
+
+
+class Request:
+    def __init__(self, step, model_name, kind):
+        self.step = step
+        self.kind = kind
+        self.model = identifier(model_name)
+        self.logical_id = str(uuid4())
+        self.attempt = 0
+        self.fields = usage_fields(None, kind)
+        self.request_id = None
+        self.raw = False
+
+    def sent(self):
+        if not self.step.context:
+            return
+        if self.attempt:
+            self.close('unknown', 'RETRIED')
+        self.attempt += 1
+        self.id = str(uuid4())
+        self.clock = monotonic()
+        self.request_id = None
+        self.raw = False
+        self.fields = usage_fields(None, self.kind)
+        run_id, user_id, _ = self.step.context
+        values = dict(id=self.id, run_id=run_id, user_id=user_id, logical_call_id=self.logical_id,
+                      step_id=self.step.id, stage_code=self.step.stage, model_kind=self.kind, model_name=self.model,
+                      provider='openai_compatible' if self.kind == 'llm' else 'generic',
+                      observation_id=self.step.observation, attempt_no=self.attempt, status='started',
+                      started_at=utcnow(), **self.fields)
+        self.initial = values
+        persist(lambda db: db.merge(AgentModelCall(**values)))
+
+    def observe(self, usage, source='provider_response'):
+        if source == 'provider_sdk' and self.raw:
+            return
+        fields = usage_fields(usage, self.kind, source)
+        if fields['usage_source'] != 'missing':
+            self.fields = fields
+        if source == 'provider_response' and usage:
+            self.raw = True
+
+    def close(self, status, code=None):
+        if not self.attempt:
+            return
+        values = dict(**self.fields, status=status, stage_code=self.step.stage, finished_at=utcnow(),
+                      error_code=code, duration_ms=int(1000 * (monotonic() - self.clock)),
+                      provider_request_id=self.request_id)
+        if status != 'succeeded' and values['usage_completeness'] == 'complete':
+            values['usage_completeness'] = 'partial'
+        def complete(db):
+            changed = db.execute(update(AgentModelCall).where(AgentModelCall.id == self.id,
+                AgentModelCall.status == 'started').values(**values))
+            if not changed.rowcount and not db.get(AgentModelCall, self.id):
+                db.add(AgentModelCall(**{**self.initial, **values}))
+        if not persist(complete):
+            # Mark a known gap even when neither the initial nor the final insert survived.
+            persist(lambda db: db.execute(update(AgentRun).where(AgentRun.id == self.initial['run_id'])
+                                          .values(accounting_incomplete=True)))
+
+    def fail(self, exc):
+        body = getattr(exc, 'body', None)
+        if isinstance(body, dict):
+            self.observe(body.get('usage'))
+        self.step.code = error_code(exc)
+        self.step.status = 'cancelled' if self.step.code == 'CANCELLED' else 'failed'
+
+
+@asynccontextmanager
+async def model_request(step, model):
+    call = Request(step, model, 'llm')
+    token = _request.set(call)
+    try:
+        yield call
+    except BaseException as exc:
+        call.fail(exc)
+        raise
+    finally:
+        _request.reset(token)
+        if call.attempt:
+            await asyncio.to_thread(call.close, step.status, step.code)
+
+
+def observe_chunk(chunk):
+    call = _request.get()
+    if call and isinstance(chunk, dict):
+        call.observe(chunk.get('usage'))
+        call.request_id = call.request_id or identifier(chunk.get('id'))
+
+
+def _sent_callback():
+    # The proxy CONNECT exchange can share the same trace extension as the POST.
+    posting = False
+
+    def sent(event, info):
+        nonlocal posting
+        if event.endswith('.send_request_headers.started'):
+            posting = getattr(info.get('request'), 'method', None) == b'POST'
+        if posting and event.endswith('.send_request_headers.complete'):
+            posting = False
+            return True
+        return False
+    return sent
+
+
+async def on_request(request):
+    call = _request.get()
+    if call:
+        sent = _sent_callback()
+        async def trace(event, info):
+            if sent(event, info):
+                await asyncio.to_thread(call.sent)
+        request.extensions['trace'] = trace
+
+
+async def on_response(response):
+    call = _request.get()
+    if call:
+        call.request_id = identifier(response.headers.get('x-request-id'))
+
+
+@contextmanager
+def reranking(model, client):
+    with Step('reranker', 'model') as step:
+        call = Request(step, model, 'reranker')
+        def on_send(request):
+            sent = _sent_callback()
+            def trace(event, info):
+                if sent(event, info):
+                    call.sent()
+            request.extensions['trace'] = trace
+        if step.context:
+            client.event_hooks['request'].append(on_send)
+        try:
+            yield call
+        except BaseException as exc:
+            call.fail(exc)
+            raise
+        finally:
+            call.close(step.status, step.code)

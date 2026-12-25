@@ -9,14 +9,14 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.agent.monitoring import total_tokens
+from app.agent import accounting
 from app.api import agent, admin_agent, knowledge_reports
 from app.api.auth_dependencies import authenticated_user
 from app.core.config import settings
 from app.db.dependencies import get_db
 from app.knowledge.reports.periods import utc, MONTH, PLATFORM_WEEK
 from app.models import User
-from app.models.agent import AgentRun
+from app.models.agent import AgentRun, AgentTraceStep, AgentModelCall, AgentToolExecution, OperationAudit
 from app.models.knowledge import DailySnapshot, ReportRun
 
 
@@ -24,7 +24,7 @@ class MonitoringTests(unittest.TestCase):
     def setUp(self):
         engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
         self.addCleanup(engine.dispose)
-        for model in (User, AgentRun, DailySnapshot, ReportRun):
+        for model in (User, AgentRun, AgentModelCall, AgentTraceStep, AgentToolExecution, OperationAudit, DailySnapshot, ReportRun):
             model.__table__.create(engine)
         self.sessions = sessionmaker(engine)
         self.user = SimpleNamespace(id=1, roles=[SimpleNamespace(role_code='admin')])
@@ -51,53 +51,78 @@ class MonitoringTests(unittest.TestCase):
                                 status='running' if i == 10 else 'succeeded',
                                 token_usage={'input_tokens': 5, 'output_tokens': 7} if i else None))
 
-    def test_token_validation(self):
-        for value in [None, {}, {'total_tokens': -1}, {'total_tokens': True}, {'input_tokens': 3}]:
-            self.assertIsNone(total_tokens(value))
-        self.assertEqual(total_tokens({'total_tokens': 12, 'input_tokens': 1, 'output_tokens': 2}), 12)
-        self.assertEqual(total_tokens({'total_tokens': 'bad', 'input_tokens': 1, 'output_tokens': 2}), 3)
-        self.assertEqual(total_tokens({'total_tokens': 0}), 0)
-
-    @patch('app.agent.observability.fetch_trace')
-    def test_admin_page_costs_and_order(self, fetch):
-        self.seed_runs()
-        fetch.return_value = {'status': 'available', 'items': [
-            {'type': 'GENERATION', 'name': name, 'totalCost': 0.01}
-            for name in ('summary', 'prompt_router', 'model_call')]}
-        page = self.client.get('/admin/agent/runs').json()
-        self.assertEqual((page['total'], page['page_size'], page['page']), (12, 10, 1))
-        self.assertEqual([x['id'] for x in page['items']], ['00', '11', '10', '09', '08', '07', '06', '05', '04', '03'])
-        self.assertEqual(fetch.call_count, 9)
-        self.assertNotIn('t1', {call.args[0] for call in fetch.call_args_list})
-        self.assertIsNone(page['items'][0]['total_tokens'])
-        self.assertEqual(page['items'][1]['total_cost_usd'], 0.03)
-        self.assertEqual(page['items'][1]['total_tokens'], 12)
-        self.assertFalse(page['items'][2]['cost_available'])
-        fetch.side_effect = TimeoutError()
-        tail = self.client.get('/admin/agent/runs?page=2').json()
-        self.assertEqual([r['id'] for r in tail['items']], ['02', '01'])
-        self.assertIsNone(tail['items'][0]['total_cost_usd'])
-        self.assertFalse(tail['items'][0]['cost_available'])
-
     @patch('app.agent.monitoring.fetch_trace')
-    @patch('app.agent.monitoring.trace_summary')
-    def test_personal_scope_and_trace(self, summary, fetch):
+    def test_local_page_and_scope(self, fetch):
         self.seed_runs()
+        page = self.client.get('/admin/agent/runs?scope=all').json()
+        self.assertEqual((page['total'], page['page_size'], page['page']), (12, 10, 1))
+        self.assertEqual([x['id'] for x in page['items'][:3]], ['00', '11', '10'])
+        self.assertEqual(page['items'][1]['username'], 'u1')
+        self.assertIsNone(page['items'][1]['total_tokens'])
+        self.assertEqual(page['items'][1]['llm']['input_tokens'], 5)
         self.user.roles = []
-        summary.return_value = {'cost_available': True, 'total_cost_usd': 0, 'generation_count': 1}
-        page = self.client.get('/agent/runs?user_id=2&page_size=2&page=2').json()
+        page = self.client.get('/agent/runs?scope=all&user_id=2&page_size=2&page=2').json()
         self.assertEqual(page['total'], 6)
-        self.assertEqual(page['usd_to_cny_rate'], settings.usd_to_cny_rate)
         self.assertEqual([item['id'] for item in page['items']], ['07', '05'])
         self.assertTrue(all(item['user_id'] == 1 and 'username' not in item for item in page['items']))
-        self.assertEqual(page['items'][0]['total_cost_usd'], 0)
-        self.assertEqual(self.client.get('/agent/runs/02/trace?user_id=2').status_code, 404)
+        for suffix in ('trace', 'steps', 'model-calls'):
+            self.assertEqual(self.client.get(f'/agent/runs/02/{suffix}?user_id=2').status_code, 404)
         fetch.assert_not_called()
         fetch.return_value = {'status': 'available', 'items': []}
-        self.assertEqual(self.client.get('/agent/runs/01/trace?cursor=next').status_code, 200)
-        fetch.assert_called_once_with('t1', 'next')
-        for path in ('/admin/agent/runs', '/admin/agent/runs/01/trace', '/knowledge/reports/1/snapshot'):
+        self.assertEqual(self.client.get('/agent/runs/01/trace').status_code, 200)
+        fetch.assert_called_once_with(['t1'], None)
+        for path in ('/admin/agent/runs', '/admin/agent/metrics', '/admin/agent/runs/01/steps'):
             self.assertEqual(self.client.get(path).status_code, 403)
+
+    def test_ledger_retries_and_coverage(self):
+        self.seed_runs()
+        with self.sessions.begin() as db:
+            run = db.get(AgentRun, '01')
+            run.accounting_version = 1
+            run.token_usage = {'total_tokens': 99999}
+        with patch.object(accounting, 'SessionLocal', self.sessions), accounting.run_scope('01', 1):
+            with accounting.Step('final_answer', 'model') as step:
+                call = accounting.Request(step, 'model', 'llm')
+                call.sent()
+                call.sent()
+                for value in [5, 7, 7]:
+                    call.observe(dict(prompt_tokens=4, completion_tokens=value-4, total_tokens=value))
+                call.close('succeeded')
+                call.close('failed')
+            with accounting.Step('reranker', 'model') as step:
+                rank = accounting.Request(step, 'rank', 'reranker')
+                rank.sent()
+                rank.observe({'total_tokens': 13})
+                rank.close('succeeded')
+        info = self.client.get('/agent/metrics?scope=all&user_id=2').json()
+        self.assertEqual((info['runs'], info['legacy_runs']), (6, 5))
+        self.assertEqual(info['llm']['calls'], 2)
+        self.assertEqual(info['llm']['missing_calls'], 1)
+        self.assertEqual(info['llm']['total_tokens'], 7)
+        self.assertEqual(info['llm']['completeness'], 'partial')
+        self.assertEqual(info['reranker']['total_tokens'], 13)
+        detail = self.client.get('/agent/runs/01/model-calls?page_size=1').json()
+        self.assertEqual(detail['total'], 3)
+        self.assertEqual(detail['items'][0]['status'], 'unknown')
+        self.assertEqual(self.client.get('/agent/runs/01/steps').json()['total'], 2)
+
+    def test_duration_and_tool_scope(self):
+        now = datetime(2026, 12, 8)
+        with self.sessions.begin() as db:
+            for i in range(20):
+                db.add(AgentRun(id=str(i), request_id=str(i), user_id=1, status='partial' if i else 'cancelled',
+                                created_at=now, duration_ms=i+1, accounting_version=1))
+            for i, status in enumerate(('succeeded','denied','failed','awaiting_approval')):
+                db.add(AgentToolExecution(id=i+1, run_id='1', user_id=1, tool_call_id=str(i), tool_name='test',
+                    authorization_status='denied' if i==1 else 'allowed', execution_status=status,
+                    started_at=now, created_at=datetime(2026,12,15)))
+        params = {'days':1, 'until':'2026-12-09T00:00:00Z'}
+        info = self.client.get('/agent/metrics', params=params).json()
+        self.assertEqual((info['completed_count'], info['p95_duration_ms']), (19,19))
+        self.assertEqual((info['tool_calls'], info['tool_completed'], info['tool_denied']), (4,2,1))
+        rows = self.client.get('/admin/agent/tool-executions',
+            params={**params,'time_basis':'run','run_id':'1','tool_call_id':'2'}).json()
+        self.assertEqual(rows['total'],1)
 
     def test_snapshot_scope_and_documents(self):
         day = date(2026, 12, 8)

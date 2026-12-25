@@ -85,6 +85,7 @@ class Settings(BaseSettings):
     agent_platform_replica_max: int = Field(default=20, ge=1)
     agent_platform_rollout_timeout_seconds: int = Field(default=600, ge=1)
     agent_platform_diagnosis_timeout_seconds: int = Field(default=20, ge=1, le=120)
+    agent_trace_retention_days: int = Field(default=90, ge=1, le=3650)
     agent_approval_ttl_seconds: int = Field(default=900, ge=1)
     agent_recovery_lease_seconds: int = Field(default=180, ge=1) 
     agent_recovery_batch_size: int = Field(default=20, ge=1) # 每次恢复任务处理的最大代理运行数
@@ -155,7 +156,6 @@ class Settings(BaseSettings):
     langfuse_secret_key: str = ''
     langfuse_base_url: str = ''
     langfuse_project_id: str = ''
-    usd_to_cny_rate: float = Field(default=6.67, gt=0, allow_inf_nan=False)
     agent_max_tool_calls: int = 10
     agent_max_parallel_write_operations: int = Field(default=2, ge=1, le=3)
     agent_max_parallel_read_tools: int = Field(default=3, ge=1, le=3)
@@ -190,7 +190,8 @@ class Settings(BaseSettings):
     internal_budget_tools_tokens: int = Field(default=3000, ge=0, le=1000000)
     internal_budget_tool_results_tokens: int = Field(default=8000, ge=0, le=1000000)
     internal_budget_evidence_tokens: int = Field(default=15000, ge=0, le=1000000)
-    langfuse_metrics_cache_ttl_seconds: int = 60
+    langfuse_query_timeout_seconds: int = Field(default=60, ge=1, le=300)
+    langfuse_upload_timeout_seconds: int = Field(default=60, ge=1, le=300)
     langfuse_trace_cache_ttl_seconds: int = 60
 
     @field_validator('embedding_dimensions', mode='before')

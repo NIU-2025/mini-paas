@@ -37,7 +37,7 @@ def begin_run(db, user_id, conversation_id, request_id, message, model_name, pro
         raise RunConflict('conversation is busy or archived')
     now = utcnow()
     run = AgentRun(id=str(uuid4()), conversation_id=conversation_id, user_id=user_id, request_id=request_id,
-                   status='running', model_name=model_name, prompt_version=prompt_version, graph_version='phase2-v1', started_at=now, heartbeat_at=now)
+                   accounting_version=1, status='running', model_name=model_name, prompt_version=prompt_version, graph_version='phase2-v1', started_at=now, heartbeat_at=now)
     sequence = db.scalar(select(func.coalesce(func.max(AgentMessage.sequence_no), 0)).where(
         AgentMessage.conversation_id == conversation_id)) + 1
     if sequence == 1 and getattr(conversation, 'title_state', 'manual') == 'default':
@@ -114,7 +114,7 @@ def finish_run(db, user_id, conversation_id, run_id, status, content=None, error
                     error_code=error_code or 'RUN_CANCELLED',finished_at=now))
     run.status = status
     run.error_code = error_code
-    if token_usage is not None:
+    if token_usage is not None and not getattr(run, 'accounting_version', 0):
         run.token_usage = token_usage
     run.finished_at = now
     run.duration_ms = max(0, int((now - run.started_at).total_seconds() * 1000) - (run.approval_wait_ms or 0)) if run.started_at else None

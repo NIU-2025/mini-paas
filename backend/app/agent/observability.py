@@ -1,26 +1,14 @@
 import logging
-import json
-import math
-from decimal import Decimal, InvalidOperation
-from datetime import datetime, timedelta, timezone
 from contextlib import aclosing
-from threading import Lock
-from time import monotonic
-import httpx
+from app.agent import accounting
+from contextlib import asynccontextmanager
+from langchain_openai import ChatOpenAI as BaseChatOpenAI
 from langfuse import Langfuse
 from app.core.config import settings
 from app.core.token_budget import BudgetError, count_object, prepare_messages, request_payload
 
 logger = logging.getLogger('uvicorn.error')
 _client = None
-_metrics_cache = {}
-_metrics_lock = Lock()
-_trace_cache = {}
-_trace_lock = Lock()
-_project_lock = Lock()
-_project_cache = {}
-
-
 def _safe(operation, *args, **kwargs):
     try:
         return operation(*args, **kwargs)
@@ -35,7 +23,7 @@ def create_trace(run_id, conversation_id, user_id, prompt_version=None):
         return None
     if _client is None:
         _client = _safe(Langfuse, public_key=settings.langfuse_public_key, secret_key=settings.langfuse_secret_key,
-                        host=settings.langfuse_base_url or None, timeout=3)
+                        host=settings.langfuse_base_url or None, timeout=settings.langfuse_upload_timeout_seconds)
     if _client is None:
         return None
     metadata = {'run_id': run_id}
@@ -90,193 +78,64 @@ class ObservedModel:
             raise ModelConfigError(network_error_message(error)) from None
         raise error
 
-    async def ainvoke(self, messages, *, generation_name='model_call'):
-        messages, stats = self._prepare(messages, 'agent' if generation_name == 'model_call' else generation_name)
-        generation = _safe(self.trace.start_generation, name=generation_name, model=self.model_name) if self.trace else None
+    @asynccontextmanager
+    async def _request(self, messages, name):
+        generation = _safe(self.trace.start_generation, name=name, model=accounting.identifier(self.model_name)) if self.trace else None
         try:
-            if generation:
-                _safe(generation.update, metadata={'internal_budget': stats})
-            try:
-                result = await self.model.ainvoke(messages)
-            except Exception as error:
-                self._provider_error(error)
-            if generation and result.usage_metadata:
-                usage = result.usage_metadata
-                _safe(generation.update, usage_details={'input': usage.get('input_tokens', 0),
-                                                        'output': usage.get('output_tokens', 0)})
-            return result
-        finally:
-            if generation:
-                _safe(generation.end)
-
-    async def astream(self, messages, *, generation_name='model_call'):
-        messages, stats = self._prepare(messages, 'agent' if generation_name == 'model_call' else generation_name)
-        generation = _safe(self.trace.start_generation, name='model_call', model=self.model_name) if self.trace else None
-        usage = {}
-        try:
-            if generation:
-                _safe(generation.update, metadata={'internal_budget': stats})
-            async with aclosing(self.model.astream(messages)) as stream:
-                async for chunk in stream:
-                    for source, target in (('input_tokens', 'input'), ('output_tokens', 'output')):
-                        value = (chunk.usage_metadata or {}).get(source)
-                        if value is not None:
-                            usage[target] = usage.get(target, 0) + value
-                    yield chunk
+            async with accounting.Step(name, 'model', observation=generation) as step:
+                messages, stats = self._prepare(messages, 'agent' if name == 'model_call' else name)
+                if generation:
+                    _safe(generation.update, metadata={'internal_budget': stats, 'step_id': step.id})
+                async with accounting.model_request(step, self.model_name) as call:
+                    yield messages, call
+                    if generation:
+                        details = {key: call.fields[key + '_tokens'] for key in ('input', 'output')
+                                   if call.fields[key + '_tokens'] is not None}
+                        if details:
+                            _safe(generation.update, usage_details=details)
+                        if step.stage != name:
+                            _safe(generation.update, name=step.stage)
+        except BudgetError:
+            raise
         except Exception as error:
             self._provider_error(error)
         finally:
             if generation:
-                if usage:
-                    _safe(generation.update, usage_details=usage)
                 _safe(generation.end)
 
+    @staticmethod
+    def _record(call, response):
+        metadata = getattr(response, 'response_metadata', None)
+        raw = metadata.get('token_usage') if isinstance(metadata, dict) else None
+        if raw:
+            call.observe(raw)
+        else:
+            call.observe(getattr(response, 'usage_metadata', None), 'provider_sdk')
 
-def resolve_project_id():
-    if settings.langfuse_project_id:
-        return settings.langfuse_project_id
-    if not settings.langfuse_base_url or not settings.langfuse_public_key or not settings.langfuse_secret_key:
-        return None
-    key = (settings.langfuse_base_url, settings.langfuse_public_key)
-    with _project_lock:
-        cached = _project_cache.get(key)
-        if cached and monotonic() - cached[0] < 300:
-            return cached[1]
-        project_id = None
-        try:
-            response = httpx.get(settings.langfuse_base_url.rstrip('/') + '/api/public/projects',
-                auth=(settings.langfuse_public_key, settings.langfuse_secret_key), timeout=5, follow_redirects=False)
-            response.raise_for_status()
-            projects = response.json()['data']
-            if len(projects) == 1:
-                project_id = projects[0]['id']
-        except Exception as error:
-            logger.warning('Langfuse project lookup unavailable: %s', type(error).__name__)
-        _project_cache.clear()
-        _project_cache[key] = (monotonic(), project_id)
-        return project_id
-
-
-def fetch_metrics(days):
-    unavailable = {'status': 'unavailable', 'tokens': None, 'cost': None, 'updated_at': None}
-    if not settings.langfuse_secret_key or not settings.langfuse_base_url:
-        return unavailable
-    project_id = resolve_project_id()
-    if not project_id:
-        return unavailable
-    with _metrics_lock:
-        cached = _metrics_cache.get(days)
-        if cached and monotonic() - cached[0] < max(5, settings.langfuse_metrics_cache_ttl_seconds):
-            return cached[1]
-        now = datetime.now(timezone.utc)
-        query = {'view': 'observations', 'metrics': [{'measure': 'totalTokens', 'aggregation': 'sum'},
-                 {'measure': 'totalCost', 'aggregation': 'sum'}], 'dimensions': [],
-                 'filters': [{'column': 'traceName', 'operator': '=', 'value': 'agent_run', 'type': 'string'},
-                             {'column': 'type', 'operator': '=', 'value': 'GENERATION', 'type': 'string'}],
-                 'fromTimestamp': (now - timedelta(days=days)).isoformat(), 'toTimestamp': now.isoformat(),
-                 'config': {'row_limit': 1}}
-        try:
-            response = httpx.get(settings.langfuse_base_url.rstrip('/') + '/api/public/v2/metrics',
-                params={'query': json.dumps(query)}, headers={'Authorization': f'Bearer {settings.langfuse_secret_key}',
-                'langfuse-project-id': project_id}, timeout=5, follow_redirects=False)
-            response.raise_for_status()
-            rows = response.json()['data']
-            row = rows[0] if rows else {}
-            result = {'status': 'available', 'tokens': row.get('sum_totalTokens'), 'cost': row.get('sum_totalCost'),
-                      'updated_at': now.isoformat()}
-            _metrics_cache[days] = (monotonic(), result)
+    async def ainvoke(self, messages, *, generation_name='model_call'):
+        async with self._request(messages, generation_name) as (prepared, call):
+            result = await self.model.ainvoke(prepared)
+            self._record(call, result)
             return result
-        except Exception as error:
-            logger.warning('Langfuse metrics unavailable: %s', type(error).__name__)
-            if cached:
-                result = {**cached[1], 'status': 'stale' if cached[1]['updated_at'] else 'unavailable'}
-                _metrics_cache[days] = (monotonic(), result)
-                return result
-            _metrics_cache[days] = (monotonic(), unavailable)
-            return unavailable
+
+    async def astream(self, messages, *, generation_name='model_call'):
+        planning = answered = False
+        async with self._request(messages, generation_name) as (prepared, call):
+            async with aclosing(self.model.astream(prepared)) as stream:
+                async for chunk in stream:
+                    self._record(call, chunk)
+                    planning |= bool(getattr(chunk, 'tool_call_chunks', None) or getattr(chunk, 'tool_calls', None))
+                    answered |= bool(chunk.content)
+                    yield chunk
+            if generation_name == 'model_call':
+                if planning:
+                    call.step.stage = 'tool_planning'
+                elif answered:
+                    call.step.stage = 'final_answer'
 
 
-def fetch_trace(trace_id, cursor=None):
-    unavailable = {'status': 'unavailable', 'items': [], 'cursor': None, 'updated_at': None}
-    if not settings.langfuse_secret_key or not settings.langfuse_base_url:
-        return unavailable
-    project_id = resolve_project_id()
-    if not project_id:
-        return unavailable
-    key = (trace_id, cursor)
-    with _trace_lock:
-        cached = _trace_cache.get(key)
-        if cached and monotonic() - cached[0] < max(5, settings.langfuse_trace_cache_ttl_seconds):
-            return cached[1]
-    params = {'traceId': trace_id, 'limit': 100, 'fields': 'basic,time,model,usage,metrics'}
-    if cursor:
-        params['cursor'] = cursor
-    try:
-        response = httpx.get(settings.langfuse_base_url.rstrip('/') + '/api/public/v2/observations',
-            params=params, headers={'Authorization': f'Bearer {settings.langfuse_secret_key}',
-            'langfuse-project-id': project_id}, timeout=5, follow_redirects=False)
-        response.raise_for_status()
-        payload = response.json()
-        allowed = {'id', 'traceId', 'parentObservationId', 'type', 'name', 'startTime', 'endTime',
-                   'latency', 'model', 'usageDetails', 'totalCost'}
-        result = {'status': 'available', 'items': [{k: v for k, v in row.items() if k in allowed}
-                  for row in payload['data']], 'cursor': payload.get('meta', {}).get('cursor'),
-                  'updated_at': datetime.now(timezone.utc).isoformat()}
-    except Exception as error:
-        logger.warning('Langfuse trace unavailable: %s', type(error).__name__)
-        result = {**cached[1], 'status': 'stale' if cached[1]['updated_at'] else 'unavailable'} if cached else unavailable
-    with _trace_lock:
-        if len(_trace_cache) >= 100 and key not in _trace_cache:
-            _trace_cache.pop(next(iter(_trace_cache)))
-        _trace_cache[key] = (monotonic(), result)
-    return result
-
-
-def trace_summary(trace_id, duration_ms):
-    """Summarize complete observation pages; never treat partial results as complete."""
-    fallback = _nonnegative_number(duration_ms)
-    duration = float(fallback / 1000) if fallback is not None else None
-    unavailable = {'duration_seconds': duration, 'total_cost_usd': None,
-                   'cost_available': False, 'generation_count': None}
-    if not trace_id:
-        return unavailable
-    cursor, seen, generation_count, total = None, set(), 0, Decimal(0)
-    cost_available, root_found = True, False
-    deadline = monotonic() + 10
-    while True:
-        if monotonic() >= deadline or cursor in seen:
-            return unavailable
-        seen.add(cursor)
-        page = fetch_trace(trace_id, cursor)
-        if page['status'] != 'available':
-            return unavailable
-        for item in page['items']:
-            if not root_found and item.get('name') == 'agent_run' and not item.get('parentObservationId'):
-                root_latency = _nonnegative_number(item.get('latency'))
-                if root_latency is not None:
-                    duration = float(root_latency)
-                    root_found = True
-            if item.get('type') == 'GENERATION':
-                generation_count += 1
-                cost = _nonnegative_number(item.get('totalCost'))
-                if cost is None:
-                    cost_available = False
-                else:
-                    total += cost
-        cursor = page.get('cursor')
-        if not cursor:
-            total_cost = float(total) if cost_available else None
-            if total_cost is not None and not math.isfinite(total_cost):
-                total_cost, cost_available = None, False
-            return {'duration_seconds': duration, 'total_cost_usd': total_cost,
-                    'cost_available': cost_available, 'generation_count': generation_count}
-
-
-def _nonnegative_number(value):
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        number = Decimal(str(value))
-    except (InvalidOperation, ValueError):
-        return None
-    return number if number.is_finite() and number >= 0 and math.isfinite(float(number)) else None
+class ChatOpenAI(BaseChatOpenAI):
+    # Capture provider fields before the SDK supplies defaults for omitted counters.
+    def _convert_chunk_to_generation_chunk(self, chunk, *args, **kwargs):
+        accounting.observe_chunk(chunk)
+        return super()._convert_chunk_to_generation_chunk(chunk, *args, **kwargs)

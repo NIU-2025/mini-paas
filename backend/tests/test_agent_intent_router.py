@@ -20,6 +20,10 @@ def response(domains, ambiguous=False):
 
 class IntentRouting(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        from unittest.mock import AsyncMock
+        client = MagicMock(aclose=AsyncMock())
+        self.enterContext(patch('app.core.model_transport.checked_clients', return_value=(MagicMock(), client)))
+        self.enterContext(patch('app.agent.chat._saved_message_time', return_value=None))
         self.enterContext(patch.object(chat, '_bound_llm')).return_value.endpoint = 'https://offline.example/v1'
         self.enterContext(patch.multiple(
             settings, knowledge_retrieval_enabled=True, knowledge_report_enabled=True,
@@ -84,7 +88,7 @@ class IntentRouting(unittest.IsolatedAsyncioTestCase):
         for question, predicted, expected in [
             ('查询目前集群有几个 Node', ['readonly'], ['readonly']),
             ('查询我的实例列表', ['readonly'], ['readonly']),
-            ('某 Pod 为什么一直 Pending', ['monitoring', 'readonly'], ['readonly', 'monitoring']),
+            ('某 Pod 为什么一直 Pending', ['monitoring', 'readonly'], ['readonly', 'monitoring', 'platform_maintenance']),
             ('查询 Node 最近一小时 CPU 使用趋势', ['monitoring'], ['monitoring']),
             ('查看某实例最近的日志', ['monitoring'], ['monitoring']),
             ('帮我创建一个 Ubuntu 实例', [], ['instance_write']),
@@ -106,12 +110,13 @@ class IntentRouting(unittest.IsolatedAsyncioTestCase):
                     self.router.assert_not_called()
                     self.assertEqual(self.tools, {'search_knowledge'})
                 if 'Pending' in question:
-                    self.assertIn('list_cluster_pods', self.tools)
+                    self.assertIn('diagnose_platform_workload', self.tools)
 
     async def test_registry_gates_are_independent_of_route(self):
         self.assertEqual(await self.run_turn('帮我构建镜像', ['image_build'], role='user'), [])
         self.assertNotIn('prepare_image_build', self.tools)
         self.assertNotIn('list_image_build_capabilities', self.tools)
+        await self.run_turn('请创建实例', ['instance_write'], role='user')
         self.assertIn('plan_instance_operations', self.tools)
         self.assertEqual(await self.run_turn('请创建实例', ['instance_write'], approval=False), [])
         self.assertNotIn('plan_instance_operations', self.tools)
@@ -122,7 +127,9 @@ class IntentRouting(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('get_report_metrics', self.tools)
             self.assertNotIn('list_image_build_capabilities', self.tools)
         self.assertEqual(await self.run_turn('你好', []), [])
-        self.assertTrue({'search_knowledge', 'plan_instance_operations', 'prepare_image_build'} <= self.tools)
+        self.assertFalse({'start_instance', 'delete_instance'} & self.tools)
+        await self.run_turn('构建开发镜像', ['image_build'])
+        self.assertIn('prepare_image_build', self.tools)
 
     async def test_reference_and_bounded_untrusted_history(self):
         recent = [('user', 'discard-me'), ('user', 'password=private-password'),
@@ -145,9 +152,9 @@ class IntentRouting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(payload), {'recent', 'question', 'available'})
         self.assertTrue(all(type(v) is bool for v in payload['available'].values()))
 
-    async def test_route_usage_reaches_run_and_separate_generation(self):
+    async def test_route_usage_has_separate_generation(self):
         await self.run_turn('查看工作空间', ['readonly'])
-        self.assertEqual(self.finish.call_args.args[6], {'input_tokens': 28, 'output_tokens': 6, 'total_tokens': 34})
+        self.assertIsNone(self.finish.call_args.args[6])
         self.assertEqual([call.kwargs['name'] for call in self.trace.start_generation.call_args_list],
                          ['prompt_router', 'model_call'])
         self.trace.start_generation.return_value.update.assert_any_call(usage_details={'input': 8, 'output': 2})
@@ -161,8 +168,8 @@ class IntentRouting(unittest.IsolatedAsyncioTestCase):
                 bad = response([])
                 bad.content = invalid
                 self.router.side_effect = [bad]
-                self.assertEqual(await self.run_turn('private-question', []), list(DOMAIN_FILES))
-                self.assertEqual(self.finish.call_args.args[6]['total_tokens'], 34)
+                self.assertEqual(await self.run_turn('private-question', []), [*DOMAIN_FILES, 'platform_maintenance'])
+                self.assertIsNone(self.finish.call_args.args[6])
                 self.assertNotIn('private', str(logs.output))
 
         async def hang(messages):
@@ -171,11 +178,11 @@ class IntentRouting(unittest.IsolatedAsyncioTestCase):
         with patch.object(intent_router, 'ROUTE_TIMEOUT', 0.01), self.assertLogs(intent_router.log):
             result = await self.run_turn('你好', [], role='user', approval=False)
         self.assertEqual(result, ['readonly', 'monitoring', 'knowledge'])
-        self.assertEqual(self.finish.call_args.args[6]['total_tokens'], 24)
+        self.assertIsNone(self.finish.call_args.args[6])
         self.assertIn('search_knowledge', self.tools)
         self.assertNotIn('prepare_image_build', self.tools)
 
-    async def test_input_cost_including_router(self):
+    async def test_input_budget_including_router(self):
         enc = tiktoken.get_encoding('cl100k_base')
 
         def tokens(messages):
@@ -184,7 +191,7 @@ class IntentRouting(unittest.IsolatedAsyncioTestCase):
         for question, predicted in [
             ('你好，介绍一下你自己', []),
             ('查询我的实例列表', ['readonly']),
-            ('某 Pod 为什么一直 Pending', ['readonly', 'monitoring']),
+            ('某 Pod 为什么一直 Pending', ['readonly', 'monitoring', 'platform_maintenance']),
             ('帮我创建一个 Ubuntu 实例', ['instance_write']),
             ('帮我构建 Ubuntu 24.04 + SSH 镜像', ['image_build']),
             ('总结我上传的面试题.docx', ['knowledge']),

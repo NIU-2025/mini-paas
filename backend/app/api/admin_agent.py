@@ -1,14 +1,12 @@
 from datetime import datetime, timedelta, timezone
-from math import ceil
 from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import case, func, select
+from sqlalchemy import func, select
 from app.services.monitoring.log_sanitizer import redact
 from sqlalchemy.orm import Session
 from app.api.auth_dependencies import require_admin
 from app.agent.tools.platform import build_registry
-from app.agent.observability import fetch_metrics
-from app.agent.monitoring import run_info, run_page, trace_detail
+from app.agent import monitoring
 from app.core.config import settings
 from app.db.dependencies import get_db
 from app.models import User
@@ -76,61 +74,59 @@ def _period(days):
 
 
 @router.get('/metrics')
-def metrics(days: int = Query(7, ge=1, le=90), admin: User = Depends(require_admin), db: Session = Depends(get_db)):
-    since = _period(days)
-    total, succeeded, failed, partial, average, samples = db.execute(select(
-        func.count(AgentRun.id),
-        func.coalesce(func.sum(case((AgentRun.status == 'succeeded', 1), else_=0)), 0),
-        func.coalesce(func.sum(case((AgentRun.status == 'failed', 1), else_=0)), 0),
-        func.coalesce(func.sum(case((AgentRun.status == 'partial', 1), else_=0)), 0),
-        func.avg(AgentRun.duration_ms), func.count(AgentRun.duration_ms))
-        .where(AgentRun.created_at >= since)).one()
-    p95 = None
-    if samples >= 20:
-        p95 = db.scalar(select(AgentRun.duration_ms).where(AgentRun.created_at >= since,
-            AgentRun.duration_ms.is_not(None)).order_by(AgentRun.duration_ms)
-            .offset(ceil(samples * .95) - 1).limit(1))
-    tool_count = db.scalar(select(func.count()).select_from(AgentToolExecution).where(AgentToolExecution.created_at >= since))
-    denied = db.scalar(select(func.count()).select_from(AgentToolExecution).where(
-        AgentToolExecution.created_at >= since, AgentToolExecution.authorization_status == 'denied'))
-    tool_succeeded = db.scalar(select(func.count()).select_from(AgentToolExecution).where(
-        AgentToolExecution.created_at >= since, AgentToolExecution.execution_status == 'succeeded'))
-    external = fetch_metrics(days)
-    return {'period_days': days, 'runs': total, 'succeeded': succeeded, 'failed': failed, 'partial': partial,
-            'average_duration_ms': float(average) if average is not None else None,
-            'p95_duration_ms': p95,
-            'tool_calls': tool_count, 'tool_succeeded': tool_succeeded, 'tool_denied': denied,
-            'tokens': external['tokens'], 'cost': external['cost'], 'usd_to_cny_rate': settings.usd_to_cny_rate,
-            'langfuse_status': external['status'], 'langfuse_updated_at': external['updated_at']}
+def metrics(days: int = Query(7, ge=1, le=90), scope: Literal['period', 'all'] = 'period',
+            until: datetime | None = None, user_id: int | None = Query(None, gt=0),
+            admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    return monitoring.metrics(db, user_id, days, scope, until)
 
 
 @router.get('/runs')
 def runs(page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=100),
+         days: int = Query(7, ge=1, le=90), scope: Literal['period', 'all'] = 'period',
+         until: datetime | None = None, user_id: int | None = Query(None, gt=0),
          admin: User = Depends(require_admin), db: Session = Depends(get_db)):
-    return run_page(db, page, page_size, owner_id=None)
+    return monitoring.run_page(db, page, page_size, owner_id=user_id, days=days, scope=scope, until=until, admin=True)
+
+
+def _admin_run(run_id: str, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    run = db.get(AgentRun, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail='任务不存在')
+    return run
 
 
 @router.get('/runs/{run_id}')
-def run_detail(run_id: str, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
-    run = db.get(AgentRun, run_id)
-    if run is None:
-        raise HTTPException(status_code=404, detail='任务不存在')
-    return run_info(run)
+def run_detail(run=Depends(_admin_run), db: Session = Depends(get_db)):
+    return monitoring.run_info(run, monitoring.usage(db, [], runs=[run])[run.id])
+
+
+@router.get('/runs/{run_id}/steps')
+@router.get('/runs/{run_id}/model-calls')
+def run_steps(request: Request, page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100),
+              run=Depends(_admin_run), db: Session = Depends(get_db)):
+    return monitoring.local_detail(db, run, page, page_size, request.url.path.endswith('/model-calls'))
+
+
+def _trace_target(run=Depends(_admin_run), db: Session = Depends(get_db)):
+    return monitoring.trace_target(db, run)
 
 
 @router.get('/runs/{run_id}/trace')
-def run_trace(run_id: str, cursor: str | None = Query(None, max_length=512),
-              admin: User = Depends(require_admin), db: Session = Depends(get_db)):
-    run = db.get(AgentRun, run_id)
-    if run is None:
-        raise HTTPException(status_code=404, detail='任务不存在')
-    return trace_detail(run, cursor)
+async def run_trace(ids=Depends(_trace_target), cursor: str | None = Query(None, max_length=512)):
+    return await monitoring.fetch_trace(ids, cursor)
 
 
-def _filters(scope,days,user_id,tool_name,status,authorization_status,operation_id):
-    conditions = [] if scope == 'all' else [AgentToolExecution.created_at >= _period(days)]
-    for value, column in ((user_id, AgentToolExecution.user_id), (tool_name, AgentToolExecution.tool_name),
-                          (status, AgentToolExecution.execution_status),(operation_id,AgentToolExecution.operation_id),
+def _filters(scope, days, user_id, tool_name, status, authorization_status, operation_id,
+             run_id, tool_call_id, time_basis, until):
+    if time_basis == 'run':
+        where, _ = monitoring.window(user_id, days, scope, until)
+        conditions = [select(AgentRun.id).where(*where, AgentRun.id == AgentToolExecution.run_id,
+                      AgentRun.user_id == AgentToolExecution.user_id).exists()]
+    else:
+        conditions = [] if scope == 'all' else [AgentToolExecution.created_at >= _period(days)]
+    for value, column in ((run_id, AgentToolExecution.run_id), (tool_call_id, AgentToolExecution.tool_call_id),
+                          (user_id, AgentToolExecution.user_id), (tool_name, AgentToolExecution.tool_name),
+                          (status, AgentToolExecution.execution_status), (operation_id, AgentToolExecution.operation_id),
                           (authorization_status, AgentToolExecution.authorization_status)):
         if value is not None and value != '':
             conditions.append(column == value)
@@ -160,17 +156,20 @@ def tool_executions(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1,
                     user_id: int | None = Query(None, gt=0), tool_name: str | None = Query(None, max_length=100),
                     status: str | None = Query(None, max_length=20), days: int = Query(7, ge=1, le=90),
                     scope: Literal['period', 'all'] = Query('period'),
+                    run_id: str | None = Query(None, max_length=36), tool_call_id: str | None = Query(None, max_length=64),
+                    time_basis: Literal['run', 'attempt'] = 'attempt', until: datetime | None = None,
                     authorization_status: str | None = Query(None, max_length=20),
                     operation_id: str | None = Query(None, max_length=36),
                     admin: User = Depends(require_admin), db: Session = Depends(get_db)):
-    conditions = _filters(scope,days,user_id,tool_name,status,authorization_status,operation_id)
+    conditions = _filters(scope, days, user_id, tool_name, status, authorization_status, operation_id,
+                          run_id, tool_call_id, time_basis, until)
     query = select(AgentToolExecution).where(*conditions)
     total = db.scalar(select(func.count()).select_from(AgentToolExecution).where(*conditions)) or 0
     rows = db.scalars(query.order_by(AgentToolExecution.created_at.desc(), AgentToolExecution.id.desc())
                       .offset((page - 1) * page_size).limit(page_size)).all()
     usernames = dict(db.execute(select(User.id,User.username).where(User.id.in_({r.user_id for r in rows}))).all()) if rows else {}
     return {'items': [{'id': row.id, 'run_id': row.run_id, 'user_id': row.user_id, 'tool_name': row.tool_name, 'username': usernames.get(row.user_id),
-        'arguments': _arguments(row), 'authorization_status': row.authorization_status,
+        'tool_call_id': row.tool_call_id, 'arguments': _arguments(row), 'authorization_status': row.authorization_status,
         'operation_id': row.operation_id, 'risk_level': row.risk_level,
         'execution_status': row.execution_status, 'result_summary': redact(row.result_summary, 300) if row.result_summary else None,
         'error_code': row.error_code, 'duration_ms': row.duration_ms, 'created_at': row.created_at} for row in rows],
@@ -181,11 +180,14 @@ def tool_executions(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1,
 def tool_statistics(days: int = Query(7, ge=1, le=90), scope: Literal['period', 'all'] = Query('period'),
                     user_id: int | None = Query(None, gt=0), tool_name: str | None = Query(None, max_length=100),
                     status: str | None = Query(None, max_length=20),
+                    run_id: str | None = Query(None, max_length=36), tool_call_id: str | None = Query(None, max_length=64),
+                    time_basis: Literal['run', 'attempt'] = 'attempt', until: datetime | None = None,
                     authorization_status: str | None = Query(None, max_length=20),
                     operation_id: str | None = Query(None, max_length=36),
                     admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     """Aggregate retained audit rows; counts are attempts, not business completions."""
-    conditions = _filters(scope,days,user_id,tool_name,status,authorization_status,operation_id)
+    conditions = _filters(scope, days, user_id, tool_name, status, authorization_status, operation_id,
+                          run_id, tool_call_id, time_basis, until)
     query = (select(AgentToolExecution.tool_name, AgentToolExecution.execution_status,
                     AgentToolExecution.authorization_status, func.count(AgentToolExecution.id),
                     func.max(AgentToolExecution.created_at)).where(*conditions)

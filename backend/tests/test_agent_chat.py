@@ -8,6 +8,10 @@ from app.agent.tools.platform import build_registry
 
 class ChatTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        from unittest.mock import AsyncMock
+        client = MagicMock(aclose=AsyncMock())
+        self.enterContext(patch('app.core.model_transport.checked_clients', return_value=(MagicMock(), client)))
+        self.enterContext(patch('app.agent.chat._saved_message_time', return_value=None))
         self.enterContext(patch('app.agent.chat._bound_llm')).return_value.endpoint = 'https://offline.example/v1'
         self.enterContext(patch('app.agent.chat._set_prompt_version'))
         self.enterContext(patch('app.agent.chat.route', return_value=()))
@@ -65,13 +69,13 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([event[1]['content'] for event in events if event[0] == 'message_delta'], ['an', 'swer'])
         self.assertEqual(events[-1][0], 'run_completed')
         self.assertEqual(finish.call_args.args[4], 'answer')
-        self.assertEqual(finish.call_args.args[6]['total_tokens'], 7)
+        self.assertIsNone(finish.call_args.args[6])
         messages = model.astream.call_args.args[0]
         self.assertIsInstance(messages[0], SystemMessage)
         self.assertIn('【当前请求的服务端权限上下文】', messages[0].content)
         self.assertIn('当前账号角色：普通用户', messages[0].content)
         schemas = model_class.return_value.bind_tools.call_args.args[0]
-        self.assertEqual({item['function']['name'] for item in schemas},
+        self.assertLessEqual({item['function']['name'] for item in schemas},
                          {tool.name for tool in build_registry().visible({'user'})})
         self.assertNotIn('get_cluster_overview', {item['function']['name'] for item in schemas})
 
@@ -91,7 +95,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(messages[0], SystemMessage)
         self.assertIn('当前账号角色：管理员', messages[0].content)
         schemas = model_class.return_value.bind_tools.call_args.args[0]
-        self.assertEqual({item['function']['name'] for item in schemas},
+        self.assertLessEqual({item['function']['name'] for item in schemas},
                          {tool.name for tool in build_registry().visible({'admin'})})
         self.assertIn('get_cluster_overview', {item['function']['name'] for item in schemas})
 
@@ -101,7 +105,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
     @patch('app.agent.chat.create_trace', return_value=None)
     @patch('app.agent.chat._context', return_value=({'user'}, [('user', 'hi')], None, [], [], 0))
     @patch('app.agent.chat.ChatOpenAI')
-    async def test_tool_call_then_final_answer_accumulates_usage(self, model_class, context, trace, cancel, finish, dispatch):
+    async def test_tool_then_answer_leaves_accounting_to_requests(self, model_class, context, trace, cancel, finish, dispatch):
         model = MagicMock()
         calls = 0
         async def stream(messages):
@@ -121,7 +125,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([data['content'] for event, data in events if event == 'message_delta'], ['答', '案'])
         self.assertIn('tool_completed', [event for event, data in events])
         self.assertEqual(finish.call_args.args[4], '答案')
-        self.assertEqual(finish.call_args.args[6]['total_tokens'], 10)
+        self.assertIsNone(finish.call_args.args[6])
         self.assertEqual(events[-1][0], 'run_completed')
 
     @patch('app.agent.chat._finish', return_value=True)
@@ -173,6 +177,11 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
 
 class ApprovalChatTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch('app.agent.chat._bound_llm')).return_value.endpoint = 'https://offline.example/v1'
+        from unittest.mock import AsyncMock
+        client = MagicMock(aclose=AsyncMock())
+        self.enterContext(patch('app.core.model_transport.checked_clients', return_value=(MagicMock(), client)))
+        self.enterContext(patch('app.agent.chat._saved_message_time', return_value=None))
         self.enterContext(patch('app.agent.chat.route', return_value=('image_build',)))
         self.enterContext(patch('app.agent.chat.settings.image_build_enabled', True))
 

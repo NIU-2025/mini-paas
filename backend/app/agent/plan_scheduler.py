@@ -28,7 +28,6 @@ def activate(run_id, plan_id, usage=None):
         if plan.id != plan_id or run.status != 'preparing_approval' or plan.status != 'planning':
             raise OperationConflict('unexpected plan checkpoint')
         run.status = 'resume_pending'
-        run.token_usage = usage
         db.commit()
 
 

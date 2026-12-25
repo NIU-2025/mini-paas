@@ -1,3 +1,4 @@
+from app.agent import accounting
 import math
 import json
 import httpx
@@ -25,16 +26,22 @@ class RerankerClient:
             body = dict(model=snapshot.model_name, query=query, documents=texts, top_n=len(texts))
             if snapshot.protocol != 'generic':
                 raise ValueError('unsupported reranker protocol')
-            with checked_sync_client(snapshot.endpoint, timeout=timeout) as client:
+            with checked_sync_client(snapshot.endpoint, timeout=timeout) as client, accounting.reranking(snapshot.model_name, client) as call:
                 with client.stream('POST', snapshot.endpoint, json=body,
                     headers={'Authorization': 'Bearer ' + snapshot.api_key}) as result:
-                    result.raise_for_status()
+                    call.request_id = accounting.identifier(result.headers.get('x-request-id'))
                     data = bytearray()
                     for part in result.iter_bytes():
                         data.extend(part)
                         if len(data) > 262144:
                             raise ValueError('reranker response too large')
-                    return self.parse(json.loads(data)['results'], len(texts))
+                    payload = json.loads(data)
+                    if isinstance(payload, dict):
+                        call.request_id = call.request_id or accounting.identifier(payload.get('id'))
+                        usage = payload.get('usage') or (payload.get('meta') or {}).get('billed_units')
+                        call.observe(usage)
+                    result.raise_for_status()
+                    return self.parse(payload['results'], len(texts))
         body = dict(model=config.reranker_model, query=query, documents=texts, top_n=len(texts))
         if config.reranker_provider != 'generic':
             raise ValueError('unsupported reranker protocol')

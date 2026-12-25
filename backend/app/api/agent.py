@@ -1,3 +1,5 @@
+from datetime import datetime
+from typing import Literal
 from uuid import UUID, uuid4
 from datetime import timezone
 import asyncio
@@ -16,7 +18,7 @@ from app.models import User
 from app.models.agent import AgentConversation, AgentMemory, AgentMessage, AgentRun, OperationAudit, AgentToolExecution
 from app.services.operation_service import operation_info
 from app.agent.runs import begin_run, ConversationNotFound, RunConflict, utcnow
-from app.agent.monitoring import run_page, trace_detail
+from app.agent import monitoring
 from app.core.config import settings
 from app.core.token_budget import BudgetError, count_text
 from app.services.personal_model_config import ModelConfigError
@@ -203,16 +205,33 @@ def _owned_run(db, user, run_id, lock=False):
     return run
 
 
+@router.get('/metrics')
+def personal_metrics(days: int = Query(7, ge=1, le=90), scope: Literal['period', 'all'] = 'period',
+                     until: datetime | None = None, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+    return monitoring.metrics(db, user.id, days, scope, until)
+
+
 @router.get('/runs')
 def personal_runs(page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=100),
-                  user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
-    return run_page(db, page, page_size, owner_id=user.id)
+                  days: int = Query(7, ge=1, le=90), scope: Literal['period', 'all'] = 'period',
+                  until: datetime | None = None, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+    return monitoring.run_page(db, page, page_size, owner_id=user.id, days=days, scope=scope, until=until)
+
+
+@router.get('/runs/{run_id}/steps')
+@router.get('/runs/{run_id}/model-calls')
+def personal_steps(request: Request, run_id: str, page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100),
+                   user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+    return monitoring.local_detail(db, _owned_run(db, user, run_id), page, page_size, request.url.path.endswith('/model-calls'))
+
+
+def _trace_target(run_id: str, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+    return monitoring.trace_target(db, _owned_run(db, user, run_id))
 
 
 @router.get('/runs/{run_id}/trace')
-def personal_trace(run_id: str, cursor: str | None = Query(None, max_length=512),
-                   user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
-    return trace_detail(_owned_run(db, user, run_id), cursor)
+async def personal_trace(ids=Depends(_trace_target), cursor: str | None = Query(None, max_length=512)):
+    return await monitoring.fetch_trace(ids, cursor)
 
 
 @router.get('/runs/{run_id}')
