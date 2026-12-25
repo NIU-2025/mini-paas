@@ -286,3 +286,26 @@ def ensure_same_pod(core, pod):
     current = kube.read_pod(core, pod.metadata.namespace, pod.metadata.name)
     if current.metadata.uid != pod.metadata.uid or current.metadata.resource_version != pod.metadata.resource_version:
         raise LookupError('pod changed')
+
+
+def verify_abnormal(row, pod, core):
+    uid, namespace, name = pod.metadata.uid, pod.metadata.namespace, pod.metadata.name
+    if row['category'] != 'platform' or row['state'] != 'abnormal':
+        raise ValueError('仅可删除当前异常的平台服务 Pod，请刷新')
+    current = kube.read_pod(core, namespace, name)
+    if (current.metadata.uid != uid or current.metadata.resource_version != pod.metadata.resource_version or
+        classify_status(current)[0] != 'abnormal' or
+        _controller(current.metadata) != _controller(pod.metadata)):
+        raise ValueError('Pod 状态或归属已变化，请刷新')
+
+
+def single_request_core():
+    make_instance_clients()
+    config = client.Configuration.get_default_copy()
+    config.retries = False
+    return client.CoreV1Api(client.ApiClient(config))
+
+
+def delete_current_pod(core, namespace, name, uid, version):
+    core.delete_namespaced_pod(name, namespace, body=client.V1DeleteOptions(
+        preconditions=client.V1Preconditions(uid=uid, resource_version=version)), _request_timeout=TIMEOUT)

@@ -21,7 +21,7 @@ OUTCOME = {'succeeded': '全部完成', 'partial': '部分完成', 'failed': '�
            'cancelled': '已取消，已提交的操作不会回滚，仍由系统协调'}
 
 
-def propose(user_id, conversation_id, run_id, arguments, observations):
+def propose(user_id, conversation_id, run_id, arguments, observations, *, call_id=None):
     """Only accept targets in successful reads actually returned to this turn's model."""
     try:
         request = OperationPlanInput.model_validate(arguments)
@@ -64,6 +64,15 @@ def propose(user_id, conversation_id, run_id, arguments, observations):
         db.add(Plan(id=plan_id, user_id=user_id, run_id=run_id, total_items=len(items), status='planning'))
         db.flush()
         db.add_all(items)
+        if call_id:
+            from app.agent.tools.audit import attempt_key
+            updated = db.execute(update(AgentToolExecution).where(
+                AgentToolExecution.attempt_key==attempt_key(run_id,call_id),
+                AgentToolExecution.tool_name=='plan_instance_operations',
+                AgentToolExecution.execution_status=='started').values(
+                execution_status='succeeded',finished_at=utcnow(),result_summary='计划已生成，等待逐项审批'))
+            if updated.rowcount!=1:
+                raise OperationConflict('plan attempt changed')
         db.commit()
     return {'ok': True, 'plan_id': plan_id}
 

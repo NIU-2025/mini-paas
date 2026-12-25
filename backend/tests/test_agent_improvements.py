@@ -35,6 +35,8 @@ class UserCountTests(unittest.TestCase):
         for query in ['目前平台有几个用户？', '平台当前用户总数是多少？', '有多少个已注册用户？']:
             self.assertTrue(platform_user_question(query))
         self.assertFalse(platform_user_question('列出平台用户'))
+        self.assertFalse(platform_user_question('平台现在有几个异常 Pod？'))
+        self.assertFalse(platform_user_question('平台控制器总数是多少？'))
 
 
 class TitleTests(unittest.TestCase):

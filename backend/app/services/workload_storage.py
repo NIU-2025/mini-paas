@@ -263,3 +263,22 @@ def scan(namespace, name, uid):
         _slots.release()
         with _lock:
             _active.discard(key)
+
+
+def associate_owners(db, claims, volumes):
+    from sqlalchemy import select
+    from app.models import Instance, User
+    mapping = {(user.namespace_name, instance.pvc_name):(instance,user) for instance,user in db.execute(
+        select(Instance,User).join(User,Instance.user_id == User.id)).all() if user.namespace_name and instance.pvc_name}
+    for claim in claims:
+        match = mapping.get((claim['namespace'],claim['name']))
+        labels = claim.pop('_ownership_labels', {})
+        if match and all(labels.get(key) == value for key,value in {
+            'app.kubernetes.io/managed-by':'mini-paas','mini-paas.io/managed-by':'mini-paas',
+            'mini-paas.io/user-id':str(match[1].id),'mini-paas.io/instance-id':str(match[0].id)}.items()):
+            claim.update(instance_id=match[0].id, instance_name=match[0].name, owner_id=match[1].id, owner_name=match[1].username)
+    by_claim = {(c['namespace'],c['name']):c for c in claims if c['bound_verified']}
+    for volume in volumes:
+        claim = by_claim.get((volume['claim_namespace'],volume['claim_name']))
+        if claim and claim['pv_name']==volume['name']:
+            volume.update({key:claim[key] for key in ('instance_id','instance_name','owner_id','owner_name') if key in claim})

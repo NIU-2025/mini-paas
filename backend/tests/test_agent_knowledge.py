@@ -236,12 +236,13 @@ class KnowledgeChat(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('[K1]', text)
 
     def test_routes(self):
-        for question in ('什么是 Docker', 'Kubernetes 的原理', '解释 LangChain', 'RAG 是什么'):
+        for question in ('什么是 Docker', 'Kubernetes 的原理', '解释 LangChain', 'RAG 是什么', '什么是 CronJob'):
             self.assertEqual(question_kind(question), 'technical')
         for question in ('提取附件里的地址', '请总结《面试题》', '知识库里有哪些文章', '按上传的文档解释 Pod 状态'):
             self.assertEqual(question_kind(question), 'document')
         for question in ('当前 Pod 状态', '查看我的配额', '重启 nginx 实例', '集群内存', '查看 Prometheus 采集目标',
-                         '现在 Kubernetes 集群状态如何', '我的 Docker 实例状态是什么'):
+                         '现在 Kubernetes 集群状态如何', '我的 Docker 实例状态是什么',
+                         '暂停每天的知识库快照', '为什么后端启动失败', '最新后端镜像'):
             self.assertEqual(question_kind(question), 'live')
         self.assertIsNone(question_kind('你好'))
         self.assertIsNone(question_kind('上周的 CPU 使用率周报'))

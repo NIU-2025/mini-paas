@@ -120,10 +120,11 @@ def main(argv):
     if len(argv) != 2 or argv[1] not in ('reconcile-instances', 'recover-agent-runs'):
         return 2
     command = argv[1]
-    names = ('mysql', 'kubernetes') if command == 'reconcile-instances' else ('mysql', 'postgres')
+    # Committed platform intents can be observed before the checkpoint pool opens.
+    names = ('mysql', 'kubernetes') if command == 'reconcile-instances' else ('mysql',)
     if not wait_for(names):
         return 1
-    print('所有依赖已就绪，开始执行' + ('实例对账' if command == 'reconcile-instances' else 'Agent 恢复'), flush=True)
+    print('基础依赖已就绪，开始执行' + ('实例对账' if command == 'reconcile-instances' else 'Agent 恢复'), flush=True)
     from app.cli import main as cli_main
     return cli_main([command])
 

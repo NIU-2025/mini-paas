@@ -67,7 +67,7 @@ def visible_text(content):
 
 def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: int, check_cancel=None, on_token=None,
                 parallel_limit=3, budget_results=None, write_tools=(), prepare_operation=None, execute_approved=None, checkpointer=None,
-                final_knowledge=None, plan_knowledge=None):
+                final_knowledge=None, plan_knowledge=None, audit_rejection=None):
     async def call_model(state: AgentState):
         if check_cancel:
             await check_cancel()
@@ -81,6 +81,13 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
         if combined is None:
             raise RuntimeError('model returned an empty stream')
         message = message_chunk_to_message(combined)
+        from app.agent.tools.audit import call_id
+        for call in message.tool_calls:
+            call['id'] = call_id(call.get('id'))
+        if audit_rejection:
+            for call in message.invalid_tool_calls:
+                await audit_rejection({'name':call.get('name') or 'unknown',
+                                       'id':call_id(call.get('id'))}, 'INVALID_ARGUMENTS')
         return {'messages': [message], 'iterations': state.get('iterations', 0) + 1}
 
     def route(state: AgentState):
@@ -108,6 +115,8 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
         responses = iter(results)
         for call in calls:
             if call['name'] in write_tools:
+                if audit_rejection:
+                    await audit_rejection(call,'WRITE_DEFERRED')
                 result = {'ok': False, 'status': 'deferred', 'error': {'code': 'WRITE_DEFERRED',
                     'message': '未产生写操作，请依据本轮只读结果，单独重新提交完整操作计划。'}}
             else:
@@ -150,14 +159,20 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
 
     async def limit(state: AgentState):
         calls = state['messages'][-1].tool_calls
+        if audit_rejection:
+            for call in calls:
+                await audit_rejection(call,'LIMIT')
         results = [ToolMessage(content='已达到工具调用或迭代上限', tool_call_id=call['id']) for call in calls]
         return {'messages': [*results, AIMessage(content='本次查询已达到执行上限，请缩小问题范围后重试。')],
                 'limit_reached': True}
 
     async def reject_mixed(state: AgentState):
         calls = state['messages'][-1].tool_calls
-        results = [ToolMessage(content='未产生写操作。请将实例操作合并到同一个计划，镜像构建需单独申请。', tool_call_id=call['id']) for call in calls]
-        return {'messages': [*results, AIMessage(content='未提交写操作，请确认审批服务可用，实例操作需合并为一个计划，镜像构建单独申请。')]}
+        if audit_rejection:
+            for call in calls:
+                await audit_rejection(call,'WRITE_UNAVAILABLE')
+        results = [ToolMessage(content='未产生写操作。请将实例操作合并到同一个计划，镜像构建和平台操作需逐项单独申请。', tool_call_id=call['id']) for call in calls]
+        return {'messages': [*results, AIMessage(content='未提交写操作，请确认审批服务可用，实例操作需合并为一个计划，镜像构建和平台操作逐项单独申请。')]}
 
     async def prepare_write(state: AgentState):
         call = state['messages'][-1].tool_calls[0]

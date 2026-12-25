@@ -13,7 +13,7 @@ _DOCUMENT = re.compile(
 _TECH = re.compile(
     r'docker|kubernetes|k8s|langchain|langgraph|(?<![a-z])rag(?![a-z])|prometheus|grafana|qdrant|redis|nginx'
     r'|mysql|postgresql|linux|python|java|fastapi|embedding|llm|向量|大模型|检索增强|容器|pod|helm|kubectl'
-    r'|deployment|statefulset|微服务|数据库|算法|编程|机器学习|深度学习|负载均衡|网络协议|接口设计'
+    r'|deployment|statefulset|cronjob|微服务|数据库|算法|编程|机器学习|深度学习|负载均衡|网络协议|接口设计'
     r'|向量检索|人工智能|分布式|缓存|消息队列|中间件|前端|后端|操作系统|tcp|http|grpc|git|golang|rust|sql|vue|react', re.I)
 _RESOURCE = re.compile(
     r'集群|节点|实例|容器|工作空间|命名空间|配额|内存|磁盘|镜像|资源|pod|cpu|k8s|kubernetes|prometheus|namespace', re.I)
@@ -28,16 +28,19 @@ _CURRENT = re.compile(r'当前|现在|实时|我的|我们|最近|过去|今天|
 
 def platform_user_question(question):
     return bool(re.search(r'(?:用户总数|用户数量|注册用户数|用户人数)|'
-                          r'(?:平台|系统|注册).{0,24}(?:多少|几个|数量|总数|人数).{0,12}(?:用户|人|个)?|'
+                          r'(?:平台|系统|注册).{0,24}(?:用户.{0,8}(?:多少|几个|数量|总数)|人数|(?:多少|几个).{0,8}(?:用户|人))|'
                           r'(?:多少|几个).{0,12}(?:用户|注册)', question, re.I))
 
 
 def question_kind(question):
     """Route the current turn only. Platform commands and live observations keep their own tools."""
+    from app.agent.tools.selection import platform_question
     if platform_user_question(question):
         return 'live'
-    if _DOCUMENT.search(question):
+    if _DOCUMENT.search(question) and not re.search(r'知识库.{0,8}(?:快照|定时任务|迁移状态|控制器)', question):
         return 'document'
+    if platform_question(question):
+        return 'live'
     if re.search(r'周报|月报|上周|上个月|快照', question):
         return None
     if _RESOURCE.search(question):

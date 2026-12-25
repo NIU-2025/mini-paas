@@ -1,4 +1,5 @@
 """Allowlisted platform controller access and optimistic, minimal JSON patches."""
+from datetime import datetime, timezone
 import copy
 import json
 import yaml
@@ -49,7 +50,7 @@ def permitted(db, kind, namespace, name, *, obj=None, parents=None, namespace_ch
         if obj is not None and parents is not None:
             ref = next((r for r in (obj.metadata.owner_references or []) if r.controller and r.kind == 'CronJob'), None)
             return bool(ref and ('CronJob',ref.name) in allowed and ref.uid and parents.get(ref.name) == ref.uid)
-        batch = client.BatchV1Api()
+        batch, _ = api('Job')
         job = batch.read_namespaced_job(name, namespace, _request_timeout=TIMEOUT)
         ref = next((r for r in (job.metadata.owner_references or []) if r.controller and r.kind == 'CronJob'), None)
         if not ref or ('CronJob', ref.name) not in allowed: return False
@@ -60,7 +61,12 @@ def permitted(db, kind, namespace, name, *, obj=None, parents=None, namespace_ch
 
 def api(kind):
     _, cls, resource = KINDS[kind]
-    obj = cls()
+    # Standalone recovery workers may not have created any clients yet.
+    from app.services.namespace_service import make_clients
+    make_clients()
+    config = client.Configuration.get_default_copy()
+    config.retries = False
+    obj = cls(client.ApiClient(config))
     return obj, resource
 
 
@@ -235,8 +241,83 @@ def prepare(obj, kind, namespace, name, uid, version, text, baseline=None):
     return patch, [op['path'] for op in ops]
 
 
-def patch_controller(kind, namespace, name, patch, dry_run):
+def patch_controller(kind, namespace, name, patch, dry_run, *, raw=False):
     obj, resource = api(kind)
     return getattr(obj, 'patch_namespaced_' + resource)(name, namespace, patch,
-        dry_run='All' if dry_run else None, field_validation='Strict',
+        _preload_content=not raw, dry_run='All' if dry_run else None, field_validation='Strict',
         _content_type='application/json-patch+json', _request_timeout=TIMEOUT)
+
+
+def controller_row(obj, kind):
+    status = obj.status
+    conditions = getattr(status, 'conditions', None) or []
+    failed = any(c.status == 'True' and c.type in ('ReplicaFailure','Failed') or c.type == 'Progressing' and c.status == 'False' for c in conditions)
+    desired = getattr(obj.spec, 'replicas', None)
+    ready = getattr(status, 'ready_replicas', None)
+    observed = getattr(status, 'observed_generation', None)
+    if failed: progress = 'failed'
+    elif kind == 'Job': progress = 'completed' if terminal(obj) else 'updating'
+    elif kind == 'CronJob': progress = 'submitted'
+    elif observed is None or obj.metadata.generation is None or desired is None or (desired and ready is None): progress = 'unknown'
+    elif observed >= obj.metadata.generation and (desired or 0) == (ready or 0) and (getattr(status, 'updated_replicas', None) or 0) == (desired or 0): progress = 'completed'
+    else: progress = 'updating'
+    return {'kind':kind, 'name':obj.metadata.name, 'namespace':obj.metadata.namespace, 'uid':obj.metadata.uid,
+            'resource_version':obj.metadata.resource_version, 'created_at':obj.metadata.creation_timestamp,
+            'generation':obj.metadata.generation, 'observed_generation':getattr(status, 'observed_generation', None),
+            'desired':getattr(obj.spec, 'replicas', None), 'ready':getattr(status, 'ready_replicas', None),
+            'succeeded':getattr(status, 'succeeded', None), 'failed':getattr(status, 'failed', None),
+            'last_schedule_time':getattr(status, 'last_schedule_time', None),
+            'schedule':getattr(obj.spec,'schedule',None), 'time_zone':getattr(obj.spec,'time_zone',None),
+            'suspend':getattr(obj.spec,'suspend',None), 'active':len(getattr(status,'active',None) or []) if kind=='CronJob' else None,
+            'failed_at':next((c.last_transition_time for c in conditions if c.type=='Failed' and c.status=='True'),None),
+            'read_only':kind=='Job', 'terminal':kind == 'Job' and terminal(obj), 'strategy':getattr(getattr(obj.spec, 'update_strategy', None), 'type', None), 'progress':progress}
+
+
+def inventory(db, keyword='', namespace='', kind='', page=1, page_size=20):
+    rows, unavailable, attempted = [], [], 0
+    namespaces = [s.strip() for s in settings.workload_platform_namespaces.split(',') if s.strip()]
+    for ns in namespaces:
+        if namespace and namespace.lower() not in ns.lower(): continue
+        if db.scalar(select(User.id).where(User.namespace_name == ns).limit(1)) is not None: continue
+        parents = None
+        for resource_kind in KINDS:
+            if kind and kind != resource_kind: continue
+            attempted += 1
+            try:
+                provider, resource = api(resource_kind)
+                method = getattr(provider, 'list_namespaced_' + resource)
+                objects = _all(lambda **kw: method(ns, **kw))
+                if resource_kind == 'CronJob': parents = {o.metadata.name:o.metadata.uid for o in objects}
+                if resource_kind == 'Job' and parents is None:
+                    cron_api, _ = api('CronJob')
+                    parents = {o.metadata.name:o.metadata.uid for o in _all(lambda **kw: cron_api.list_namespaced_cron_job(ns, **kw))}
+                for obj in objects:
+                    if keyword.lower() in obj.metadata.name.lower() and permitted(db, resource_kind, ns, obj.metadata.name, obj=obj, parents=parents, namespace_checked=True):
+                        rows.append(controller_row(obj, resource_kind))
+            except Exception: unavailable.append(f'{ns}/{resource_kind}')
+    if attempted and len(unavailable) == attempted:
+        raise ConnectionError('控制器数据暂不可用，请检查 Kubernetes 连接及权限')
+    rows.sort(key=lambda x:(x['namespace'], x['kind'], x['name']))
+    return {'items':rows[(page-1)*page_size:page*page_size], 'total':len(rows), 'unavailable':unavailable,
+            'collected_at':datetime.now(timezone.utc)}
+
+
+def related_pods(obj, kind):
+    from app.services.workload_monitor import _controller, make_instance_clients
+    ns = obj.metadata.namespace
+    if not obj.metadata.uid:
+        raise ValueError('missing uid')
+    core, apps = make_instance_clients()
+    parents = {(kind, obj.metadata.name, obj.metadata.uid)}
+
+    def belongs(item):
+        ref = _controller(item.metadata)
+        return bool(item.metadata.namespace == ns and ref and ref.uid and
+                    (ref.kind, ref.name, ref.uid) in parents)
+
+    if kind in ('Deployment', 'CronJob'):
+        child, method = (('ReplicaSet', apps.list_namespaced_replica_set) if kind == 'Deployment'
+                         else ('Job', client.BatchV1Api().list_namespaced_job))
+        children = _all(lambda **kw: method(ns, **kw))
+        parents = {(child, c.metadata.name, c.metadata.uid) for c in children if belongs(c)}
+    return [p for p in _all(lambda **kw: core.list_namespaced_pod(ns, **kw)) if belongs(p)]

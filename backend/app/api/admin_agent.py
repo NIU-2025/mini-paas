@@ -1,7 +1,9 @@
 from datetime import datetime, timedelta, timezone
 from math import ceil
+from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import case, func, select
+from app.services.monitoring.log_sanitizer import redact
 from sqlalchemy.orm import Session
 from app.api.auth_dependencies import require_admin
 from app.agent.tools.platform import build_registry
@@ -18,8 +20,15 @@ router = APIRouter(prefix='/admin/agent')
 
 @router.get('/operation-audits')
 def operation_audits(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
-                     user_id: int | None = Query(None, gt=0), action: str | None = Query(None, max_length=16),
+                     user_id: int | None = Query(None, gt=0), action: str | None = Query(None, max_length=48),
                      status: str | None = Query(None, max_length=24),
+                     source: str | None = Query(None, max_length=16),
+                     resource_type: str | None = Query(None, max_length=32),
+                     namespace: str | None = Query(None, max_length=128),
+                     resource_name: str | None = Query(None, max_length=253),
+                     approval_status: str | None = Query(None, max_length=20),
+                     operation_id: str | None = Query(None, max_length=36),
+                     days: int | None = Query(None,ge=1,le=90),
                      admin: User = Depends(require_admin), db: Session = Depends(get_db)):
     conditions = []
     if user_id is not None:
@@ -28,6 +37,18 @@ def operation_audits(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1
         conditions.append(OperationAudit.action_type == action)
     if status:
         conditions.append(OperationAudit.execution_status == status)
+    if source:
+        conditions.append(OperationAudit.source == source)
+    if resource_type:
+        conditions.append(OperationAudit.resource_type == resource_type)
+    if namespace:
+        conditions.append(OperationAudit.namespace_snapshot == namespace)
+    for value,column in ((resource_name,OperationAudit.resource_name),(approval_status,OperationAudit.approval_status),
+                         (operation_id,OperationAudit.operation_id)):
+        if value:
+            conditions.append(column==value)
+    if days:
+        conditions.append(OperationAudit.created_at>=_period(days))
     query = select(OperationAudit).where(*conditions)
     total = db.scalar(select(func.count()).select_from(OperationAudit).where(*conditions)) or 0
     rows = db.scalars(query.order_by(OperationAudit.created_at.desc(), OperationAudit.id.desc())
@@ -42,7 +63,11 @@ def operation_audit_detail(operation_id: str, admin: User = Depends(require_admi
     operation = db.scalars(select(OperationAudit).where(OperationAudit.operation_id == operation_id)).first()
     if operation is None:
         raise HTTPException(status_code=404, detail='操作不存在')
-    return {**operation_info(operation), 'actor_user_id': operation.actor_user_id,
+    from app.services.platform_operations import refresh_observation
+    refresh_observation(db, operation)
+    calls = db.execute(select(AgentToolExecution.id,AgentToolExecution.tool_name,AgentToolExecution.execution_status)
+                       .where(AgentToolExecution.operation_id==operation_id)).mappings().all()
+    return {**operation_info(operation), 'calls':[dict(call) for call in calls], 'actor_user_id': operation.actor_user_id,
             'actor_name': operation.actor_name_snapshot}
 
 
@@ -102,27 +127,87 @@ def run_trace(run_id: str, cursor: str | None = Query(None, max_length=512),
     return trace_detail(run, cursor)
 
 
+def _filters(scope,days,user_id,tool_name,status,authorization_status,operation_id):
+    conditions = [] if scope == 'all' else [AgentToolExecution.created_at >= _period(days)]
+    for value, column in ((user_id, AgentToolExecution.user_id), (tool_name, AgentToolExecution.tool_name),
+                          (status, AgentToolExecution.execution_status),(operation_id,AgentToolExecution.operation_id),
+                          (authorization_status, AgentToolExecution.authorization_status)):
+        if value is not None and value != '':
+            conditions.append(column == value)
+    return conditions
+
+
+def _arguments(row):
+    from app.schemas.platform_action import WRITES
+    if not isinstance(row.arguments,dict):
+        return {}
+    if row.tool_name in WRITES:
+        try:
+            return WRITES[row.tool_name][1].model_validate(row.arguments).model_dump(exclude_none=True)
+        except ValueError:
+            return {}
+    import re
+    keys = {'instance_id','user_id','tail_lines','limit','namespace','kind','name','uid','container',
+            'pod_name','source','hours','page','previous','operation_id'}
+    if row.tool_name=='plan_instance_operations':
+        return {'actions':[a for a in (row.arguments.get('actions') or [])[:5] if a in ('create','start','stop','restart','delete')]}
+    return {k:v for k,v in row.arguments.items() if k in keys and (type(v) in (int,bool) or
+        isinstance(v,str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,253}',v) and not v.startswith('sk-'))}
+
+
 @router.get('/tool-executions')
 def tool_executions(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
                     user_id: int | None = Query(None, gt=0), tool_name: str | None = Query(None, max_length=100),
                     status: str | None = Query(None, max_length=20), days: int = Query(7, ge=1, le=90),
+                    scope: Literal['period', 'all'] = Query('period'),
+                    authorization_status: str | None = Query(None, max_length=20),
+                    operation_id: str | None = Query(None, max_length=36),
                     admin: User = Depends(require_admin), db: Session = Depends(get_db)):
-    conditions = [AgentToolExecution.created_at >= _period(days)]
-    if user_id is not None:
-        conditions.append(AgentToolExecution.user_id == user_id)
-    if tool_name:
-        conditions.append(AgentToolExecution.tool_name == tool_name)
-    if status:
-        conditions.append(AgentToolExecution.execution_status == status)
+    conditions = _filters(scope,days,user_id,tool_name,status,authorization_status,operation_id)
     query = select(AgentToolExecution).where(*conditions)
     total = db.scalar(select(func.count()).select_from(AgentToolExecution).where(*conditions)) or 0
-    rows = db.scalars(query.order_by(AgentToolExecution.created_at.desc())
+    rows = db.scalars(query.order_by(AgentToolExecution.created_at.desc(), AgentToolExecution.id.desc())
                       .offset((page - 1) * page_size).limit(page_size)).all()
-    return {'items': [{'id': row.id, 'run_id': row.run_id, 'user_id': row.user_id, 'tool_name': row.tool_name,
-        'arguments': row.arguments, 'authorization_status': row.authorization_status,
-        'execution_status': row.execution_status, 'result_summary': row.result_summary,
+    usernames = dict(db.execute(select(User.id,User.username).where(User.id.in_({r.user_id for r in rows}))).all()) if rows else {}
+    return {'items': [{'id': row.id, 'run_id': row.run_id, 'user_id': row.user_id, 'tool_name': row.tool_name, 'username': usernames.get(row.user_id),
+        'arguments': _arguments(row), 'authorization_status': row.authorization_status,
+        'operation_id': row.operation_id, 'risk_level': row.risk_level,
+        'execution_status': row.execution_status, 'result_summary': redact(row.result_summary, 300) if row.result_summary else None,
         'error_code': row.error_code, 'duration_ms': row.duration_ms, 'created_at': row.created_at} for row in rows],
         'page': page, 'page_size': page_size, 'total': total}
+
+
+@router.get('/tool-statistics')
+def tool_statistics(days: int = Query(7, ge=1, le=90), scope: Literal['period', 'all'] = Query('period'),
+                    user_id: int | None = Query(None, gt=0), tool_name: str | None = Query(None, max_length=100),
+                    status: str | None = Query(None, max_length=20),
+                    authorization_status: str | None = Query(None, max_length=20),
+                    operation_id: str | None = Query(None, max_length=36),
+                    admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """Aggregate retained audit rows; counts are attempts, not business completions."""
+    conditions = _filters(scope,days,user_id,tool_name,status,authorization_status,operation_id)
+    query = (select(AgentToolExecution.tool_name, AgentToolExecution.execution_status,
+                    AgentToolExecution.authorization_status, func.count(AgentToolExecution.id),
+                    func.max(AgentToolExecution.created_at)).where(*conditions)
+             .group_by(AgentToolExecution.tool_name, AgentToolExecution.execution_status,
+                       AgentToolExecution.authorization_status))
+    grouped = {}
+    for name, execution, authorization, count, last in db.execute(query).all():
+        item = grouped.setdefault(name, {'tool_name': name, 'calls': 0, 'denied': 0,
+            'succeeded': 0, 'failed': 0, 'pending': 0, 'cancelled': 0, 'other': 0, 'last_called_at': None})
+        item['calls'] += count
+        if authorization == 'denied': item['denied'] += count
+        if execution in ('succeeded', 'success'): bucket = 'succeeded'
+        elif execution in ('failed', 'timed_out', 'denied', 'error', 'blocked', 'timeout'): bucket = 'failed'
+        elif execution in ('started', 'pending', 'awaiting_approval', 'executing', 'accepted', 'running','waiting_external','approved','preparing'): bucket = 'pending'
+        elif execution in ('cancelled', 'rejected', 'expired'): bucket = 'cancelled'
+        else: bucket = 'other'
+        item[bucket] += count
+        if last and (item['last_called_at'] is None or last > item['last_called_at']): item['last_called_at'] = last
+    items = sorted(grouped.values(), key=lambda item: (-item['calls'], item['tool_name']))
+    totals = {key: sum(item[key] for item in items) for key in ('calls', 'denied', 'succeeded', 'failed', 'pending', 'cancelled', 'other')}
+    return {'range': {'scope': scope, 'days': days if scope == 'period' else None},
+            'as_of': datetime.now(timezone.utc), 'totals': totals, 'items': items}
 
 
 @router.get('/tools')
@@ -133,13 +218,11 @@ def tools(request: Request, admin: User = Depends(require_admin)):
     catalog = build_registry(enable_writes=True, catalog=True)
     result = []
     for tool in catalog.all_tools():
-        if tool.internal:
-            continue
         actual = runtime.get(tool.name)
         available = bool(actual and actual.enabled)
         reason = ''
         if not available:
-            if tool.resource_scope == 'platform' and not settings.image_build_enabled:
+            if tool.name in ('list_image_build_capabilities', 'get_image_build_status', 'get_image_build_logs', 'prepare_image_build') and not settings.image_build_enabled:
                 reason = '镜像构建功能未启用'
             elif tool.resource_scope == 'knowledge':
                 reason = '知识库或报告功能未启用，或配置不完整'
@@ -150,5 +233,10 @@ def tools(request: Request, admin: User = Depends(require_admin)):
         result.append({'name': tool.name, 'description': tool.description,
                        'allowed_roles': sorted(tool.allowed_roles), 'resource_scope': tool.resource_scope,
                        'risk_level': tool.risk_level, 'enabled': available, 'reason': reason,
+                       'internal': tool.internal, 'requires_approval': tool.requires_approval,
+                       'input_schema': (tool.admin_input_schema or tool.input_schema).model_json_schema(),
+                       'dependencies': (['checkpoint'] if tool.requires_approval else []) +
+                           (['image_build'] if tool.resource_scope=='platform' else []) +
+                           (['knowledge'] if tool.resource_scope=='knowledge' else []),
                        'checkpoint_status': status, 'state_scope': 'process'})
     return result

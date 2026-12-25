@@ -9,7 +9,7 @@ spec:
     metadata:
       labels: {app: backend}
     spec:
-      nodeSelector: {kubernetes.io/hostname: k8s-worker1}
+      nodeSelector: {kubernetes.io/hostname: k8s-worker2}
       securityContext: {fsGroup: 1000}
       serviceAccountName: mini-paas-backend
       imagePullSecrets: [{name: registry-credentials}]

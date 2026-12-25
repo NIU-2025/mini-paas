@@ -52,7 +52,7 @@ test('role-specific requests, server pagination and out-of-bounds refresh', asyn
   assert.deepEqual(calls.slice(3), [['/admin/agent/runs', { page: 2, page_size: 10 }], ['/admin/agent/runs/abc/trace', {}]])
 })
 
-test('shared monitoring template shows audit sections and username only to administrators', async () => {
+test('shared monitoring keeps username admin-only and delegates audits to tool management', async () => {
   const source = readFileSync(new URL('../src/views/admin/AgentMonitoringView.vue', import.meta.url), 'utf8')
   const template = parse(source).descriptor.template.content
   for (const admin of [true, false]) {
@@ -74,7 +74,8 @@ test('shared monitoring template shows audit sections and username only to admin
     }
     const html = await renderToString(app)
     for (const text of ['最近运行', '总 Token', '成本', '链路详情']) assert.ok(html.includes(text))
-    for (const text of ['请求数', '用户名', '业务操作审计', '工具审计', '工具状态']) assert.equal(html.includes(text), admin)
+    for (const text of ['请求数', '用户名']) assert.equal(html.includes(text), admin)
+    for (const text of ['业务操作审计', '工具审计', '工具状态']) assert.equal(html.includes(text), false)
   }
 })
 
@@ -103,9 +104,9 @@ test('tool catalog accepts an array and distinguishes request failure', async ()
   assert.deepEqual(await loadToolCatalog(async () => tools), tools)
   await assert.rejects(loadToolCatalog(async () => { throw new Error('unavailable') }))
   await assert.rejects(loadToolCatalog(async () => ({ items: tools })))
-  const view = readFileSync(new URL('../src/views/admin/AgentMonitoringView.vue', import.meta.url), 'utf8')
-  assert.match(view, /v-if="toolsError"/)
-  assert.match(view, /v-loading="toolsLoading"/)
+  const view = readFileSync(new URL('../src/views/admin/ToolManagementView.vue', import.meta.url), 'utf8')
+  assert.match(view, /v-if="error"/)
+  assert.match(view, /v-loading="busy"/)
   assert.match(view, /row.enabled/)
 })
 
@@ -120,11 +121,11 @@ test('status tones and risk filters drive the new table tags', () => {
 
 test('monitoring tables paginate at ten rows and dialogs open centered', () => {
   const view = readFileSync(new URL('../src/views/admin/AgentMonitoringView.vue', import.meta.url), 'utf8')
-  assert.match(view, /page_size: runPageSize/)
-  assert.match(view, /v-model:current-page="toolPage"/)
-  assert.match(view, /v-model:current-page="operationFilters\.page"/)
-  assert.match(view, /v-model:current-page="filters\.page"/)
-  assert.match(view, /toolFilters\.risk/)
+  const toolsView = readFileSync(new URL('../src/views/admin/ToolManagementView.vue', import.meta.url), 'utf8')
+  assert.match(view, /loadRunPage\(api.runs, page\)/)
+  assert.match(toolsView, /v-model:current-page="toolPage"/)
+  assert.match(toolsView, /v-model:current-page="operationFilters\.page"/)
+  assert.match(toolsView, /v-model:current-page="filters\.page"/)
   assert.match(view, /align-center append-to-body title="链路详情"/)
   const theme = readFileSync(new URL('../src/styles/theme.css', import.meta.url), 'utf8')
   assert.match(theme, /\.el-overlay-dialog \{ display: flex; align-items: center; justify-content: center; \}/)
@@ -135,4 +136,13 @@ test('monitoring tables paginate at ten rows and dialogs open centered', () => {
 test('admin audit endpoints expose a total for real pagination', () => {
   const source = readFileSync(new URL('../../backend/app/api/admin_agent.py', import.meta.url), 'utf8')
   assert.equal((source.match(/'total': total/g) || []).length, 2)
+})
+
+test('approval and observation are distinct and polling backs off before stopping', async () => {
+  const { statusLabel, statusRetryDelay, attemptLabel } = await import('../src/utils/platformOperation.js')
+  assert.equal(statusLabel('accepted'), '已受理')
+  assert.equal(statusLabel('completed'), '已核验完成')
+  assert.equal(attemptLabel({ execution_status: 'unknown', operation_id: 'op-1' }), '待核验')
+  assert.deepEqual([0, 1, 2, 7, 8].map(n => statusRetryDelay(n)), [3000, 6000, 12000, 60000, null])
+  assert.equal(statusRetryDelay(1, 4000), 8000)
 })
