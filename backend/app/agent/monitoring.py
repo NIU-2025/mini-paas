@@ -169,7 +169,12 @@ def local_detail(db, run, page, page_size, calls=False):
         items = [_row(r, run) for r in db.scalars(query.offset(offset).limit(page_size))]
     else:
         items = [_row(r, run) for r in db.scalars(query)]
-        by_tool = {s['tool_call_id']: s for s in items if s['tool_call_id']}
+        init = next((s for s in items if s['stage_code'] == 'trace_init'), None)
+        if init and run.started_at and init['started_at'] >= run.started_at:
+            items.append(dict(id='start-' + run.id, stage_code='run_start', step_kind='stage',
+                              started_at=run.started_at, finished_at=init['started_at'], status='succeeded',
+                              duration_ms=round((init['started_at'] - run.started_at).total_seconds() * 1000)))
+        by_tool = {s['tool_call_id']: s for s in items if s.get('tool_call_id')}
         for tool in db.scalars(select(Tool).where(Tool.run_id == run.id, Tool.user_id == run.user_id)):
             step = by_tool.get(tool.tool_call_id)
             if step is None:

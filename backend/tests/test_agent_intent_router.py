@@ -175,7 +175,7 @@ class IntentRouting(unittest.IsolatedAsyncioTestCase):
         async def hang(messages):
             await asyncio.sleep(1)
         self.router.side_effect = hang
-        with patch.object(intent_router, 'ROUTE_TIMEOUT', 0.01), self.assertLogs(intent_router.log):
+        with patch.object(settings, 'agent_intent_timeout_seconds', 0.01), self.assertLogs(intent_router.log):
             result = await self.run_turn('你好', [], role='user', approval=False)
         self.assertEqual(result, ['readonly', 'monitoring', 'knowledge'])
         self.assertIsNone(self.finish.call_args.args[6])

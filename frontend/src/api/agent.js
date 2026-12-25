@@ -18,14 +18,16 @@ export const decideOperation = (id, decision) => api.post(`/agent/operations/${i
 export const operationAudits = params => api.get('/agent/operation-audits', { params }).then(r => r.data)
 export const adminOperationAudits = params => api.get('/admin/agent/operation-audits', { params }).then(r => r.data)
 export const adminOperationAudit = id => api.get(`/admin/agent/operation-audits/${encodeURIComponent(id)}`).then(r => r.data)
-export const agentMetrics = () => api.get('/admin/agent/metrics').then(r => r.data)
-export const agentRuns = params => api.get('/admin/agent/runs', { params }).then(r => r.data)
-export const agentTrace = (id, cursor) => api.get(`/admin/agent/runs/${id}/trace`, { params: cursor ? { cursor } : {} }).then(r => r.data)
-export const personalRuns = params => api.get('/agent/runs', { params }).then(r => r.data)
-export const personalTrace = (id, cursor) => api.get(`/agent/runs/${id}/trace`, { params: cursor ? { cursor } : {} }).then(r => r.data)
-export const monitoringApi = admin => admin
-  ? { runs: agentRuns, trace: agentTrace }
-  : { runs: personalRuns, trace: personalTrace }
+export function monitoringApi(admin) {
+  const prefix = admin ? '/admin/agent' : '/agent'
+  const get = (path, params, signal, timeout) => api.get(prefix + path, { params, signal, ...(timeout ? { timeout } : {}) }).then(r => r.data)
+  return {
+    metrics: params => get('/metrics', params),
+    runs: params => get('/runs', params),
+    detail: (id, type, page, signal) => get(`/runs/${encodeURIComponent(id)}/${type}`, { page, page_size: 100 }, signal),
+    trace: (id, cursor, signal) => get(`/runs/${encodeURIComponent(id)}/trace`, cursor ? { cursor } : {}, signal, 70000),
+  }
+}
 export const agentTools = () => api.get('/admin/agent/tools').then(r => r.data)
 export const agentExecutions = params => api.get('/admin/agent/tool-executions', { params }).then(r => r.data)
 export const agentToolStatistics = params => api.get('/admin/agent/tool-statistics', { params }).then(r => r.data)

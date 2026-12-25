@@ -1,9 +1,22 @@
 const traceNames = {
   agent_run: '助手执行流程',
+  run_start: '任务创建与调度', trace_init: '初始化 Langfuse 链路', trace_save: '保存链路编号',
+  tool_registry: '检查权限与可用工具', model_config: '读取个人模型配置',
+  http_clients: '校验地址与准备 HTTP 客户端', llm_client: '初始化模型客户端',
+  prompt_load: '加载提示词与保存版本', tool_selection: '筛选工具与计算预算',
+  history_prepare: '整理历史与摘要', prompt_build: '构建提示词和上下文', bind_tools: '绑定工具与准备消息',
+  graph_build: '构建执行图', graph_execution: '执行图调度与运行', graph_finalize: '核验检查点与审批状态',
+  save_steps: '保存准备阶段记录', persist_result: '保存回答与运行结果',
   load_context: '整理对话信息',
-  model_call: '大模型生成回答',
+  model_call: '模型推理', tool_planning: '工具选择与规划', final_answer: '最终回答',
+  conversation_summary: '对话摘要', knowledge_planner: '规划知识检索',
+  knowledge_evidence_selection: '模型筛选证据', knowledge_answer: '知识库回答',
+  schema: '检查检索索引', query_embedding: '查询向量化 · 平台提供', dense_search: '向量召回', bm25_search: 'BM25 召回',
+  rank_fusion: '结果融合', reranker: '重排序', evidence_selection: '确认可用证据',
+  prepare_operation: '操作预检查', approval_wait: '等待人工审批', approval_resume: '审批后恢复',
+  plan_resume: '恢复操作计划', router_fallback: '意图识别降级',
   prompt_router: '识别请求意图',
-  tool_dispatch: '查询平台数据',
+  tool_dispatch: '工具调用',
 }
 const traceTypes = { GENERATION: '模型调用', SPAN: '执行步骤' }
 const runStatuses = {
@@ -29,12 +42,63 @@ export function statusTone(value) {
 
 export const runPageSize = 10
 export const runSequence = (total, page, index) => `第 ${total - ((page - 1) * runPageSize + index)} 次`
-export const formatTokens = value => Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString('zh-CN') : '暂不可用'
-
-export function runCost(row, formatCost) {
-  if (['queued', 'running', 'preparing_approval', 'awaiting_approval', 'resume_pending', 'waiting_external'].includes(row.status)) return '统计中'
-  return row.cost_available ? formatCost(row.total_cost_usd) : '暂不可用'
+export function formatTokens(value) {
+  if (!Number.isSafeInteger(value) || value < 0) return '未提供'
+  return Math.floor(value / 1000).toLocaleString('en-US') + '.' + String(value % 1000).padStart(3, '0') + ' K'
 }
+
+export function coverage(data) {
+  if (!data) return '未记录'
+  const label = { complete: '完整', partial: '部分统计', unavailable: '未提供', not_applicable: '未调用' }
+  if (data.legacy_runs && !data.calls) return '历史汇总'
+  return label[data.completeness] || '未记录'
+}
+
+export function tokenCoverage(data) {
+  if (!data?.calls) return coverage(data)
+  return coverage(data) + '（' + data.complete_calls + '/' + data.calls + ' 次完整）'
+}
+
+function timestamp(value) {
+  if (!value) return NaN
+  return Date.parse(/Z$|[+-]\d\d:\d\d$/.test(value) ? value : value + 'Z')
+}
+
+// Measure the union of observed intervals. Graph and tool spans include their children.
+export function traceTiming(run, steps) {
+  const start = timestamp(run?.started_at)
+  const total = run?.duration_ms
+  if (!Number.isFinite(start) || !Number.isFinite(total) || total < 0 || !steps.length) return null
+  const wall = total + (run.approval_wait_ms || 0)
+  const end = start + wall
+  const spans = []
+  for (const step of steps) {
+    if (step.status === 'skipped' || step.step_kind === 'approval') continue
+    // Audit-only records can include the entire approval wait.
+    if (step.step_kind === 'tool' && step.id.startsWith('tool-') && step.operation_id) continue
+    const from = Math.max(start, timestamp(step.started_at))
+    const to = Math.min(end, timestamp(step.finished_at))
+    if (to > from) spans.push({ from, to, id:step.id })
+  }
+  spans.sort((a,b) => a.from - b.from)
+  let cursor = start, covered = 0
+  const bars = new Map()
+  for (const { from, to, id } of spans) {
+    bars.set(id, { left: (from-start)/wall*100 + '%', width: (to-from)/wall*100 + '%' })
+    covered += Math.max(0, to - Math.max(cursor, from))
+    cursor = Math.max(cursor, to)
+  }
+  covered = Math.min(total, covered)
+  return { covered, uncovered: total - covered, bars }
+}
+
+export const rate = (num, den) => den > 0 ? (num * 100 / den).toFixed(1) + '%' : '暂无'
+export const seconds = ms => Number.isFinite(ms) && ms >= 0 ? (ms / 1000).toFixed(3) + ' 秒' : '未记录'
+export const tokenHint = (value, data) => [
+  Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString('en-US') + ' Token' : '未提供',
+  data?.calls ? '已获取用量 ' + data.available_calls + '/' + data.calls + ' 次，缺失 ' + data.missing_calls + ' 次' : '',
+  data?.legacy_runs ? '历史汇总 ' + data.legacy_available + '/' + data.legacy_runs + ' 次运行' : '',
+].filter(Boolean).join(' · ')
 
 export async function loadRunPage(fetchRuns, page) {
   const result = await fetchRuns({ page, page_size: runPageSize })
@@ -62,14 +126,6 @@ export function formatRunTime(value) {
   const fields = Object.fromEntries(parts.map(part => [part.type, part.value]))
   return `${fields.year}-${fields.month}-${fields.day} ${fields.hour}:${fields.minute}:${fields.second}`
 }
-
-export function traceCost(observation, formatCost) {
-  if (observation.type !== 'GENERATION') return '-'
-  if (observation.totalCost == null || observation.totalCost === '') return '暂不可用'
-  const result = formatCost(observation.totalCost)
-  return result === '未知' ? '暂不可用' : result
-}
-
 
 export function filterToolsByRisk(tools, risk) {
   if (risk === 'write') return tools.filter(tool => tool.risk_level === 'write')

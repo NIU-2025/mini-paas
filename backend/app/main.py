@@ -146,6 +146,10 @@ async def lifespan(app: FastAPI):
     except (SQLAlchemyError, RuntimeError) as error:
         log_database_error(error)
         logger.warning('应用继续启动；数据库恢复后就绪检查会自动重试')
+    from app.agent.observability import initialize_langfuse, _safe
+    from app.core.model_transport import _context as model_tls_context
+    warmup = asyncio.gather(asyncio.to_thread(_safe, initialize_langfuse),
+                            asyncio.to_thread(_safe, model_tls_context))
     recovery = asyncio.create_task(_agent_recovery_loop())
     if settings.image_build_enabled:
         from app.services.image_build_reconciler import worker
@@ -157,6 +161,10 @@ async def lifespan(app: FastAPI):
             builds.cancel()
             with suppress(asyncio.CancelledError):
                 await builds
+        if not warmup.done():
+            warmup.cancel()
+            with suppress(asyncio.CancelledError):
+                await warmup
         checkpoint_task.cancel()
         with suppress(asyncio.CancelledError):
             await checkpoint_task

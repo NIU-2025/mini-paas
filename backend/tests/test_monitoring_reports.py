@@ -74,6 +74,20 @@ class MonitoringTests(unittest.TestCase):
         for path in ('/admin/agent/runs', '/admin/agent/metrics', '/admin/agent/runs/01/steps'):
             self.assertEqual(self.client.get(path).status_code, 403)
 
+    def test_steps_include_run_start_without_tool_call(self):
+        self.seed_runs()
+        with self.sessions.begin() as db:
+            db.get(AgentRun, '01').started_at = datetime(2026, 12, 8)
+            db.add(AgentTraceStep(id='init', run_id='01', user_id=1, stage_code='trace_init',
+                                  step_kind='stage', status='succeeded', started_at=datetime(2026, 12, 8, 0, 0, 1)))
+        for path in ('/admin/agent/runs/01/steps', '/agent/runs/01/steps'):
+            with self.subTest(path=path):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 200)
+                steps = response.json()['items']
+                self.assertEqual([step['stage_code'] for step in steps], ['run_start', 'trace_init'])
+                self.assertEqual(steps[0]['duration_ms'], 1000)
+
     def test_ledger_retries_and_coverage(self):
         self.seed_runs()
         with self.sessions.begin() as db:

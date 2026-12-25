@@ -1,4 +1,5 @@
 import logging
+from threading import Lock
 from contextlib import aclosing
 from app.agent import accounting
 from contextlib import asynccontextmanager
@@ -9,6 +10,9 @@ from app.core.token_budget import BudgetError, count_object, prepare_messages, r
 
 logger = logging.getLogger('uvicorn.error')
 _client = None
+_client_lock = Lock()
+
+
 def _safe(operation, *args, **kwargs):
     try:
         return operation(*args, **kwargs)
@@ -17,19 +21,26 @@ def _safe(operation, *args, **kwargs):
         return None
 
 
-def create_trace(run_id, conversation_id, user_id, prompt_version=None):
+def initialize_langfuse():
     global _client
     if not settings.langfuse_public_key or not settings.langfuse_secret_key:
         return None
-    if _client is None:
-        _client = _safe(Langfuse, public_key=settings.langfuse_public_key, secret_key=settings.langfuse_secret_key,
-                        host=settings.langfuse_base_url or None, timeout=settings.langfuse_upload_timeout_seconds)
-    if _client is None:
+    with _client_lock:
+        if _client is None:
+            _client = _safe(Langfuse, public_key=settings.langfuse_public_key,
+                            secret_key=settings.langfuse_secret_key, host=settings.langfuse_base_url or None,
+                            timeout=settings.langfuse_upload_timeout_seconds)
+        return _client
+
+
+def create_trace(run_id, conversation_id, user_id, prompt_version=None):
+    client = initialize_langfuse()
+    if client is None:
         return None
     metadata = {'run_id': run_id}
     if prompt_version:
         metadata['prompt_version'] = prompt_version
-    span = _safe(_client.start_span, name='agent_run', metadata=metadata)
+    span = _safe(client.start_span, name='agent_run', metadata=metadata)
     if span:
         _safe(span.update_trace, name='agent_run', user_id=str(user_id), session_id=conversation_id)
     return span

@@ -1,11 +1,11 @@
 """Validated direct connections or explicitly authorized trusted proxy tunnels."""
 import asyncio
-from functools import lru_cache
 import json
 import ipaddress
 import os
 import socket
 import ssl
+from threading import Lock
 from urllib.parse import urlsplit
 
 import certifi
@@ -201,9 +201,17 @@ class CheckedAsyncBackend(httpcore.AsyncNetworkBackend):
         return await self.delegate.sleep(seconds)
 
 
-@lru_cache(maxsize=1)
+_tls_lock = Lock()
+_tls_context = None
+
+
 def _context():
-    return ssl.create_default_context(cafile=certifi.where())
+    # Share only the fixed CA trust store. Credentials, policies and cookies remain per client.
+    global _tls_context
+    with _tls_lock:
+        if _tls_context is None:
+            _tls_context = ssl.create_default_context(cafile=certifi.where())
+        return _tls_context
 
 
 def checked_sync_client(endpoint, *, trusted_networks=(), timeout=30):

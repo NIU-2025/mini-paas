@@ -6,11 +6,11 @@ import { renderToString } from 'vue/server-renderer'
 import { parse } from 'vue/compiler-sfc'
 import api from '../src/api/client.js'
 import { monitoringApi } from '../src/api/agent.js'
-import { filterToolsByRisk, formatRunTime, formatSeconds, formatTokens, loadRunPage, runCost, runPageSize, runSequence, runStatus, statusTone, traceCost, traceName, traceType } from '../src/utils/agent-monitoring.js'
+import { filterToolsByRisk, formatRunTime, formatSeconds, formatTokens, loadRunPage, coverage, rate, seconds, runPageSize, runSequence, runStatus, statusTone, traceName, traceType } from '../src/utils/agent-monitoring.js'
 
 test('trace names and types use Chinese fallbacks', () => {
   assert.deepEqual(['agent_run', 'load_context', 'model_call', 'tool_dispatch', 'other'].map(traceName),
-    ['助手执行流程', '整理对话信息', '大模型生成回答', '查询平台数据', '其他处理步骤'])
+    ['助手执行流程', '整理对话信息', '模型推理', '工具调用', '其他处理步骤'])
   assert.deepEqual(['GENERATION', 'SPAN', 'other'].map(traceType), ['模型调用', '执行步骤', '其他类型'])
 })
 
@@ -25,12 +25,14 @@ test('run statuses and visible sequences are readable', () => {
 })
 
 test('rows distinguish unknown, pending and zero usage', () => {
-  assert.equal(formatTokens(12580), '12,580')
-  assert.equal(formatTokens(null), '暂不可用')
-  assert.equal(formatTokens(0), '0')
-  assert.equal(runCost({ status: 'running' }), '统计中')
-  assert.equal(runCost({ status: 'succeeded', cost_available: false }), '暂不可用')
-  assert.equal(runCost({ status: 'succeeded', cost_available: true, total_cost_usd: 0 }, n => '¥' + n), '¥0')
+  for (const v of [null, -1, '2', Infinity, 0.5]) assert.equal(formatTokens(v), '未提供')
+  assert.equal(formatTokens(2031614), '2,031.614 K')
+  assert.equal(formatTokens(500), '0.500 K')
+  assert.equal(formatTokens(0), '0.000 K')
+  assert.equal(formatTokens(Number.MAX_SAFE_INTEGER), '9,007,199,254,740.991 K')
+  assert.equal(coverage({ completeness:'partial' }), '部分统计')
+  assert.equal(rate(0,0), '暂无')
+  assert.equal(seconds(500), '0.500 秒')
 })
 
 test('role-specific requests, server pagination and out-of-bounds refresh', async t => {
@@ -59,7 +61,7 @@ test('shared monitoring keeps username admin-only and delegates audits to tool m
     const app = createSSRApp({
       template,
       setup: () => ({
-        admin, metrics: { runs: 42, langfuse_status: 'available' }, formatCost: () => '¥0',
+        admin, metrics: null, stats: [], fields: [], rows: [], ranges: [], run: null, timeline: [], remote: null,
         operationFilters: {}, filters: {}, executions: [], operationAudits: [],
         tools: [], toolFilters: { risk: 'all' }, toolPage: 1, pagedTools: [], filteredTools: [],
         readToolCount: 0, writeToolCount: 0, riskOptions: [],
@@ -73,10 +75,23 @@ test('shared monitoring keeps username admin-only and delegates audits to tool m
       app.component(tag, { setup: (_, { attrs, slots }) => () => h('div', tag === 'el-table-column' ? attrs.label : slots.default?.()) })
     }
     const html = await renderToString(app)
-    for (const text of ['最近运行', '总 Token', '成本', '链路详情']) assert.ok(html.includes(text))
-    for (const text of ['请求数', '用户名']) assert.equal(html.includes(text), admin)
+    for (const text of ['最近运行', '助手监控']) assert.ok(html.includes(text))
+    for (const text of ['用户名']) assert.equal(html.includes(text), admin)
     for (const text of ['业务操作审计', '工具审计', '工具状态']) assert.equal(html.includes(text), false)
   }
+})
+
+test('trace coverage merges parallel work and excludes approval waits', async () => {
+  const { traceTiming, tokenCoverage } = await import('../src/utils/agent-monitoring.js')
+  const time = ms => new Date(ms).toISOString()
+  const span = (id,a,b) => ({ id, started_at:time(a), finished_at:time(b) })
+  const result = traceTiming({ started_at:time(0), duration_ms:10000, approval_wait_ms:2000 }, [
+    span('parent',1000,5000), span('child',2000,3000), span('other',4000,6000),
+    { ...span('wait',6000,8000), step_kind:'approval' }, span('resume',8000,12000),
+  ])
+  assert.equal(result.covered,9000)
+  assert.equal(result.uncovered,1000)
+  assert.equal(tokenCoverage({ completeness:'partial', complete_calls:2, calls:3 }), '部分统计（2/3 次完整）')
 })
 
 test('durations and UTC timestamps are formatted safely', () => {
@@ -89,14 +104,16 @@ test('durations and UTC timestamps are formatted safely', () => {
   assert.equal(formatRunTime('invalid'), '-')
 })
 
-test('only known generation costs are converted', () => {
-  const formatCost = amount => `¥${Number(amount) * 6.67}`
-  assert.equal(traceCost({ type: 'SPAN', totalCost: null }, formatCost), '-')
-  assert.equal(traceCost({ type: 'GENERATION', totalCost: null }, formatCost), '暂不可用')
-  assert.equal(traceCost({ type: 'GENERATION', totalCost: 1 }, formatCost), '¥6.67')
-  assert.equal(traceCost({ type: 'other', totalCost: 1 }, formatCost), '-')
+test('only remote trace uses the long request timeout', async t => {
+  const options = []
+  t.mock.method(api, 'get', async (path, config) => { options.push([path, config]); return { data:{} } })
+  const client = monitoringApi(false)
+  await client.metrics({days: 7})
+  await client.detail('abc','steps',1)
+  await client.trace('abc')
+  assert.deepEqual(options.map(([path]) => path), ['/agent/metrics','/agent/runs/abc/steps','/agent/runs/abc/trace'])
+  assert.deepEqual(options.map(([,config]) => config.timeout), [undefined, undefined, 70000])
 })
-
 
 test('tool catalog accepts an array and distinguishes request failure', async () => {
   const { loadToolCatalog } = await import('../src/utils/agent-monitoring.js')
@@ -122,7 +139,7 @@ test('status tones and risk filters drive the new table tags', () => {
 test('monitoring tables paginate at ten rows and dialogs open centered', () => {
   const view = readFileSync(new URL('../src/views/admin/AgentMonitoringView.vue', import.meta.url), 'utf8')
   const toolsView = readFileSync(new URL('../src/views/admin/ToolManagementView.vue', import.meta.url), 'utf8')
-  assert.match(view, /loadRunPage\(api.runs, page\)/)
+  assert.match(view, /loadRunPage\(/)
   assert.match(toolsView, /v-model:current-page="toolPage"/)
   assert.match(toolsView, /v-model:current-page="operationFilters\.page"/)
   assert.match(toolsView, /v-model:current-page="filters\.page"/)

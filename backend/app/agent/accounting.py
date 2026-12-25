@@ -20,6 +20,7 @@ from app.models.agent import AgentModelCall, AgentRun, AgentTraceStep
 
 _context = ContextVar('agent_trace_context', default=None)
 _request = ContextVar('agent_model_request', default=None)
+_intent_deadline = ContextVar('agent_intent_deadline', default=None)
 _remote = ContextVar('agent_remote_parent', default=None)
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,20 @@ def usage_fields(raw, kind='llm', source='provider_response'):
                 usage_completeness='complete' if complete else 'partial' if known else 'unavailable')
 
 
+@asynccontextmanager
+async def intent_timeout():
+    async with asyncio.timeout(settings.agent_intent_timeout_seconds) as deadline:
+        token = _intent_deadline.set(deadline)
+        try:
+            yield
+        finally:
+            _intent_deadline.reset(token)
+
+
 def error_code(exc):
+    deadline = _intent_deadline.get()
+    if isinstance(exc, asyncio.CancelledError) and deadline and deadline.expired():
+        return 'TIMEOUT'
     if isinstance(exc, BudgetError):
         return exc.code
     if isinstance(exc, (asyncio.CancelledError, GeneratorExit)) or type(exc).__name__ == 'RunCancelled':
@@ -159,6 +173,32 @@ class Step:
         values = self.finish(exc)
         if values:
             await asyncio.to_thread(persist, lambda db: db.merge(AgentTraceStep(**values)))
+
+
+class Stages:
+    """Collect short orchestration spans without a database round trip per timer."""
+    def __init__(self):
+        self.rows = []
+
+    @contextmanager
+    def measure(self, name):
+        step = Step(name)
+        step.__enter__()
+        error = None
+        try:
+            yield step
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            values = step.finish(error)
+            if values:
+                self.rows.append(values)
+
+    async def flush(self):
+        if self.rows:
+            rows, self.rows = self.rows, []
+            await asyncio.to_thread(persist, lambda db: db.execute(AgentTraceStep.__table__.insert(), rows))
 
 
 def skipped_retrieval(stages):

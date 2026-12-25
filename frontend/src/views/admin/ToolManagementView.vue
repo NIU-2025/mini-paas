@@ -17,6 +17,7 @@ const route = useRoute()
 const tab = ref(['operations','audit'].includes(route.query.tab) ? route.query.tab : 'tools')
 const tools = ref([]), executions = ref([]), operations = ref([]), statistics = ref(null), catalogStats = ref(null)
 const busy = ref(false), auditLoading = ref(false), operationsLoading = ref(false), statsState = ref('idle')
+const auditRange = ref(null)
 const days = ref(7)
 const errors = reactive({ catalog: '', stats: '', audit: '', operations: '' })
 const error = computed(() => Object.values(errors).filter(Boolean).join(' '))
@@ -70,7 +71,7 @@ function selectCard(key) {
 let auditRequest = 0, operationRequest = 0, catalogRequest = 0
 async function filteredAudit() {
   const request = ++auditRequest
-  const params = { ...period.value, ...filters }
+  const params = { ...period.value, ...auditRange.value, ...filters }
   errors.audit = ''
   statistics.value = null
   executions.value = []
@@ -290,6 +291,12 @@ const operationNeedsChangeSection = computed(() => Boolean(
 ))
 
 onMounted(() => {
+  if (route.query.time_basis === 'run') {
+    const { until, run_id, tool_call_id, user_id } = route.query
+    days.value = ranges.some(([n]) => n === Number(route.query.days)) ? Number(route.query.days) : 7
+    filters.user_id = Number(user_id) || null
+    auditRange.value = { time_basis: 'run', until, run_id, tool_call_id }
+  }
   const id = route.query.operation_id
   if (id) { operationFilters.operation_id = id; tab.value = 'operations'; showOperation(id) }
   refresh()
@@ -304,7 +311,7 @@ onMounted(() => {
         <p>查看当前后端进程的工具状态、调用统计与审计记录。统计仅涵盖仍保留的 Agent 调用记录。</p>
       </div>
       <div class="page-actions">
-        <el-select v-model="days" style="width:160px" aria-label="统计时间范围" @change="filters.page = 1; refresh()">
+        <el-select v-model="days" style="width:160px" aria-label="统计时间范围" @change="auditRange = null; filters.page = 1; refresh()">
           <el-option v-for="[value,label] in ranges" :key="value" :value="value" :label="label"/>
         </el-select>
         <el-button :loading="busy" @click="refresh">刷新</el-button>
@@ -407,6 +414,12 @@ onMounted(() => {
       </el-tab-pane>
 
       <el-tab-pane label="工具审计" name="audit">
+        <el-alert v-if="auditRange" type="info" :closable="false">
+          按运行创建时间筛选，截止 {{ formatRunTime(auditRange.until) }}
+          <span v-if="auditRange.run_id"> · 运行 {{ auditRange.run_id }}</span>
+          <span v-if="auditRange.tool_call_id"> · 调用 {{ auditRange.tool_call_id }}</span>
+          <el-button link type="primary" @click="auditRange = null; filters.page = 1; filteredAudit()">清除运行筛选</el-button>
+        </el-alert>
         <section class="table-surface" v-loading="busy || auditLoading">
           <div class="table-heading">
             <div>

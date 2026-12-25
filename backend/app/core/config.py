@@ -172,6 +172,7 @@ class Settings(BaseSettings):
     workload_system_namespaces: str = 'kube-system,calico-system,monitoring'
     agent_max_iterations: int = 8
     agent_run_timeout_seconds: int = 120
+    agent_intent_timeout_seconds: float = Field(default=30, gt=0, le=300)
     agent_tool_timeout_seconds: int = 15
     agent_recent_turns: int = 10
     agent_summary_token_budget: int = 2000
