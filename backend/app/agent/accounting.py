@@ -12,6 +12,8 @@ import httpx
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
+from contextlib import nullcontext
+from app.agent import retrieval_details as rag
 from app.agent.runs import utcnow
 from app.core.config import settings
 from app.core.token_budget import BudgetError
@@ -131,9 +133,31 @@ class Step:
         self.code = None
         self.start = utcnow()
         self.clock = monotonic()
+        self.details = None
+        self.buffer = None
+        self.children = []
+
+    def set_details(self, value):
+        if self.context:
+            try:
+                self.details = rag.clean(self.stage, value)
+            except Exception:
+                rag.log.warning('Invalid retrieval details omitted')
 
     def __enter__(self):
         if self.context:
+            parent_step = rag.current.get()
+            if (self.stage in ('retrieval_auth', 'initial_pack') and parent_step
+                    and parent_step.stage == 'tool_dispatch' and parent_step.context
+                    and parent_step.context[:2] == self.context[:2]):
+                # The worker thread inherits the tool scope. Batch extra local rows
+                # with the dispatch, outside the retrieval deadline.
+                self.buffer = parent_step.children
+            self.local_token = rag.current.set(self)
+            if self.stage == 'tool_dispatch':
+                self.search_token = rag.search.set(self.id)
+            if self.stage in rag.FIELDS:
+                rag.record(self, state='unknown')
             self.token = _context.set((*self.context[:2], self.id))
             parent = _remote.get()
             self.owns_span = callable(getattr(parent, 'start_span', None)) and self.span is None
@@ -149,6 +173,9 @@ class Step:
             self.code = error_code(exc)
             self.status = 'cancelled' if self.code == 'CANCELLED' else 'failed'
         if self.context:
+            rag.current.reset(self.local_token)
+            if self.stage == 'tool_dispatch':
+                rag.search.reset(self.search_token)
             _context.reset(self.token)
             _remote.reset(self.remote_token)
             if self.owns_span and self.span:
@@ -159,12 +186,25 @@ class Step:
                         tool_call_id=self.tool, step_kind=self.kind, stage_code=self.stage,
                         started_at=self.start, finished_at=utcnow(), status=self.status, error_code=self.code,
                         duration_ms=None if self.status == 'skipped' else int(1000 * (monotonic() - self.clock)),
-                        observation_id=self.observation)
+                        observation_id=self.observation, details=self.details)
+
+    def save(self, values):
+        if self.buffer is not None:
+            self.buffer.append(values)
+            return
+        children = list(self.children)
+
+        def write(db):
+            db.merge(AgentTraceStep(**values))
+            if children:
+                db.execute(AgentTraceStep.__table__.insert(), children)
+
+        persist(write)
 
     def __exit__(self, typ, exc, tb):
         values = self.finish(exc)
         if values:
-            persist(lambda db: db.merge(AgentTraceStep(**values)))
+            self.save(values)
 
     async def __aenter__(self):
         return self.__enter__()
@@ -172,7 +212,7 @@ class Step:
     async def __aexit__(self, typ, exc, tb):
         values = self.finish(exc)
         if values:
-            await asyncio.to_thread(persist, lambda db: db.merge(AgentTraceStep(**values)))
+            await asyncio.to_thread(self.save, values)
 
 
 class Stages:
@@ -201,13 +241,15 @@ class Stages:
             await asyncio.to_thread(persist, lambda db: db.execute(AgentTraceStep.__table__.insert(), rows))
 
 
-def skipped_retrieval(stages):
+def skipped_retrieval(stages, rerank_status='skipped'):
     context = _context.get()
     if not context or not stages:
         return
     run_id, user_id, parent = context
     rows = [dict(id=str(uuid4()), run_id=run_id, user_id=user_id, parent_step_id=parent,
-                 stage_code=name, step_kind='retrieval', started_at=utcnow(), status='skipped')
+                 stage_code=name, step_kind='retrieval', started_at=utcnow(), status='skipped',
+                 details=rag.clean(name, dict(schema_version=1, stage=name, search_id=rag.search.get(),
+                                   state=rerank_status if name == 'reranker' else 'skipped')))
             for name in stages]
     persist(lambda db: db.execute(AgentTraceStep.__table__.insert(), rows))
 
@@ -222,6 +264,13 @@ class Request:
         self.fields = usage_fields(None, kind)
         self.request_id = None
         self.raw = False
+
+    on_evidence_sent = None
+
+    def confirm_evidence(self):
+        callback, self.on_evidence_sent = self.on_evidence_sent, None
+        if callback:
+            callback()
 
     def sent(self):
         if not self.step.context:
@@ -322,6 +371,8 @@ async def on_request(request):
         async def trace(event, info):
             if sent(event, info):
                 await asyncio.to_thread(call.sent)
+            elif call.attempt and event.endswith('.send_request_body.complete'):
+                call.confirm_evidence()
         request.extensions['trace'] = trace
 
 
@@ -333,7 +384,8 @@ async def on_response(response):
 
 @contextmanager
 def reranking(model, client):
-    with Step('reranker', 'model') as step:
+    outer = rag.current.get()
+    with (nullcontext(outer) if outer and outer.stage == 'reranker' else Step('reranker', 'model')) as step:
         call = Request(step, model, 'reranker')
         def on_send(request):
             sent = _sent_callback()

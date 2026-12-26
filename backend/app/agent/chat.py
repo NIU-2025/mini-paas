@@ -219,7 +219,9 @@ def start_chat(user_id, conversation_id, run_id, queue, checkpointer=None):
 
 
 async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
+    from app.agent.evidence_trace import EvidenceTrace
     stages = accounting.Stages()
+    audit = EvidenceTrace(stages)
     trace = None
     sync_client = async_client = None
     sources = []
@@ -299,6 +301,8 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
                                                 'mode': payload.get('retrieval_mode'), 'rerank': payload.get('rerank_status'),
                                                 'thresholds': payload.get('thresholds'), 'channel_stats': payload.get('channel_stats')})
                 _safe(span.end)
+        if display_name == 'search_knowledge':
+            audit.start(result, step)
         event = 'tool_completed' if result.get('ok') else 'tool_failed'
         await emit(event, {'tool': display_name, 'tool_call_id': call['id'], 'duration_ms': result.get('duration_ms')})
         if (result.get('error') or {}).get('code') == 'MODEL_CONFIG':
@@ -313,6 +317,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
         nonlocal knowledge_bytes, knowledge_tokens, search_status
         # Share the remaining context in call order, independently of completion order.
         # Match the graph's JSON model view (which serializes timestamps via str).
+        original = results
         results = [tool_result_view(result) for result in results]
         sizes = [count_object(r) for r in results]
         remaining_tool_tokens = settings.internal_budget_tool_results_tokens
@@ -330,6 +335,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
                 limited[idx] = dict(item, data=data)
                 if item['tool_name'] == 'search_knowledge':
                     search_status = data.get('status', 'unavailable')
+                    audit.packed(original[idx], data, bool(item['data'].get('hits')))
                     evidence.extend(data['hits'])
                 sources.extend({k: v for k, v in hit.items() if k != 'content'} for hit in data['hits'])
                 knowledge_bytes = max(0, knowledge_bytes - size(data))
@@ -544,6 +550,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
                 while evidence and count_object(request_payload(selection_messages())) > settings.internal_budget_input_tokens - settings.internal_budget_safety_tokens:
                     evidence.pop()
                     logger.info('internal_token_budget scene=knowledge_selection removed_evidence=1 reason=input_limit')
+                audit.snapshot('selection_budget', evidence, 'budget_exhausted' if had_evidence and not evidence else 'ok')
                 if had_evidence:
                     retained_ids = {hit['source_id'] for hit in evidence}
                     packed_history = []
@@ -562,6 +569,8 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
                     await emit('message_delta', {'content': answer})
                     content += answer; current_stream += answer
                     return answer
+                if not evidence:
+                    audit.snapshot('selected_sources', [], 'skipped')
                 if evidence:
                     # Select supporting evidence before emitting any content or references.
                     selection_ok = False
@@ -576,11 +585,13 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
                         if not selection_ok:
                             ids = []
                     except BudgetError:
+                        audit.snapshot('selected_sources', [], 'budget_exhausted')
                         raise
                     except Exception:
                         ids = []
                     await check_cancel()
                     evidence[:] = [hit for hit in evidence if hit['source_id'] in ids]
+                    audit.snapshot('selected_sources', evidence, 'ok' if selection_ok else 'failed')
                     if not evidence:
                         search_status_local = 'no_match' if selection_ok else 'selection_uncertain'
                     else:
@@ -609,6 +620,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
                     return answer
                 instruction_with_evidence = ('根据提供的证据回答，每个段落必须在末尾带能直接支持该段内容的来源标识，例如 [K1]，段落之间换行。'
                     '证据不足时明确说明，不得为了凑引用附上无关来源。只引用提供的标识，不得编造来源。')
+                before_answer = bool(evidence)
                 while evidence:
                     try:
                         prepare_messages([*history_messages, SystemMessage(content=instruction_with_evidence)], scene='knowledge_answer', emit_stats=False)
@@ -627,6 +639,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
                                 msg = msg.model_copy(update={'content': json.dumps(payload, ensure_ascii=False)})
                             cleaned.append(msg)
                         history_messages = cleaned
+                audit.snapshot('answer_budget', evidence, 'budget_exhausted' if before_answer and not evidence else 'ok')
                 if had_evidence and not evidence:
                     search_status_local = 'unavailable'
                     if kind == 'document':
@@ -649,7 +662,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
                 await emit('status', {'stage': 'answering', 'message': '正在生成回答'})
                 generated = False
                 async with aclosing(ObservedModel(raw_model, trace, snapshot.model_name).astream(
-                        [*history_messages, SystemMessage(content=instruction)], generation_name='knowledge_answer')) as stream:
+                        [*history_messages, SystemMessage(content=instruction)], generation_name='knowledge_answer', evidence_trace=audit)) as stream:
                     async for chunk in stream:
                         await check_cancel()
                         text = visible_text(chunk.content)
@@ -784,6 +797,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None):
     except Exception:
         status, error_code = 'failed', 'PERSISTENCE_ERROR'
     finally:
+        audit.finish(status, sources)
         await stages.flush()
         heartbeat_task.cancel()
         with suppress(asyncio.CancelledError):

@@ -129,11 +129,14 @@ class ObservedModel:
             self._record(call, result)
             return result
 
-    async def astream(self, messages, *, generation_name='model_call'):
+    async def astream(self, messages, *, generation_name='model_call', evidence_trace=None):
         planning = answered = False
         async with self._request(messages, generation_name) as (prepared, call):
+            if evidence_trace:
+                evidence_trace.prepared(prepared, call)
             async with aclosing(self.model.astream(prepared)) as stream:
                 async for chunk in stream:
+                    call.confirm_evidence()
                     self._record(call, chunk)
                     planning |= bool(getattr(chunk, 'tool_call_chunks', None) or getattr(chunk, 'tool_calls', None))
                     answered |= bool(chunk.content)

@@ -158,8 +158,22 @@ class IntentRouting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.kwargs['name'] for call in self.trace.start_generation.call_args_list],
                          ['prompt_router', 'model_call'])
         self.trace.start_generation.return_value.update.assert_any_call(usage_details={'input': 8, 'output': 2})
-        self.model.bind.assert_called_with(max_tokens=96, temperature=0)
+        self.model.bind.assert_called_with(max_tokens=3000, temperature=0, response_format={'type': 'json_object'})
         self.assertNotIn('查看工作空间', str(self.trace.mock_calls))
+
+    async def test_format_retry_and_validation(self):
+        rejection = ValueError('response_format not supported')
+        rejection.status_code = 400
+        msg = response(['monitoring'])
+        msg.content = '```json\n' + msg.content + '\n```'
+        self.router.side_effect = [rejection, msg]
+        with patch.object(settings, 'agent_intent_max_output_tokens', 777):
+            self.assertEqual(await self.run_turn('看日志', []), ['monitoring'])
+        self.model.bind.assert_called_with(max_tokens=777, temperature=0)
+        msg.response_metadata['finish_reason'] = 'length'
+        self.assertEqual(intent_router._parse_intent(msg)[1], 'INTENT_TRUNCATED')
+        self.router.side_effect = [msg]
+        self.assertEqual(await self.run_turn('查看集群概览', []), ['readonly'])
 
     async def test_malformed_results_and_timeout_fall_back_without_leaking(self):
         for invalid in ('bad-json', '{"domains":["../../private"],"ambiguous":false}',

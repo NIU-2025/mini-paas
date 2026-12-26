@@ -13,7 +13,7 @@ spec:
       imagePullSecrets: [{name: registry-credentials}]
       containers:
         - name: frontend
-          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-frontend:v0.3.7
+          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-frontend:v0.3.8
           ports: [{containerPort: 80}]
           startupProbe: # 启动探针，用于检测容器是否已启动并准备好接受流量
             httpGet: {path: /, port: 80}

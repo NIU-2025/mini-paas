@@ -103,8 +103,8 @@ def run_detail(run=Depends(_admin_run), db: Session = Depends(get_db)):
 @router.get('/runs/{run_id}/steps')
 @router.get('/runs/{run_id}/model-calls')
 def run_steps(request: Request, page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100),
-              run=Depends(_admin_run), db: Session = Depends(get_db)):
-    return monitoring.local_detail(db, run, page, page_size, request.url.path.endswith('/model-calls'))
+              run=Depends(_admin_run), db: Session = Depends(get_db), admin: User = Depends(require_admin)):
+    return monitoring.local_detail(db, run, page, page_size, request.url.path.endswith('/model-calls'), viewer=admin)
 
 
 def _trace_target(run=Depends(_admin_run), db: Session = Depends(get_db)):

@@ -1,4 +1,6 @@
 <script setup>
+import RetrievalStepDetails from '../../components/RetrievalStepDetails.vue'
+import { retrievalName, summary as retrievalSummary } from '../../utils/retrieval'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { useUserStore } from '../../stores/user'
@@ -18,6 +20,9 @@ const units = { search_units:'搜索单位', documents:'文档', requests:'请�
 const source = { provider_response:'服务商响应', provider_sdk:'服务商 SDK', missing:'未提供' }
 const state = s => ({ started:'进行中', warning:'已降级', skipped:'已跳过', unknown:'未知' })[s] || statusLabel(s)
 const errors = { MODEL_AUTH:'模型认证失败', TIMEOUT:'请求超时', DATABASE_ERROR:'数据库异常', MODEL_RATE_LIMIT:'服务商限流',
+  INTENT_TRUNCATED:'模型输出达到上限，结果被截断', INTENT_EMPTY:'模型未返回分类内容',
+  INTENT_JSON_INVALID:'JSON 格式错误', INTENT_DOMAIN_INVALID:'未知意图分类',
+  INTENT_FIELD_MISSING:'缺少必填字段', INTENT_FIELD_EXTRA:'包含未定义字段', INTENT_SCHEMA_INVALID:'字段类型或结构不符合要求',
   NETWORK_ERROR:'网络异常', RESPONSE_ERROR:'请求或响应异常', RETRIEVAL_DEGRADED:'检索降级', AGENT_ERROR:'执行异常' }
 const duration = ms => seconds(ms)
 const stats = computed(() => {
@@ -124,6 +129,7 @@ const timeline = computed(() => {
   }
   const observations = new Map((remote.value?.items || []).map(r => [r.id,r]))
   const result = [...steps.values()].sort((a,b) => a.started_at.localeCompare(b.started_at))
+  const searches = new Map()
   const latest = new Map()
   for (const s of result) {
     const parent = steps.get(s.parent_step_id)
@@ -132,12 +138,15 @@ const timeline = computed(() => {
     s.parallel = s.started_at < latest.get(group)
     if (s.finished_at && s.finished_at > (latest.get(group) || '')) latest.set(group, s.finished_at)
     s.remote = observations.get(s.observation_id)
+    const sid = s.details?.search_id
+    if (sid && !searches.has(sid)) searches.set(sid, searches.size + 1)
+    s.searchNumber = searches.get(sid)
   }
   return result
 })
 const timing = computed(() => traceTiming(run.value, timeline.value))
 const usageIssues = computed(() => {
-  const timedOut = local.value.some(s => s.stage_code === 'router_fallback' && s.error_code === 'TIMEOUT')
+  const timedOut = local.value.some(s => ['router_fallback','router_all','router_rules'].includes(s.stage_code) && s.error_code === 'TIMEOUT')
   return calls.value.filter(c => c.usage_completeness !== 'complete').map(c => {
     const timeout = c.stage_code === 'prompt_router' && c.status === 'cancelled' && timedOut
     const cause = timeout ? '请求超时，已降级' : (errors[c.error_code] || state(c.status))
@@ -247,14 +256,16 @@ onUnmounted(() => { revision++; cancel() })
         </div>
         <details v-for="s in timeline" :key="s.id" class="step" :class="{ child:s.parent }">
           <summary>
-            <strong>{{ traceName(s.stage_code) }} {{ s.tool_name }}</strong>
+            <strong><span v-if="s.searchNumber">检索 {{ s.searchNumber }} · </span>{{ retrievalName(s.stage_code) || traceName(s.stage_code) }} {{ s.tool_name }}</strong>
+            <span v-if="retrievalName(s.stage_code)"> · {{ retrievalSummary(s) }}</span>
             <span v-if="s.parallel"> · 并行</span>
             <el-tag size="small" :type="statusTone(s.status)">{{ state(s.status) }}</el-tag>
             {{ duration(s.duration_ms) }} {{ errors[s.error_code] || s.error_code }}
             <span v-if="timing?.bars.has(s.id)" class="track" aria-hidden="true"><i :style="timing.bars.get(s.id)" /></span>
           </summary>
           <p>{{ formatRunTime(s.started_at) }} → {{ formatRunTime(s.finished_at) }} <span v-if="s.parent"> · 上级 {{ s.parent }}</span></p>
-          <p v-if="s.remote">关联 Langfuse · {{ s.observation_id }}</p>
+          <RetrievalStepDetails v-if="retrievalName(s.stage_code)" :step="s" />
+          <small v-if="s.remote">已关联 Langfuse</small>
           <div v-if="s.tool_name">鉴权 {{ state(s.authorization_status) }} · 执行 {{ state(s.execution_status) }} · {{ s.result_summary || '未记录摘要' }}
             <router-link v-if="admin && s.tool_call_id" :to="audit(s)">查看工具审计 ↗</router-link>
           </div>
@@ -264,10 +275,6 @@ onUnmounted(() => { revision++; cancel() })
             <span v-for="[k,label] in call.model_kind==='llm' ? fields : fields.slice(2)" :key="k" :title="tokenHint(call[k])">{{ label }} Token {{ formatTokens(call[k]) }}　</span>
             <span v-if="call.unit">{{ units[call.unit] }} {{ call.quantity }}</span>
           </div>
-        </details>
-        <details v-if="remote?.items?.length" class="step">
-          <summary>Langfuse 原始步骤列表（{{ remote.items.length }}）</summary>
-          <p v-for="r in remote.items" :key="r.id">{{ traceName(r.name) }} · {{ formatRunTime(r.startTime) }} → {{ formatRunTime(r.endTime) }} · {{ r.id }} <span v-if="r.parentObservationId">上级 {{ r.parentObservationId }}</span></p>
         </details>
       </div>
     </el-dialog>

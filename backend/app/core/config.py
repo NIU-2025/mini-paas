@@ -173,6 +173,8 @@ class Settings(BaseSettings):
     agent_max_iterations: int = 8
     agent_run_timeout_seconds: int = 120
     agent_intent_timeout_seconds: float = Field(default=30, gt=0, le=300)
+    agent_intent_max_output_tokens: int = Field(default=3000, gt=0)
+    agent_intent_response_format: Literal['json_object', 'json_schema', 'text'] = 'json_object'
     agent_tool_timeout_seconds: int = 15
     agent_recent_turns: int = 10
     agent_summary_token_budget: int = 2000

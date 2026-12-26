@@ -217,6 +217,7 @@ class _AgentObservation:
 
 class AgentTraceStep(_AgentObservation, Base):
     __tablename__ = 'agent_trace_steps'
+    details = mapped_column(JSON(none_as_null=True), nullable=True)
     __table_args__ = (Index('ix_agent_steps_run_time', 'run_id', 'started_at', 'id'),
                       Index('ix_agent_steps_time', 'started_at'))
     parent_step_id = mapped_column(String(36))

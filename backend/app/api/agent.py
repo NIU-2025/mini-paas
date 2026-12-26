@@ -222,7 +222,7 @@ def personal_runs(page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, l
 @router.get('/runs/{run_id}/model-calls')
 def personal_steps(request: Request, run_id: str, page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100),
                    user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
-    return monitoring.local_detail(db, _owned_run(db, user, run_id), page, page_size, request.url.path.endswith('/model-calls'))
+    return monitoring.local_detail(db, _owned_run(db, user, run_id), page, page_size, request.url.path.endswith('/model-calls'), viewer=user)
 
 
 def _trace_target(run_id: str, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):

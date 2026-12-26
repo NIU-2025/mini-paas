@@ -160,7 +160,7 @@ def _row(obj, run):
     return data
 
 
-def local_detail(db, run, page, page_size, calls=False):
+def local_detail(db, run, page, page_size, calls=False, *, viewer=None):
     model = Call if calls else Step
     query = select(model).where(model.run_id == run.id, model.user_id == run.user_id).order_by(model.started_at, model.id)
     offset = (page - 1) * page_size
@@ -198,9 +198,14 @@ def local_detail(db, run, page, page_size, calls=False):
                               started_at=op.created_at, finished_at=end, duration_ms=duration))
         items.sort(key=lambda item: (item['started_at'], item['id']))
         total = len(items)
+        from .retrieval_view import present
+        snapshots = items
         items = items[offset:offset + page_size]
     summary = usage(db, [], runs=[run])[run.id]
-    return dict(items=items, total=total, page=page, page_size=page_size, run=run_info(run, summary))
+    info = run_info(run, summary)
+    if not calls:
+        present(db, viewer, items, snapshots)
+    return dict(items=items, total=total, page=page, page_size=page_size, run=info)
 
 
 def trace_target(db, run):

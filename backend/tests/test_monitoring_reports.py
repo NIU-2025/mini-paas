@@ -88,6 +88,31 @@ class MonitoringTests(unittest.TestCase):
                 self.assertEqual([step['stage_code'] for step in steps], ['run_start', 'trace_init'])
                 self.assertEqual(steps[0]['duration_ms'], 1000)
 
+    def test_retrieval_step_auth_and_storage(self):
+        from app.agent import retrieval_details as rag
+        self.seed_runs()
+        key = ('chunk-a', 8, 11)
+        with patch.object(accounting, 'SessionLocal', self.sessions), accounting.run_scope('01', 1):
+            with accounting.Step('tool_dispatch', 'tool', tool='tool1') as parent:
+                with accounting.Step('retrieval_auth', 'retrieval') as child:
+                    rag.hits(child, [rag.candidate(key, content='private')])
+        with patch('app.agent.retrieval_view.documents') as query:
+            query.return_value = {key: dict(title='approved', version_number=2, chunk_index=0)}
+            for path in ('/admin/agent/runs/01/steps', '/agent/runs/01/steps'):
+                result = self.client.get(path).json()
+                row = next(s for s in result['items'] if s['stage_code'] == 'retrieval_auth')
+                self.assertEqual(row['details']['search_id'], parent.id)
+                self.assertEqual(row['parent_step_id'], parent.id)
+                self.assertEqual(row['details']['candidates'][0]['title'], 'approved')
+                self.assertNotIn('private', str(row))
+                self.assertIs(query.call_args.args[1], self.user)
+            query.return_value = {}
+            self.user.roles = []
+            result = self.client.get('/agent/runs/01/steps').json()
+            self.assertNotIn('chunk-a', str(result))
+            self.assertNotIn('total_count', str(result))
+            self.assertIn('partial', str(result))
+
     def test_ledger_retries_and_coverage(self):
         self.seed_runs()
         with self.sessions.begin() as db:

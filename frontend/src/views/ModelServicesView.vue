@@ -1,12 +1,18 @@
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '../api/client'
+import { useUserStore } from '../stores/user'
 import PlatformEmbedding from '../components/PlatformEmbedding.vue'
 
 const kinds = [{ key: 'llm', title: '大语言模型', protocol: 'openai_chat' },
   { key: 'reranker', title: '重排序模型', protocol: 'generic' }]
 const selected = ref('llm')
+const user = useUserStore()
+const isAdmin = computed(() => user.hasRole('admin'))
+watch(isAdmin, allowed => {
+  if (!allowed && selected.value === 'embedding') selected.value = 'llm'
+})
 const forms = reactive({}), status = reactive({}), busy = ref(''), loading = ref(false)
 for (const { key, protocol } of kinds) forms[key] = { service_name: '', protocol, endpoint: '', model_name: '',
   api_key: '', key_action: 'keep', enabled: false, max_output_tokens: null }
@@ -57,7 +63,7 @@ onMounted(load)
   <main class="model-services" v-loading="loading">
     <header>
       <h1>模型服务</h1>
-      <p v-if="selected === 'embedding'">平台向量模型由管理员统一配置，用于知识库索引和检索。</p>
+      <p v-if="isAdmin && selected === 'embedding'">平台向量模型由管理员统一配置，用于知识库索引和检索。</p>
       <p v-else>个人模型配置仅供本人使用。服务商可能按调用量计费。</p>
     </header>
     <el-card class="model-card">
@@ -65,7 +71,7 @@ onMounted(load)
         <div class="card-header">
           <el-radio-group v-model="selected" aria-label="模型类型">
             <el-radio-button v-for="item in kinds" :key="item.key" :value="item.key">{{ item.title }}</el-radio-button>
-            <el-radio-button value="embedding">平台向量模型</el-radio-button>
+            <el-radio-button v-if="isAdmin" value="embedding">平台向量模型</el-radio-button>
           </el-radio-group>
           <el-tag v-if="selected !== 'embedding'" :type="status[selected]?.configured ? 'success' : 'info'">{{ status[selected]?.configured ? '已启用' : '未配置或未启用' }}</el-tag>
         </div>
@@ -87,7 +93,7 @@ onMounted(load)
         </el-form>
       </section>
       <KeepAlive>
-        <PlatformEmbedding v-if="selected === 'embedding'" />
+        <PlatformEmbedding v-if="isAdmin && selected === 'embedding'" />
       </KeepAlive>
     </el-card>
   </main>

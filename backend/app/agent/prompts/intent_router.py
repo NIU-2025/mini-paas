@@ -5,10 +5,12 @@ import re
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.agent.observability import ObservedModel
-from app.agent.accounting import intent_timeout
+from app.agent.accounting import Step, error_code, intent_timeout
+from app.agent.tools.selection import platform_question
+from app.core.config import settings
 from app.agent.tools.knowledge import TOOLS
 from app.services.monitoring.log_sanitizer import redact
 from .manager import ordered_domains
@@ -83,22 +85,86 @@ def _selection(intent, question, available):
     return ordered_domains(selected & available)
 
 
+def _local_domains(question, available):
+    rules = {
+        'readonly': r'集群|工作空间|配额|资源列表|节点|实例|pod.*pending',
+        'monitoring': r'趋势|监控|日志|故障|异常|诊断|告警|用量|使用率|pending|crashloop|oomkill',
+        'knowledge': r'知识库|文档|教程|报告|原理|什么是|如何|怎么',
+        'image_build': r'构建.{0,30}镜像|镜像构建',
+    }
+    matches = [d for d, pattern in rules.items() if re.search(pattern, question, re.I)]
+    if platform_question(question):
+        matches.append('platform_maintenance')
+    return _selection(Intent(domains=matches, ambiguous=False), question, available)
+
+
+def _parse_intent(result):
+    if result.response_metadata.get('finish_reason') in ('length', 'max_tokens'):
+        return None, 'INTENT_TRUNCATED'
+    text = result.content
+    if isinstance(text, list):
+        text = ''.join(part if isinstance(part, str) else part.get('text', '')
+                       for part in text if isinstance(part, str) or
+                       (isinstance(part, dict) and part.get('type') in ('text', 'output_text')))
+    text = text.strip().lstrip('\ufeff').strip()
+    if not text:
+        return None, 'INTENT_EMPTY'
+    fence = re.fullmatch(r'```(?:json)?\s*(.*?)\s*```', text, re.I | re.S)
+    try:
+        return Intent.model_validate_json(fence[1] if fence else text), None
+    except ValidationError as exc:
+        kind = exc.errors(include_input=False, include_url=False)[0]['type']
+        return None, {'json_invalid': 'INTENT_JSON_INVALID', 'literal_error': 'INTENT_DOMAIN_INVALID',
+                      'missing': 'INTENT_FIELD_MISSING', 'extra_forbidden': 'INTENT_FIELD_EXTRA'
+                      }.get(kind, 'INTENT_SCHEMA_INVALID')
+
+
+async def _request(model, model_name, trace, messages):
+    options = dict(max_tokens=settings.agent_intent_max_output_tokens, temperature=0)
+    mode = settings.agent_intent_response_format
+    if mode == 'json_schema':
+        options['response_format'] = {'type': mode, 'json_schema': {
+            'name': 'intent', 'strict': True, 'schema': Intent.model_json_schema()}}
+    elif mode == 'json_object':
+        options['response_format'] = {'type': mode}
+
+    async def invoke():
+        router = ObservedModel(model.bind(**options), trace, model_name)
+        return await router.ainvoke(messages, generation_name='prompt_router')
+
+    async with intent_timeout():
+        try:
+            return await invoke()
+        except Exception as exc:
+            # ObservedModel sanitizes provider exceptions before returning them.
+            provider = exc if hasattr(exc, 'status_code') else exc.__context__ or exc
+            if ('response_format' not in options or getattr(provider, 'status_code', None) not in (400, 422)
+                    or not re.search(r'response[ _-]?format|json[ _-]?(schema|object|mode)', str(provider), re.I)):
+                raise
+        options.pop('response_format')
+        async with Step('router_format_retry'):
+            return await invoke()
+
+
 async def route(model, model_name, trace, question, recent, available):
     # The existing RAG isolation path already exposes only the search tool.
     if available == {'knowledge'}:
         return ('knowledge',)
     try:
         messages = route_messages(question, recent, available)
-        router = ObservedModel(model.bind(max_tokens=96, temperature=0), trace, model_name)
-        async with intent_timeout():
-            result = await router.ainvoke(messages, generation_name='prompt_router')
-        intent = Intent.model_validate_json(result.content)
-        return _selection(intent, question, available)
+        result = await _request(model, model_name, trace, messages)
+        async with Step('router_validation') as validation:
+            intent, reason = _parse_intent(result)
+            if intent is not None:
+                return _selection(intent, question, available)
+            validation.status = 'failed'
+            validation.code = reason
     except Exception as exc:
-        from app.agent.accounting import Step, error_code
-        async with Step('router_fallback') as fallback:
-            fallback.status = 'warning'
-            fallback.code = error_code(exc)
-        # Validation errors and provider exceptions can include user content.
-        log.warning('Prompt routing fallback (%s)', type(exc).__name__)
-        return ordered_domains(available)
+        reason = error_code(exc.__context__ or exc) if type(exc).__name__ == 'ModelConfigError' else error_code(exc)
+    domains = _local_domains(question, available)
+    stage = 'router_rules' if domains else 'router_all'
+    async with Step(stage) as fallback:
+        fallback.status = 'warning'
+        fallback.code = reason
+        log.warning('Prompt routing fallback (%s, %s)', reason, stage)
+        return domains or ordered_domains(available)

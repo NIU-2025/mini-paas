@@ -59,7 +59,33 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(build_registry().get('get_report_metrics').risk_level,'readonly')
             self.assertNotEqual(load_prompt()[1],load_prompt(include_knowledge=True)[1])
 
+    def test_history_rechecks_current_user_and_version(self):
+        from types import SimpleNamespace
+        from app.agent.retrieval_view import documents
+        from app.models.knowledge import KnowledgeDocument
+        viewer = SimpleNamespace(status='active', roles=[], id=1)
+        with self.sessions.begin() as db:
+            db.add(KnowledgeIndex(collection_name=settings.qdrant_collection, identity=identity(), ready=True))
+        self.upload()
+        self.run_one()
+        with self.sessions.begin() as db:
+            c = db.scalar(select(KnowledgeChunk))
+            key = (c.chunk_uid, c.document_id, c.version_id)
+            keys = {key, (c.chunk_uid, 2, c.version_id)}
+            self.assertEqual(set(documents(db, viewer, keys)), {key})
+            viewer.id = 2
+            self.assertEqual(documents(db, viewer, keys), {})
+            viewer.roles = [SimpleNamespace(role_code='admin')]
+            self.assertEqual(set(documents(db, viewer, keys)), {key})
+            db.get(KnowledgeDocument, c.document_id).current_version_id = None
+            db.flush()
+            self.assertEqual(documents(db, viewer, keys), {})
+
     def test_scope_before_and_after_rerank(self):
+        snapshot = Mock(id=1, model_name='offline')
+        self.enterContext(patch('app.services.personal_model_config.resolve_current', return_value=snapshot))
+        self.enterContext(patch('app.knowledge.retriever.resolve_version', return_value=snapshot))
+        self.enterContext(patch('app.knowledge.platform_index.SessionLocal', self.sessions))
         for key in ('knowledge_retrieval_enabled', 'reranker_model', 'reranker_api_url', 'reranker_api_key'):
             self.enterContext(patch.object(settings, key, True if key.endswith('enabled') else 'offline'))
         with self.sessions.begin() as db:

@@ -1,4 +1,4 @@
-from app.agent import accounting
+from app.agent import accounting, retrieval_details as rag
 import math
 import json
 import httpx
@@ -62,4 +62,15 @@ class RerankerClient:
             scores[index] = score
         if len(scores) != size:
             raise ValueError('incomplete rerank response')
-        return sorted(scores, key=scores.get, reverse=True)
+        order = sorted(scores, key=scores.get, reverse=True)
+        context = rag.ranking.get()
+        if context and rag.current.get():
+            hits, model = context
+            try:
+                rows = [rag.candidate(rag.key(hits[index]), before_rank=index + 1,
+                                      after_rank=rank, relevance_score=scores[index])
+                        for rank, index in enumerate(order[:rag.LIMIT], 1)]
+                rag.record(rag.current.get(), rows, total=size, input_count=size, output_count=size, model=model)
+            except Exception:
+                rag.log.warning('Reranking details omitted')
+        return order

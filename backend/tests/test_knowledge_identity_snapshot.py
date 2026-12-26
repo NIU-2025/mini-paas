@@ -33,8 +33,9 @@ class IdentitySnapshotTests(unittest.TestCase):
         with self.assertRaises(IngestionError):
             check_index(db, self.config)
 
-    @patch('app.knowledge.reranker_client.httpx.post')
-    def test_reranker_uses_supplied_snapshot(self, post):
+    @patch('app.core.model_transport.checked_sync_client')
+    def test_reranker_uses_supplied_snapshot(self, client):
+        post = client.return_value.__enter__.return_value.post
         self.config.reranker_api_url = 'https://example.com/rerank'
         self.config.reranker_api_key = 'test-key'
         self.config.reranker_model = 'rank-model'

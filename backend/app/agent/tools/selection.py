@@ -97,3 +97,6 @@ def select_tools(tools,roles,question,domains):
             schemas.append(entry)
             selected.append(tool)
     return selected, schemas
+
+
+        

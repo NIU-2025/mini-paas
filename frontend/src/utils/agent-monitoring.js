@@ -15,7 +15,9 @@ const traceNames = {
   rank_fusion: '结果融合', reranker: '重排序', evidence_selection: '确认可用证据',
   prepare_operation: '操作预检查', approval_wait: '等待人工审批', approval_resume: '审批后恢复',
   plan_resume: '恢复操作计划', router_fallback: '意图识别降级',
-  prompt_router: '识别请求意图',
+  prompt_router: '意图识别 · 模型请求', router_validation: '意图识别 · 结果校验',
+  router_format_retry: '结构化输出不兼容 · 普通模式重试',
+  router_rules: '意图识别降级 · 本地规则匹配', router_all: '意图识别降级 · 使用全部可用分类',
   tool_dispatch: '工具调用',
 }
 const traceTypes = { GENERATION: '模型调用', SPAN: '执行步骤' }

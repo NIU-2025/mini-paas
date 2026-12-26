@@ -71,6 +71,20 @@ class QdrantStore:
             'threshold': threshold, 'returned': len(rows), 'accepted': len(valid)}
         if getattr(self, 'evaluation_scores', False):
             self.candidate_stats['bm25' if lexical else 'dense']['scores'] = [p.score for p in valid]
+        from app.agent import retrieval_details as rag
+        step = rag.current.get()
+        if step:
+            candidates = [rag.candidate((str(p.id), p.payload.get('doc_id'), p.payload.get('version_id')),
+                                        accepted_rank=i, score=p.score) for i, p in enumerate(valid[:rag.LIMIT], 1)]
+            # Totals for an omitted tail can only be shown when its document
+            # versions are covered by the retained rows' current ACL check.
+            versions = {(row['doc_id'], row['version_id']) for row in candidates
+                        if rag.number(row['doc_id']) and rag.number(row['version_id'])}
+            covered = all(rag.number(p.payload.get('doc_id')) and rag.number(p.payload.get('version_id'))
+                          and (p.payload['doc_id'], p.payload['version_id']) in versions
+                          for p in valid[rag.LIMIT:])
+            rag.record(step, candidates, top_k=limit, threshold=threshold, returned_count=len(rows),
+                       accepted_count=len(valid), total=len(valid), scope_covered=covered)
         return [(str(p.id), (p.payload or {}).get('doc_id'), (p.payload or {}).get('version_id'))
                 for p in valid]
 

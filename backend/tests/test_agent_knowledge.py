@@ -1,7 +1,7 @@
 import asyncio
 import json
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from langchain_core.messages import AIMessageChunk, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
@@ -13,6 +13,9 @@ from app.core.config import settings
 
 class KnowledgeChat(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch('app.agent.tools.audit.record_rejection'))
+        self.enterContext(patch('app.core.model_transport.checked_clients',
+                                return_value=(MagicMock(), MagicMock(aclose=AsyncMock()))))
         self.enterContext(patch.object(chat, '_bound_llm')).return_value.endpoint = 'https://offline.example/v1'
         self.enterContext(patch.multiple(
             settings, knowledge_retrieval_enabled=True, knowledge_report_enabled=True,
@@ -58,6 +61,24 @@ class KnowledgeChat(unittest.IsolatedAsyncioTestCase):
         text = ''.join(e['content'] for name, e in events if name == 'message_delta')
         self.assertEqual(self.finish.call_args.args[4], text)
         return text, seen, events[-1][1]['sources']
+
+    async def test_local_evidence_is_not_in_messages(self):
+        from app.agent import accounting
+        rows = []
+        async def capture(batch):
+            rows.extend(batch.rows)
+            batch.rows = []
+        data = dict(status='available', hits=[dict(content='依据', doc_id=4, version_id=8, chunk_uid='abc', title='文章')])
+        with accounting.run_scope('run', 1), patch.object(accounting, 'persist', return_value=False), \
+                patch.object(accounting.Stages, 'flush', capture):
+            text, seen, sources = await self.ask('总结上传文档', '依据 [K1]', data=data)
+        self.assertIn('[K1]', text)
+        self.assertNotIn('search_id', str(seen))
+        details = {s['stage_code']: s['details'] for s in rows if s.get('details')}
+        for stage in ('tool_pack', 'selection_budget', 'selected_sources', 'answer_budget', 'sent_sources', 'cited_sources'):
+            self.assertEqual(details[stage]['candidates'][0]['source_id'], 'K1')
+            self.assertEqual(details[stage]['search_id'], details['tool_pack']['search_id'])
+            self.assertNotIn('依据', str(details[stage]))
 
     async def test_admin_search_precedes_first_answer_and_citations_are_real(self):
         data = dict(status='available', hits=[dict(content='镜像使用分层存储', doc_id=4, title='面试题')])

@@ -15,6 +15,7 @@ from .identity import check_index, identity
 from .embedding_client import EmbeddingClient
 from .qdrant_store import QdrantStore, selector
 from .reranker_client import RerankerClient
+from app.agent import retrieval_details as rag
 from app.agent.accounting import Step, skipped_retrieval
 from .reports.periods import utc, local
 from .errors import IngestionError
@@ -24,12 +25,29 @@ from .search_schema import AdminSearch
 slots = BoundedSemaphore(cfg.knowledge_search_concurrency)
 
 
-def fusion(lists, limit, k=60):
+def fusion(lists, limit, k=60, *, channels=(), degraded=False):
     scores = defaultdict(float)
-    for rows in lists:
+    step = rag.current.get()
+    ranks = defaultdict(dict)
+    count = 0
+    for index, rows in enumerate(lists):
         for rank, key in enumerate(dict.fromkeys(rows), 1):
             scores[key] += 1 / (k + rank)
-    return sorted(scores, key=scores.get, reverse=True)[:limit]
+            if step and index < len(channels):
+                ranks[key][channels[index] + '_rank'] = rank
+                count += 1
+    result = sorted(scores, key=scores.get, reverse=True)[:limit]
+    if step and channels:
+        try:
+            rows = [rag.candidate(key, fusion_rank=i, rrf_score=scores[key], **ranks[key])
+                    for i, key in enumerate(result[:rag.LIMIT], 1)]
+            rag.record(step, rows, total=len(result), input_count=count, unique_count=len(scores),
+                       top_k=limit, state='single_channel' if degraded else 'ok')
+            if degraded:
+                step.status = 'warning'
+        except Exception:
+            rag.log.warning('Fusion details omitted')
+    return result
 
 
 def constraints(db, user, args):
@@ -109,9 +127,23 @@ class KnowledgeRetriever:
         self.requests += 1
         try:
             if stage == 'reranker':
-                return callback()
+                model = self.reranker_snapshot.model_name if self.reranker_snapshot else self.config.reranker_model
+                with Step('reranker', 'model') as step:
+                    rag.record(step, state='unavailable', input_count=len(self.candidates), model=model)
+                    token = rag.ranking.set((self.candidates, model))
+                    try:
+                        order = callback()
+                        if step.context and step.details and step.details.get('state') == 'unavailable':
+                            rag.record(step, input_count=len(self.candidates), output_count=len(order), model=model)
+                        return order
+                    finally:
+                        rag.ranking.reset(token)
             names = {'embedding': 'query_embedding', 'qdrant_dense': 'dense_search', 'qdrant_bm25': 'bm25_search'}
-            with Step(names.get(stage, stage), 'retrieval'):
+            with Step(names.get(stage, stage), 'retrieval') as step:
+                if stage in ('qdrant_dense', 'qdrant_bm25'):
+                    lane = stage.split('_')[1]
+                    rag.record(step, state='unavailable', top_k=getattr(self.config, f'knowledge_{lane}_top_k'),
+                               threshold=getattr(self.config, f'knowledge_{lane}_score_threshold'))
                 return callback()
         except Exception:
             self.errors += 1
@@ -151,14 +183,17 @@ class KnowledgeRetriever:
             phases = {'embedding': 'query_embedding', 'qdrant_dense': 'dense_search',
                       'qdrant_bm25': 'bm25_search', 'fusion': 'rank_fusion',
                       'reranker': 'reranker', 'evidence_selection': 'evidence_selection'}
-            skipped_retrieval([name for key, name in phases.items() if key not in self.timings])
+            skipped_retrieval([name for key, name in phases.items() if key not in self.timings], self.result['rerank_status'])
         self.result.update(duration_ms=round(1000*(monotonic()-self.start)), timings=self.timings)
         if evaluation:
             return self.result
         if not self.result['hits']:
             return self.result
         try:
-            return pack(self.result, 0, cfg.knowledge_context_max_bytes, cfg.knowledge_context_max_tokens)
+            with Step('initial_pack', 'retrieval') as step:
+                packed = pack(self.result, 0, cfg.knowledge_context_max_bytes, cfg.knowledge_context_max_tokens)
+                rag.hits(step, packed['hits'], state='ok' if packed['hits'] else 'budget_exhausted')
+                return packed
         except Exception:
             return dict(self.result, status='unavailable', hits=[], warnings=['分词器不可用，请检查配置'])
 
@@ -211,10 +246,13 @@ class KnowledgeRetriever:
         start = monotonic()
         try:
             with Step('rank_fusion', 'retrieval'):
-                keys = fusion(lanes.values(), cfg.knowledge_fusion_top_k)
+                keys = fusion(lanes.values(), cfg.knowledge_fusion_top_k, channels=tuple(lanes),
+                              degraded=mode == 'hybrid' and len(lanes) == 1)
         finally:
             self.timings['fusion'] = round((monotonic()-start)*1000, 2)
-        hits = authorized(db, user, args, keys, cfg)
+        with Step('retrieval_auth', 'retrieval') as step:
+            hits = authorized(db, user, args, keys, cfg)
+            rag.hits(step, hits)
         self.candidates = hits
         result['candidate_count'] = len(hits)
         if not hits:
@@ -240,8 +278,10 @@ class KnowledgeRetriever:
         keys = [(h['chunk_uid'], h['doc_id'], h['version_id']) for h in hits]
         start = monotonic()
         try:
-            with Step('evidence_selection', 'retrieval'):
-                result['hits'] = authorized(db, user, args, keys, cfg)[:cfg.knowledge_final_top_k]
+            with Step('evidence_selection', 'retrieval') as step:
+                verified = authorized(db, user, args, keys, cfg)
+                result['hits'] = verified[:cfg.knowledge_final_top_k]
+                rag.hits(step, result['hits'], authorized_count=len(verified), top_k=cfg.knowledge_final_top_k)
         finally:
             self.timings['evidence_selection'] = round((monotonic()-start)*1000, 2)
         result['status'] = ('degraded' if result['warnings'] else 'available') if result['hits'] else 'no_match'

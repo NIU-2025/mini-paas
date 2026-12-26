@@ -20,6 +20,7 @@ from app.core.config import settings
 from app.db.dependencies import get_db
 from app.db.base import Base
 from app.models import User
+from app.models.embedding import IndexControl, Generation
 from app.models.knowledge import KnowledgeDocument, KnowledgeJob as Job, KnowledgeChunk as Chunk, utcnow
 from app.knowledge import job_queue as queue
 from app.knowledge.errors import IngestionError, LeaseLost
@@ -34,7 +35,7 @@ class Documents(unittest.TestCase):
     def setUp(self):
         engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
         self.addCleanup(engine.dispose)
-        Base.metadata.create_all(engine, tables=[User.__table__] + [t for name, t in Base.metadata.tables.items()
+        Base.metadata.create_all(engine, tables=[User.__table__, Generation.__table__, IndexControl.__table__] + [t for name, t in Base.metadata.tables.items()
                                                                    if name.startswith('knowledge_')])
         self.sessions = sessionmaker(engine)
         self.temp = tempfile.TemporaryDirectory()
@@ -45,6 +46,7 @@ class Documents(unittest.TestCase):
                                 (settings, 'embedding_api_key', 'dummy'), (settings, 'embedding_api_base_url', 'http://mock')]:
             self.enterContext(patch.object(obj, key, value))
         with self.sessions.begin() as db:
+            db.add(IndexControl(id=1))
             for n in (1, 2, 3):
                 db.add(User(id=n, username=f'u{n}', namespace_name=f'u{n}', email=f'u{n}@test.com',
                             created_at=utcnow(), updated_at=utcnow(), password_hash='unused'))
@@ -59,7 +61,7 @@ class Documents(unittest.TestCase):
             id=self.user, status='active', roles=[SimpleNamespace(role_code='admin')] if self.user == 3 else [])
         self.api = self.enterContext(TestClient(app, base_url='http://test/knowledge/'))
         self.user = 1
-        self.embed = Mock()
+        self.embed = Mock(config=settings)
         self.embed.embed.side_effect = lambda texts: [[0.0, 1.0] for _ in texts]
         self.store = Mock()
         self.points = {}
