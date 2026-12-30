@@ -1,4 +1,6 @@
 <script setup>
+import { useRoute as useDiagnosisRoute } from 'vue-router'
+const diagnosisTarget=useDiagnosisRoute().query.diagnose
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { marked } from 'marked'
@@ -373,12 +375,16 @@ function scheduleCheck() {
 
 let countdown
 onMounted(() => {
+  if(typeof diagnosisTarget==='string' && /^(event_id|incident_id|run_id)=[a-f0-9-]{36}$/.test(diagnosisTarget)){
+    input.value='只读诊断：请分析 '+diagnosisTarget+' 的已确认事实、可能原因和建议检查。'
+  }
   observer = new ResizeObserver(scrollToLatest)
   observer.observe(messageStack.value)
   observer.observe(messageList.value)
   const initial = selection
   refresh().then(() => {
     if (selection !== initial || lifetime.signal.aborted) return
+    if (diagnosisTarget && input.value.startsWith('只读诊断：')) return create()
     const lastId = sessionStorage.getItem('mini-paas-agent-conversation')
     const item = conversations.value.find(c => c.id === lastId) || conversations.value.find(c => c.active_run_id)
     if (item) select(item)

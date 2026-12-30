@@ -1,3 +1,4 @@
+from app.services.system_logs import observe as observe_event
 import logging
 from kubernetes import client
 from kubernetes.client.exceptions import ApiException
@@ -64,6 +65,7 @@ def _classify(error):
     return CreationError('kubernetes_unavailable', 503)
 
 
+@observe_event('instance', 'kubernetes', success='submitted')
 def create_resources(user, instance, image, core=None, apps=None):
     if core is None or apps is None:
         core, apps = make_instance_clients()
@@ -100,7 +102,9 @@ def create_resources(user, instance, image, core=None, apps=None):
     if getattr(instance, 'ssh_enabled', False):
         deployment.spec.strategy = client.V1DeploymentStrategy(type='Recreate')
     try:
+        from app.services.system_logs import emit_event
         created = core.create_namespaced_persistent_volume_claim(namespace, pvc, _request_timeout=8)
+        emit_event('instance','pvc_create','submitted',namespace=namespace,resource_id=instance.pvc_name)
     except Exception as error:
         raise _classify(error) from None
     try:
@@ -109,6 +113,8 @@ def create_resources(user, instance, image, core=None, apps=None):
             create_ssh_resources(user, instance, core, network, allowed_cidrs(settings.ssh_allowed_cidrs))
         apps.create_namespaced_deployment(namespace, deployment, _request_timeout=8)
     except Exception as error:
+        from app.services.system_logs import emit_event
+        emit_event('instance','deployment_create','failed',error=error,dependency='kubernetes',namespace=namespace,resource_id=instance.id)
         # UID precondition prevents deletion of a replacement PVC with the same name.
         uid = getattr(created.metadata, 'uid', None)
         # A transport timeout or server error may have created the Deployment;
@@ -118,7 +124,12 @@ def create_resources(user, instance, image, core=None, apps=None):
             try:
                 core.delete_namespaced_persistent_volume_claim(instance.pvc_name, namespace,
                     body=client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=uid)), _request_timeout=8)
+                from app.services.system_logs import emit_event
+                emit_event('instance','pvc_cleanup','submitted',resource_id=instance.pvc_name,namespace=namespace)
             except Exception as cleanup_error:
+                from app.services.system_logs import emit_event
+                emit_event('instance','pvc_cleanup','compensation_failed',error=cleanup_error,dependency='kubernetes',
+                           resource_id=instance.pvc_name,namespace=namespace)
                 logger.warning('PVC compensation failed: %s', type(cleanup_error).__name__)
         raise _classify(error) from None
 

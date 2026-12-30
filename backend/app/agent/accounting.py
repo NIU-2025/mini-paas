@@ -13,6 +13,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from contextlib import nullcontext
+from app.services import system_logs as logs
 from app.agent import retrieval_details as rag
 from app.agent.runs import utcnow
 from app.core.config import settings
@@ -66,7 +67,7 @@ async def intent_timeout():
             _intent_deadline.reset(token)
 
 
-def error_code(exc):
+def error_code(exc, dependency=None):
     deadline = _intent_deadline.get()
     if isinstance(exc, asyncio.CancelledError) and deadline and deadline.expired():
         return 'TIMEOUT'
@@ -79,10 +80,10 @@ def error_code(exc):
     if isinstance(exc, SQLAlchemyError):
         return 'DATABASE_ERROR'
     status = getattr(exc, 'status_code', None) or getattr(getattr(exc, 'response', None), 'status_code', None)
-    if status in (401, 403):
-        return 'MODEL_AUTH'
-    if status == 429:
-        return 'MODEL_RATE_LIMIT'
+    if type(exc).__name__=='ApiException':
+        return logs.classify_error(exc,'kubernetes','kubernetes')['diagnostic_code']
+    if dependency in ('llm','embedding','reranker') and status in (401,403,429):
+        return logs.classify_error(exc,'model_attempt',dependency)['diagnostic_code']
     if isinstance(exc, httpx.TransportError):
         return 'NETWORK_ERROR'
     if status or isinstance(exc, (ValueError, KeyError)):
@@ -98,6 +99,7 @@ def persist(write):
             return True
         except Exception as exc:
             logger.warning('Agent observation write failed attempt=%s type=%s', attempt + 1, type(exc).__name__)
+    logs.emit_event('agent','observation_persist','failed',dependency='mysql',code='OBSERVATION_WRITE_FAILED')
     return False
 
 
@@ -115,7 +117,8 @@ def cleanup():
 def run_scope(run_id, user_id):
     token = _context.set((run_id, user_id, None))
     try:
-        yield
+        with logs.bind(run_id=run_id,actor_user_id=user_id,correlation_id=run_id,health={}):
+            yield
     finally:
         _context.reset(token)
 
@@ -133,6 +136,7 @@ class Step:
         self.code = None
         self.start = utcnow()
         self.clock = monotonic()
+        self.error_detail = None
         self.details = None
         self.buffer = None
         self.children = []
@@ -168,11 +172,42 @@ class Step:
             self.remote_token = _remote.set(self.span)
         return self
 
+    def set_error(self, exc=None, dependency=None, code=None):
+        if not self.error_detail:
+            self.error_detail = logs.classify_error(exc,self.stage,dependency,code or self.code)
+            self.error_detail['event_id'] = logs.uid()
+
     def finish(self, exc):
         if exc and not self.code:
             self.code = error_code(exc)
             self.status = 'cancelled' if self.code == 'CANCELLED' else 'failed'
         if self.context:
+            run_id, user_id, parent = self.context
+            if self.status in ('warning','failed','unknown') and not self.error_detail:
+                self.set_error(exc, {'dense_search':'qdrant','bm25_search':'qdrant','query_embedding':'embedding',
+                                     'reranker':'reranker'}.get(self.stage))
+            if self.stage=='router_format_retry' and self.status=='succeeded':
+                health = logs.context.get().get('health')
+                if health is not None:
+                    health['recovered'] = True
+            detail = self.error_detail or {}
+            origin = logs.origin(exc)
+            event_id = logs.emit_event('agent',self.stage,self.status,run_id=run_id,actor_user_id=user_id,
+                    step_id=self.id,tool_call_id=self.tool,observation_id=self.observation,
+                    event_id=detail.get('event_id'),code=detail.get('diagnostic_code',self.code),
+                    dependency=detail.get('dependency'),http_status=detail.get('http_status'),error=exc,
+                    duration_ms=int(1000*(monotonic()-self.clock)),cause_event_id=origin and origin[1])
+            if detail:
+                health = logs.context.get().get('health')
+                if health is not None:
+                    health['degraded'] = True
+                    if self.stage not in ('prompt_router','router_format_retry'):
+                        health['unresolved'] = True
+                if exc and (not origin or not origin[0]):
+                    try:
+                        exc._mini_failure = (self.id,origin[1] if origin else event_id)
+                    except Exception:
+                        pass
             rag.current.reset(self.local_token)
             if self.stage == 'tool_dispatch':
                 rag.search.reset(self.search_token)
@@ -186,7 +221,7 @@ class Step:
                         tool_call_id=self.tool, step_kind=self.kind, stage_code=self.stage,
                         started_at=self.start, finished_at=utcnow(), status=self.status, error_code=self.code,
                         duration_ms=None if self.status == 'skipped' else int(1000 * (monotonic() - self.clock)),
-                        observation_id=self.observation, details=self.details)
+                        observation_id=self.observation, details=self.details, event_id=event_id, error_detail=self.error_detail)
 
     def save(self, values):
         if self.buffer is not None:
@@ -304,6 +339,10 @@ class Request:
     def close(self, status, code=None):
         if not self.attempt:
             return
+        logs.emit_event('model','model_attempt',status,model_kind=self.kind,attempt=self.attempt,
+                        resource_id=self.id,step_id=self.step.id,provider_request_id=self.request_id,
+                        http_status=(self.step.error_detail or {}).get('http_status'),
+                        code=(self.step.error_detail or {}).get('diagnostic_code',code),dependency=self.kind,cause_event_id=(self.step.error_detail or {}).get('event_id'))
         values = dict(**self.fields, status=status, stage_code=self.step.stage, finished_at=utcnow(),
                       error_code=code, duration_ms=int(1000 * (monotonic() - self.clock)),
                       provider_request_id=self.request_id)
@@ -323,7 +362,8 @@ class Request:
         body = getattr(exc, 'body', None)
         if isinstance(body, dict):
             self.observe(body.get('usage'))
-        self.step.code = error_code(exc)
+        self.step.code = error_code(exc,self.kind)
+        self.step.set_error(exc,self.kind)
         self.step.status = 'cancelled' if self.step.code == 'CANCELLED' else 'failed'
 
 

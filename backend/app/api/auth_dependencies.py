@@ -23,6 +23,9 @@ def authenticated_user(token: str = Depends(oauth2_scheme), db: Session = Depend
     user = db.get(User, user_id)
     if user is None or user.status != 'active' or user.email_verified_at is None or user.token_version != version:
         raise unauthorized
+    from app.services.system_logs import context
+    if context.get().get("http_request_id"):
+        context.get()["actor_user_id"] = user.id
     return user
 
 # 依赖项：检查用户是否为管理员

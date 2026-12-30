@@ -1,4 +1,5 @@
 """BuildKit context and namespaced, deterministic one-shot Jobs."""
+from app.services.system_logs import observe as observe_event
 import json
 from pathlib import Path
 from shlex import quote
@@ -265,6 +266,7 @@ class Executor:
         assert_owned(obj, task)
         return obj
 
+    @observe_event('build', 'kubernetes', success='submitted')
     def ensure(self, task, scan=False, cache_from=None):
         job = self.read(task, scan)
         if job:
@@ -301,6 +303,7 @@ class Executor:
             return redact(raw, limit)
         return ''
 
+    @observe_event('build', 'kubernetes', success='submitted')
     def cleanup(self, task):
         for scan, context in [(True, False), (False, False), (False, True)]:
             obj = self.read(task, scan, context)

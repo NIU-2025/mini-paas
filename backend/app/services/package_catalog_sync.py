@@ -1,4 +1,5 @@
 """Publish signed distribution package lists without loading API or database settings."""
+from app.services.system_logs import observe as observe_event
 import base64
 import gzip
 from hashlib import sha256
@@ -35,6 +36,7 @@ def encode_catalog(data: bytes) -> str:
     return base64.b64encode(payload).decode('ascii')
 
 
+@observe_event('catalog', None, success='completed')
 def sync_one(api, namespace, distro, directory):
     name, key = 'build-' + distro, distro + '.gz'
     with (directory / distro).open('rb') as source:
@@ -63,6 +65,7 @@ def sync_one(api, namespace, distro, directory):
     print(f'{distro}: {action} ({count} packages, sha256={digest})')
 
 
+@observe_event('catalog', None, success='completed')
 def sync_all(api, namespace, directory):
     failed = False
     for distro in DISTROS:

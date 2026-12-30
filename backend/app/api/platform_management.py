@@ -44,6 +44,9 @@ def finish(db, entry, status, code=None):
 
 
 def error(exc):
+    from app.services.system_logs import emit_event
+    emit_event('platform','controller_validation','failed' if isinstance(exc,ApiException) else 'denied',
+               dependency='kubernetes' if isinstance(exc,ApiException) else None,error=exc)
     if isinstance(exc, LookupError): return HTTPException(404, '目标不存在或不在允许范围')
     if isinstance(exc, RuntimeError): return HTTPException(409, str(exc))
     if isinstance(exc, ValueError): return HTTPException(422, str(exc))

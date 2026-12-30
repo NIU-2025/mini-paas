@@ -1,3 +1,4 @@
+from app.models import system_logs
 from app.models.user import User, user_roles
 from app.models.role import Role
 from app.models.knowledge import KnowledgeDocument, KnowledgeVersion, KnowledgeChunk, KnowledgeJob

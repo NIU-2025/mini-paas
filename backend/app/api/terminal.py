@@ -171,6 +171,10 @@ async def terminal(websocket: WebSocket, instance_id: int):
         async def send():
             while True:
                 event = await bridge.events.get()
+                if event['type'] in ('ready','error'):
+                    from app.services.system_logs import emit_event
+                    emit_event('terminal','exec','succeeded' if event['type']=='ready' else 'failed',
+                               namespace=namespace,resource_id=instance_id,dependency='kubernetes')
                 if event['type'] == 'closed':
                     await websocket.close(code=1000)
                     return

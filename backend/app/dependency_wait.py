@@ -76,6 +76,9 @@ def wait_for(names, *, budget=120, interval=5, probe=_probe, clock=time.monotoni
                 ok, reason = False, 'Timeout'
             except Exception as error:
                 ok, reason = False, type(error).__name__
+            from app.services.system_logs import emit_event
+            emit_event('dependency','startup_probe','succeeded' if ok else 'warning',dependency=name,
+                       reason=None if ok else reason)
             if ok and clock() <= deadline:
                 remaining.remove(name)
                 last_success.add(name)

@@ -1,3 +1,4 @@
+from app.services.system_logs import observe as observe_event, emit_event
 import logging
 from datetime import datetime, timezone
 from sqlalchemy import or_, select, update
@@ -100,6 +101,8 @@ def reconcile_one(db, user, instance, core, apps, now):
                         _finish_operation(db, instance, 'succeeded')
                         db.delete(instance)
                     elif instance.cleanup_action == 'creation_failure':
+                        db.info.setdefault('events',[]).append(('instance','cleanup_verified','compensation_verified',
+                            dict(namespace=user.namespace_name,resource_id=instance.pvc_name,target_user_id=instance.user_id)))
                         instance.operation_status = 'idle'
                         instance.cleanup_action = None
                         instance.operation_error_code = None
@@ -112,7 +115,10 @@ def reconcile_one(db, user, instance, core, apps, now):
         except OwnershipError:
             instance.operation_status = 'cleanup_pending'
             instance.operation_error_code = 'ownership_conflict'
-        except Exception:
+        except Exception as exc:
+            if instance.cleanup_action=='creation_failure':
+                emit_event('instance','cleanup_retry','compensation_failed',error=exc,resource_id=instance.pvc_name,
+                           target_user_id=instance.user_id,namespace=user.namespace_name)
             instance.operation_status = 'cleanup_pending'
             instance.operation_error_code = 'cleanup_retry'
             if instance.cleanup_action == 'user_delete' and getattr(instance, 'active_operation_id', None):
@@ -198,6 +204,7 @@ def reconcile_one(db, user, instance, core, apps, now):
             instance.operation_status = 'idle'
 
 
+@observe_event('instance', 'kubernetes', success='completed')
 def reconcile_instances():
     reconcile_resource_quotas() # 确保所有用户的资源配额与实际使用情况一致，释放未使用的资源并更新数据库中的配额记录
     try:

@@ -60,7 +60,18 @@ def compact(schema):
 
 
 def select_tools(tools,roles,question,domains):
-    preferred = priorities(question)
+    from .logs import TRIGGER, NAMES
+    if 'admin' in roles and TRIGGER.search(question):
+        tools = [t for t in tools if t.risk_level=='readonly']
+        preferred = list(NAMES)
+        for pattern, name in [(r'run_id|助手|Agent|运行失败|分析\s*run', 'diagnose_agent_run'),
+                              ('异常组|incident_id','get_error_group_detail'),('event_id','get_log_event_detail'),
+                              ('关联事件','get_correlated_events'),('错误统计','get_error_statistics')]:
+            if re.search(pattern,question,re.I):
+                preferred.insert(0,name)
+    else:
+        tools = [t for t in tools if t.name not in NAMES]
+        preferred = priorities(question)
     if 'platform_maintenance' in domains and not preferred:
         preferred.extend(['list_platform_controllers','get_platform_controller_detail','list_abnormal_workloads',
                           'get_workload_pod_detail','diagnose_platform_workload'])

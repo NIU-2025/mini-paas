@@ -1,4 +1,5 @@
 """Per-instance SSH objects. Kubernetes Secret is the credential authority."""
+from app.services.system_logs import observe as observe_event
 import ipaddress
 import secrets
 from cryptography.hazmat.primitives import serialization
@@ -40,6 +41,7 @@ def make_ssh_resources(user, instance, cidrs):
     return secret, policy, service
 
 
+@observe_event('ssh', 'kubernetes', success='submitted')
 def create_ssh_resources(user, instance, core, network, cidrs):
     secret, policy, service = make_ssh_resources(user, instance, cidrs)
     ns = user.namespace_name

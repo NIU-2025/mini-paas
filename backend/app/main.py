@@ -100,6 +100,7 @@ async def _checkpoint_manager(app):
                 except Exception as error:
                     app.state.checkpoint_status = 'unavailable'
                     if last_status != 'unavailable':
+                        logs.emit_event('system','checkpoint_connect','failed',dependency='postgresql',error=error)
                         logger.warning('Checkpoint unavailable: %s', type(error).__name__)
                     last_status = 'unavailable'
                     await asyncio.sleep(settings.checkpoint_retry_interval_seconds)
@@ -111,12 +112,14 @@ async def _checkpoint_manager(app):
                 app.state.checkpointer = None
                 app.state.checkpoint_status = 'unavailable'
                 if last_status != 'unavailable':
+                    logs.emit_event('system','checkpoint_probe','failed',dependency='postgresql',error=error)
                     logger.warning('Checkpoint check failed: %s', type(error).__name__)
                 last_status = 'unavailable'
             else:
                 app.state.checkpointer = saver
                 app.state.checkpoint_status = 'available'
                 if last_status != 'available':
+                    logs.emit_event('system','checkpoint_ready','succeeded',dependency='postgresql')
                     logger.info('Checkpoint available: connection and migration version verified')
                 last_status = 'available'
                 if plans is None:
@@ -134,6 +137,8 @@ async def _checkpoint_manager(app):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    logs.start()
+    logs.emit_event('system','startup','started')
     app.state.checkpointer = None
     app.state.checkpoint_status = 'connecting' if settings.checkpoint_db_password else 'disabled'
     checkpoint_task = asyncio.create_task(_checkpoint_manager(app))
@@ -142,8 +147,10 @@ async def lifespan(app: FastAPI):
     try:
         with SessionLocal() as db:
             db.execute(text('SELECT 1'))
+        logs.emit_event('system','mysql_probe','succeeded',dependency='mysql')
         logger.info('MySQL 连接成功，SELECT 1 已通过')
     except (SQLAlchemyError, RuntimeError) as error:
+        logs.emit_event('system','mysql_probe','failed',error=error,dependency='mysql')
         log_database_error(error)
         logger.warning('应用继续启动；数据库恢复后就绪检查会自动重试')
     from app.agent.observability import initialize_langfuse, _safe
@@ -171,9 +178,15 @@ async def lifespan(app: FastAPI):
         recovery.cancel()
         with suppress(asyncio.CancelledError):
             await recovery
+        logs.emit_event("system","shutdown","succeeded")
+        await asyncio.to_thread(logs.close)
 
 
 app = FastAPI(title='Mini-PaaS', lifespan=lifespan)
+from app.services import system_logs as logs
+from app.api.system_logs import router as log_router
+app.add_middleware(logs.RequestLog)
+app.include_router(log_router)
 app.include_router(users_router)
 app.include_router(auth_router)
 app.include_router(monitoring_router)

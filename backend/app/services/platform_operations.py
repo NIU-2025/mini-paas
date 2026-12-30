@@ -1,4 +1,5 @@
 """Platform changes are rebuilt from validated DTOs. Only submit() can mutate."""
+from app.services.system_logs import observe as observe_event
 from copy import deepcopy
 from datetime import timedelta
 import json
@@ -102,6 +103,7 @@ def build_patch(document, args):
     return spec, patch, diff
 
 
+@observe_event('platform', 'kubernetes', success='completed')
 def check_admission(args, baseline, expected, patch):
     response = ctl.patch_controller(args.kind, args.namespace, args.name, patch, True, raw=True)
     try:
@@ -148,6 +150,7 @@ def risks(args, spec, controller=None):
     return notes
 
 
+@observe_event('platform', 'kubernetes', success='completed')
 def preflight(db, user, args, observed):
     if user.status != 'active' or 'admin' not in workloads._roles(user) or not namespace_allowed(db, args.namespace):
         raise InvalidChange('目标不允许操作。')
@@ -223,6 +226,7 @@ def sync_tool(db, op):
         finished_at=op.finished_at))
 
 
+@observe_event('platform', 'kubernetes', success='completed')
 def submit(db, run, operation, args, patch):
     # Unique while active. A concurrent approver cannot acquire the same resource.
     op_id, owner, epoch, run_id = operation.operation_id, run.lease_owner, run.execution_epoch, run.id

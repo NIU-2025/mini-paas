@@ -1,4 +1,5 @@
 """Shared planning, approval and idempotent enqueue for both entry points."""
+from app.services.system_logs import observe as observe_event
 import json
 from datetime import datetime, timedelta
 from uuid import uuid4
@@ -85,6 +86,7 @@ def busy(db, fp):
 
 #在真正创建构建任务之前，准备并检查镜像构建所需的信息：解析配置、计算内容指纹、检查是否已有可复用镜像；
 # 如果没有，就为新镜像挑选一个目标地址。
+@observe_event('build', None, success='completed')
 def prepare_inputs(db, spec):
     if not settings.image_build_enabled:
         raise BuildError('镜像构建尚未启用')
@@ -168,6 +170,7 @@ def get_task(db, task_id, lock=False):
     return task
 
 
+@observe_event('build', None, success='completed')
 def enqueue(db, user, op, *, retry=False):
     require_builder(db, user)
     task = get_task(db, op.resource_id, True)
@@ -199,6 +202,7 @@ def enqueue(db, user, op, *, retry=False):
     return task
 
 
+@observe_event('build', None, success='completed')
 def decide(db, user, task_id, action, operation_id):
     op = db.scalar(select(OperationAudit).where(OperationAudit.operation_id == operation_id,
         OperationAudit.action_type == 'image_build', OperationAudit.resource_id == task_id,

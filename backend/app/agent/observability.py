@@ -17,6 +17,8 @@ def _safe(operation, *args, **kwargs):
     try:
         return operation(*args, **kwargs)
     except Exception as error:
+        from app.services.system_logs import emit_event
+        emit_event('observability','langfuse_sdk','warning',dependency='langfuse',error=error)
         logger.warning('Langfuse unavailable: %s', type(error).__name__)
         return None
 

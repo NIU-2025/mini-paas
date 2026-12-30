@@ -1,3 +1,4 @@
+from app.services.system_logs import observe as observe_event
 import hashlib
 import logging
 from array import array
@@ -71,6 +72,7 @@ class Ingestion:
             advance(job, 'ocr', 15 + int(15 * page / total))
             db.get(Version, job.version_id).processing_metadata = {'ocr_pages': self.ocr_pages}
 
+    @observe_event('ingestion', None, success='completed')
     def prepare(self):
         v = self.version
         path = storage.path_for(v.storage_key)
@@ -158,6 +160,7 @@ class Ingestion:
             job.steps = {**job.steps, 'embedding':'skipped', 'indexing':'skipped'}
         return True
 
+    @observe_event('ingestion', None, success='completed')
     def index(self):
         v = self.version
         with transaction(self.lease) as (db, job):
@@ -194,6 +197,7 @@ class Ingestion:
         for rows in self.batches('verifying', 91, 7):
             self.store.verify(self.doc, rows)
 
+    @observe_event('ingestion', None, success='completed')
     def activate(self):
         # Persist intent before the two external writes, independently of MySQL activation.
         with transaction(self.lease) as (_, job):
@@ -234,6 +238,7 @@ class Ingestion:
                 db.execute(query.values(**{column: 'failed'}, error_code=exc.code, error_message=str(exc)))
             failure(db, job, exc)
 
+    @observe_event('ingestion', None, success='completed')
     def cleanup(self):
         with transaction(self.lease) as (db, job):
             if not self.doc.deleted_at:

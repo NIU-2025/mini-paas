@@ -1,4 +1,5 @@
 """One durable queue slot across API replicas. All side effects have deterministic names."""
+from app.services.system_logs import observe as observe_event
 import logging
 from datetime import timedelta
 
@@ -34,6 +35,7 @@ def verified_digest(task):
     return digest
 
 
+@observe_event('build', None, success='completed')
 def register(db, task, op):
     verified_digest(task)
     existing = db.scalar(select(ContainerImage).where(
@@ -54,6 +56,7 @@ def register(db, task, op):
     finish(task, op, 'succeeded', '镜像已登记' + ('并启用' if image.is_active else '，尚未启用'))
 
 
+@observe_event('build', None, success='completed')
 def scan_report(output):
     if 'SCAN_START\n' not in output or not output.rstrip().endswith('SCAN_END'):
         raise BuildError('扫描结果不完整，暂不登记镜像')

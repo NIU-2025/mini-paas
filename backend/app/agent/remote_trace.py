@@ -94,6 +94,7 @@ async def fetch_trace(trace_ids, cursor=None):
         return dict(cached[1] if cached else result, status='stale' if cached else 'unavailable', safe_reason='远程查询繁忙')
     items, progress = [], {'pages': 0, 'missing': False}
     reason = None
+    http_status = None
     try:
         timeout = settings.langfuse_query_timeout_seconds
         async with asyncio.timeout(timeout):
@@ -103,7 +104,7 @@ async def fetch_trace(trace_ids, cursor=None):
     except (TimeoutError, httpx.TimeoutException):
         reason = '远程查询超时'
     except httpx.HTTPStatusError as exc:
-        status = exc.response.status_code
+        http_status = status = exc.response.status_code
         logger.warning('Langfuse response status=%d', status)
         reason = ('远程认证失败' if status in (401, 403) else '远程请求限流' if status == 429
                   else '远程服务异常' if status >= 500 else '远程请求被拒绝')
@@ -116,6 +117,13 @@ async def fetch_trace(trace_ids, cursor=None):
         reason = '远程响应格式异常'
     finally:
         _slots.release()
+    # Record actual remote reads only. Empty responses still prove the service answered.
+    from app.services.system_logs import emit_event
+    if reason != '远程分页已达到查询上限':
+        failed = bool(reason and reason != '远程链路尚未同步完整')
+        emit_event('observability','trace_query','unavailable' if failed else 'succeeded',
+                   trace_id=ids[0], dependency='langfuse', code='TRACE_QUERY_FAILED' if failed else None,
+                   http_status=http_status)
     if reason and not items:
         return dict(cached[1] if cached else result, status='stale' if cached else 'unavailable', safe_reason=reason)
     result.update(items=items, status='partial' if reason else 'available', safe_reason=reason,

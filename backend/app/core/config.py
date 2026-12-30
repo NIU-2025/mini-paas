@@ -5,6 +5,17 @@ from sqlalchemy import URL
 
 
 class Settings(BaseSettings):
+    system_logs_enabled: bool = True
+    system_log_min_level: Literal['DEBUG','INFO','WARNING','ERROR','CRITICAL'] = 'INFO'
+    system_log_batch_size: int = Field(50, ge=1, le=500)
+    system_alert_timeout_seconds: int = Field(45, ge=5, le=180)
+    system_log_debug: bool = False
+    system_log_queue_size: int = Field(1024, ge=32, le=65536)
+    system_log_retention_days: int = Field(14, ge=1, le=365)
+    system_error_retention_days: int = Field(90, ge=1, le=730)
+    system_warning_retention_days: int = Field(30, ge=1, le=365)
+    system_access_retention_days: int = Field(7, ge=1, le=30)
+    system_alerts_enabled: bool = True
     model_config = SettingsConfigDict(env_file='.env', extra='ignore')
     model_service_master_key: SecretStr = SecretStr('')
     model_service_trusted_targets: str = '{}'
