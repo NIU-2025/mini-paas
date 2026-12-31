@@ -4,6 +4,7 @@ A lease alone is not permission to run a graph or repeat a Kubernetes call.
 The caller must also hold the per-thread PostgreSQL advisory lock and check
 the operation's committed intent before executing any side effect.
 """
+from app.services.system_logs import observe as observe_event
 import logging
 from datetime import timedelta
 from sqlalchemy import select, update
@@ -162,6 +163,7 @@ def validate_recovery_snapshot(snapshot, operation_id):
     return interrupts
 
 
+@observe_event('recovery', None, success='completed')
 async def resume_run(run_id, checkpointer):
     import asyncio
     from langgraph.types import Command
@@ -348,6 +350,7 @@ def terminate_stale_preparations():
             db.commit()
 
 
+@observe_event('recovery', None, success='completed')
 async def cleanup_checkpoints(saver):
     from app.agent.checkpoints import thread_lock
     cutoff = utcnow() - timedelta(days=settings.agent_checkpoint_retention_days)
@@ -374,6 +377,8 @@ async def cleanup_checkpoints(saver):
                             run.checkpoint_deleted_at = utcnow()
                         db.commit()
         except Exception as error:
+            from app.services.system_logs import emit_event
+            emit_event('agent','checkpoint_cleanup','failed',dependency='postgresql',run_id=run_id,error=error)
             logger.warning('Checkpoint cleanup failed for run %s: %s', run_id, type(error).__name__)
 
 
@@ -399,6 +404,7 @@ def finish_committed_platform_runs():
             _release(run_id,*claim)
 
 
+@observe_event('recovery', None, success='completed')
 async def recover_agent_runs():
     # 这个函数会在后台线程中执行过期审批和终止过时的准备工作，然后获取所有状态为 
     # "resume_pending" 的代理运行 ID，并使用 checkpoint_pool 来清理检查点和恢复运行。
@@ -423,5 +429,7 @@ async def recover_agent_runs():
             try:
                 await resume_run(run_id, saver)
             except Exception as error:
+                from app.services.system_logs import emit_event
+                emit_event('agent','recovery','failed',run_id=run_id,error=error)
                 logger.warning('Agent recovery failed for run %s: %s', run_id, type(error).__name__)
                 continue

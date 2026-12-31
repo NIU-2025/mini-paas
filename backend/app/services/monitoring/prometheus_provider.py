@@ -1,4 +1,5 @@
 """Bounded, read-only Prometheus queries. No caller-controlled URL or raw responses."""
+from app.services.system_logs import observe as observe_event
 from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timezone
@@ -17,6 +18,7 @@ _lock = Lock()
 _workers = ThreadPoolExecutor(max_workers=8, thread_name_prefix='prometheus')
 
 
+@observe_event('monitoring', 'prometheus', failures_only=True)
 def _get(path, **params):
     url = str(settings.prometheus_base_url).rstrip('/') + '/api/v1/' + path
     ttl = settings.prometheus_query_cache_ttl_seconds

@@ -16,7 +16,16 @@ def main(argv=None):
     commands.add_parser('reconcile-instances')
     commands.add_parser('migrate-checkpoints')
     commands.add_parser('recover-agent-runs')
+    commands.add_parser('evaluate-system-alerts')
+    commands.add_parser('cleanup-system-logs')
     args = parser.parse_args(argv)
+    if args.command in ('evaluate-system-alerts','cleanup-system-logs'):
+        from app.services.system_alerts import evaluate, cleanup
+        try:
+            return evaluate() if args.command == 'evaluate-system-alerts' else cleanup()
+        except Exception as exc:
+            print(f'日志任务未完成，请检查数据库和迁移状态：{type(exc).__name__}')
+            return 1
     if args.command == 'recover-agent-runs':
         from app.agent.recovery import recover_agent_runs
         try:

@@ -1,0 +1,100 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: system-alert-reader, namespace: niu-service}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: mini-paas-alert-reader, namespace: niu-service}
+rules:
+  - apiGroups: ['']
+    resources: [pods]
+    verbs: [list, get]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [list, get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: mini-paas-alert-reader, namespace: niu-service}
+subjects:
+  - {kind: ServiceAccount, name: system-alert-reader, namespace: niu-service}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: mini-paas-alert-reader}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: mini-paas-alert-reader, namespace: kube-system}
+rules:
+  - apiGroups: ['']
+    resources: [pods]
+    verbs: [list, get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: mini-paas-alert-reader, namespace: kube-system}
+subjects:
+  - {kind: ServiceAccount, name: system-alert-reader, namespace: niu-service}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: mini-paas-alert-reader}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: mini-paas-alerts, namespace: niu-service}
+spec:
+  schedule: '* * * * *'
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 50 # 启动任务的截止时间，单位秒
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 55
+      backoffLimit: 0
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: true
+          serviceAccountName: system-alert-reader
+          imagePullSecrets: [{name: registry-credentials}]
+          containers:
+            - name: task
+              image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.3.7
+              command: ['python', '-m', 'app.cli', 'evaluate-system-alerts']
+              envFrom:
+                - configMapRef: {name: backend-config}
+                - secretRef: {name: backend-db-secret}
+                - configMapRef: {name: knowledge-config}
+                - secretRef: {name: knowledge-secret, optional: true}
+                - secretRef: {name: backend-agent-secret, optional: true}
+                - secretRef: {name: backend-checkpoint-secret, optional: true}
+              resources:
+                requests: {cpu: 100m, memory: 128Mi}
+                limits: {cpu: '1', memory: 512Mi}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: mini-paas-log-cleanup, namespace: niu-service}
+spec:
+  schedule: '15 3 * * *'
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 50
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 180
+      backoffLimit: 0
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          serviceAccountName: system-alert-reader
+          imagePullSecrets: [{name: registry-credentials}]
+          containers:
+            - name: task
+              image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.3.7
+              command: ['python', '-m', 'app.cli', 'cleanup-system-logs']
+              envFrom:
+                - configMapRef: {name: backend-config}
+                - secretRef: {name: backend-db-secret}
+              resources:
+                requests: {cpu: 100m, memory: 128Mi}
+                limits: {cpu: '1', memory: 512Mi}

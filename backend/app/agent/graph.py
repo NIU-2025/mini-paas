@@ -229,7 +229,7 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
     # A server-seeded knowledge call uses the same limits and audited tool node as model calls.
     def start(state: AgentState):
         last = state['messages'][-1] if state.get('messages') else None
-        if isinstance(last, AIMessage) and len(last.tool_calls) == 1 and last.tool_calls[0]['name'] in ('search_knowledge', 'get_platform_user_count'):
+        if isinstance(last, AIMessage) and len(last.tool_calls) == 1 and last.tool_calls[0]['name'] in ('search_knowledge','get_platform_user_count','get_log_event_detail','diagnose_agent_run'):
             return route(state)
         return 'model'
 

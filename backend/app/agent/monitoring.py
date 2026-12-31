@@ -133,14 +133,17 @@ def metrics(db, owner_id, days, scope, until):
 
 def run_info(run, summary):
     return dict(id=run.id, user_id=run.user_id, conversation_id=run.conversation_id, status=run.status,
+                health_status=run.health_status or 'unknown', failure_step_id=run.failure_step_id,
                 model_name=identifier(run.model_name), prompt_version=run.prompt_version, trace_id=run.trace_id,
                 error_code=run.error_code, duration_ms=run.duration_ms, created_at=run.created_at,
                 started_at=run.started_at, finished_at=run.finished_at, approval_wait_ms=run.approval_wait_ms,
                 accounting_incomplete=run.accounting_incomplete, total_tokens=summary['llm']['total_tokens'], **summary)
 
 
-def run_page(db, page, page_size, *, owner_id, days, scope, until, admin=False):
+def run_page(db, page, page_size, *, owner_id, days, scope, until, admin=False, health=None):
     conditions, limits = window(owner_id, days, scope, until)
+    if health:
+        conditions = [*conditions, func.coalesce(Run.health_status, 'unknown') == health]
     total = db.scalar(select(func.count(Run.id)).where(*conditions))
     query = select(Run).where(*conditions).order_by(Run.created_at.desc(), Run.id.desc())
     query = query.offset((page - 1) * page_size).limit(page_size)
@@ -154,7 +157,7 @@ def run_page(db, page, page_size, *, owner_id, days, scope, until, admin=False):
 
 
 def _row(obj, run):
-    data = {col.name: getattr(obj, col.name) for col in obj.__table__.columns}
+    data = {col.name: getattr(obj, col.name) for col in obj.__table__.columns if col.name != 'error_detail'}
     if data['status'] == 'started' and run.status in FINAL:
         data['status'] = 'unknown'
     return data

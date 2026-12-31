@@ -1,4 +1,5 @@
 """Kubernetes reads for the monitoring service. Never mutate cluster resources."""
+from app.services.system_logs import observe as observe_event
 from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 from app.services.namespace_service import make_clients
@@ -32,6 +33,7 @@ def namespace_exists(core, name):
         raise
 
 
+@observe_event('monitoring', 'kubernetes', failures_only=True)
 def cluster_snapshot(core):
     nodes = core.list_node(_request_timeout=TIMEOUT).items
     pods = core.list_pod_for_all_namespaces(_request_timeout=TIMEOUT).items
@@ -43,6 +45,7 @@ def namespace_pods(core, namespace):
     return core.list_namespaced_pod(namespace, _request_timeout=TIMEOUT).items
 
 
+@observe_event('monitoring', 'kubernetes', failures_only=True)
 def node_snapshot(core, name):
     node = core.read_node(name, _request_timeout=TIMEOUT)
     pods = core.list_pod_for_all_namespaces(field_selector=f'spec.nodeName={name}', _request_timeout=TIMEOUT).items
@@ -78,6 +81,7 @@ def owned_pods(core, owner, instance):
     return sorted(pods, key=lambda p: str(p.metadata.creation_timestamp or ''), reverse=True)
 
 
+@observe_event('monitoring', 'kubernetes', failures_only=True)
 def read_pod(core, namespace, name):
     return core.read_namespaced_pod(name, namespace, _request_timeout=TIMEOUT)
 
@@ -107,6 +111,7 @@ def conditions(node):
              'last_transition': getattr(c, 'last_transition_time', None)} for c in node.status.conditions or []]
 
 
+@observe_event('monitoring', 'kubernetes', failures_only=True)
 def logs(core, pod, container, tail_lines):
     if not 1 <= tail_lines <= 500:
         raise ValueError('invalid line count')
@@ -128,6 +133,7 @@ def event_row(event):
             'time': event.last_timestamp or event.event_time or event.metadata.creation_timestamp}
 
 
+@observe_event('monitoring', 'kubernetes', failures_only=True)
 def events(core, obj, is_node=False):
     uid = obj.metadata.uid
     if not uid:
@@ -164,6 +170,7 @@ def component_name(obj):
     return None
 
 
+@observe_event('monitoring', 'kubernetes', failures_only=True)
 def components(core):
     apps = client.AppsV1Api()
     rows = {name: {'name': name, 'pods': [], 'controllers': [], 'events': []} for name in COMPONENTS}

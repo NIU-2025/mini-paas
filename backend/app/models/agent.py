@@ -59,6 +59,9 @@ class AgentMemory(Base):
 
 class AgentRun(Base):
     __tablename__ = 'agent_runs'
+    health_status = mapped_column(String(64))
+    failure_step_id = mapped_column(String(64))
+    failure_event_id = mapped_column(String(64))
     __table_args__ = (UniqueConstraint('user_id', 'request_id', name='uq_agent_run_request'),
                       Index('ix_agent_runs_conversation_created', 'conversation_id', 'created_at'),
                       Index('ix_agent_runs_user_created', 'user_id', 'created_at'),
@@ -217,6 +220,8 @@ class _AgentObservation:
 
 class AgentTraceStep(_AgentObservation, Base):
     __tablename__ = 'agent_trace_steps'
+    event_id = mapped_column(String(64))
+    error_detail = mapped_column(JSON(none_as_null=True))
     details = mapped_column(JSON(none_as_null=True), nullable=True)
     __table_args__ = (Index('ix_agent_steps_run_time', 'run_id', 'started_at', 'id'),
                       Index('ix_agent_steps_time', 'started_at'))

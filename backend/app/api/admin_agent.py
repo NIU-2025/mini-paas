@@ -84,8 +84,8 @@ def metrics(days: int = Query(7, ge=1, le=90), scope: Literal['period', 'all'] =
 def runs(page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=100),
          days: int = Query(7, ge=1, le=90), scope: Literal['period', 'all'] = 'period',
          until: datetime | None = None, user_id: int | None = Query(None, gt=0),
-         admin: User = Depends(require_admin), db: Session = Depends(get_db)):
-    return monitoring.run_page(db, page, page_size, owner_id=user_id, days=days, scope=scope, until=until, admin=True)
+         admin: User = Depends(require_admin), db: Session = Depends(get_db), health: str | None = None):
+    return monitoring.run_page(db, page, page_size, owner_id=user_id, days=days, scope=scope, until=until, admin=True, health=health)
 
 
 def _admin_run(run_id: str, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
@@ -98,6 +98,12 @@ def _admin_run(run_id: str, admin: User = Depends(require_admin), db: Session = 
 @router.get('/runs/{run_id}')
 def run_detail(run=Depends(_admin_run), db: Session = Depends(get_db)):
     return monitoring.run_info(run, monitoring.usage(db, [], runs=[run])[run.id])
+
+
+@router.get('/runs/{run_id}/diagnosis')
+def run_diagnosis(run=Depends(_admin_run), db: Session = Depends(get_db)):
+    from app.services.system_logs import diagnosis
+    return diagnosis(db,run)
 
 
 @router.get('/runs/{run_id}/steps')

@@ -112,6 +112,8 @@ def finish_run(db, user_id, conversation_id, run_id, status, content=None, error
             AgentToolExecution.execution_status=='started',AgentToolExecution.operation_id.is_(None))
             .values(execution_status='cancelled' if status=='cancelled' else 'failed',
                     error_code=error_code or 'RUN_CANCELLED',finished_at=now))
+    from app.services.system_logs import finish_health
+    finish_health(run,status)
     run.status = status
     run.error_code = error_code
     if token_usage is not None and not getattr(run, 'accounting_version', 0):
@@ -138,6 +140,7 @@ def recover_stale_runs(db, timeout_seconds):
         run = db.scalars(select(AgentRun).where(AgentRun.id == run_id).with_for_update()).first()
         if (run and run.status in ('queued', 'running') and (run.heartbeat_at or run.created_at) < cutoff and
                 (run.lease_until is None or run.lease_until < utcnow())):
+            run.health_status = 'interrupted'
             run.status = 'interrupted'
             run.error_code = 'RUN_INTERRUPTED'
             db.execute(update(AgentToolExecution).where(AgentToolExecution.run_id==run_id,

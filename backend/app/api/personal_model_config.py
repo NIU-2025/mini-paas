@@ -85,7 +85,15 @@ def test_personal(kind: str, user: User = Depends(authenticated_user), db: Sessi
             raise HTTPException(429, '连接测试过于频繁，请稍后重试')
         pointer.test_after = now + timedelta(seconds=10)
         db.commit()
-        return test_connection(snapshot)
+        from app.services.system_logs import emit_event
+        fields=dict(resource_id=snapshot.id,resource_type='personal_model_versions',model_kind=kind,model_name=snapshot.model_name)
+        try:
+            result=test_connection(snapshot)
+        except Exception as exc:
+            emit_event('model','model_test','failed',error=exc,dependency=kind,**fields)
+            raise
+        emit_event('model','model_test','succeeded',**fields)
+        return result
     except configs.ModelConfigError as exc:
         raise HTTPException(409, str(exc)) from None
     except ConnectionTestError as exc:

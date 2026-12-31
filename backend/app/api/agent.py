@@ -135,7 +135,25 @@ def list_messages(conversation_id: str, before_sequence: int | None = Query(None
             for item in reversed(messages)]
 
 
+class DiagnoseTarget(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    kind:Literal['event','incident','alert','run']
+    id:str=Field(min_length=1,max_length=64,pattern=r'^[a-zA-Z0-9_-]+$')
+
+
+def validate_target(user_id,target):
+    from app.models.system_logs import Event,Incident,Alert
+    with SessionLocal() as db:
+        user=db.get(User,user_id)
+        if not user or user.status!='active' or not any(r.role_code=='admin' for r in user.roles):
+            raise HTTPException(403,'仅管理员可发起日志诊断')
+        model={'event':Event,'incident':Incident,'alert':Alert,'run':AgentRun}[target.kind]
+        if not db.get(model,target.id):
+            raise HTTPException(404,'诊断目标不存在或已过期')
+
+
 class ChatRequest(BaseModel):
+    diagnose_target:DiagnoseTarget|None=None
     model_config = ConfigDict(extra='forbid')
     request_id: UUID
     message: str = Field(min_length=1, max_length=16000)
@@ -147,13 +165,13 @@ def _conversation_owned(user_id, conversation_id):
                           AgentConversation.user_id == user_id)).first() is not None
 
 
-def _prepare_run(user_id, conversation_id, request_id, message, version):
+def _prepare_run(user_id, conversation_id, request_id, message, version, diagnosing=False):
     from app.agent.tools.knowledge import question_kind
     from app.agent.prompts.manager import knowledge_available
     with SessionLocal() as db:
         try:
             run, created = begin_run(db, user_id, conversation_id, request_id, message, None, version,
-                personal_models=True, require_reranker=(knowledge_available() and question_kind(message) in ('document', 'technical')))
+                personal_models=True, require_reranker=(not diagnosing and knowledge_available() and question_kind(message) in ('document', 'technical')))
             return run.id, run.status, created
         except Exception:
             db.rollback()
@@ -175,10 +193,15 @@ async def chat(conversation_id: str, body: ChatRequest, request: Request, user: 
         raise HTTPException(status_code=422, detail=error.public_message) from None
     from app.agent.prompts.manager import load_prompt
     from app.agent.chat import event_stream, start_chat
+    from app.agent.tools.logs import TRIGGER
+    target=body.diagnose_target
+    if target:
+        await run_in_threadpool(validate_target,user_id,target)
+    diagnosing=bool(target or (TRIGGER.search(message) and any(r.role_code=='admin' for r in user.roles)))
     _, version = load_prompt()
     try:
         run_id, run_status, created = await run_in_threadpool(_prepare_run, user_id, conversation_id,
-                                                              str(body.request_id), message, version)
+                                                              str(body.request_id), message, version, **({'diagnosing':True} if diagnosing else {}))
     except ConversationNotFound:
         raise HTTPException(status_code=404, detail='对话不存在') from None
     except RunConflict:
@@ -190,7 +213,7 @@ async def chat(conversation_id: str, body: ChatRequest, request: Request, user: 
     from app.agent.titles import start_title
     start_title(user_id, conversation_id, run_id, message)
     queue = asyncio.Queue()
-    start_chat(user_id, conversation_id, run_id, queue, getattr(request.app.state, 'checkpointer', None))
+    start_chat(user_id,conversation_id,run_id,queue,getattr(request.app.state,'checkpointer',None),**({'diagnose_target':target} if target else {}))
     return StreamingResponse(event_stream(queue), media_type='text/event-stream', headers={
         'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no', 'Connection': 'keep-alive'})
 
@@ -214,8 +237,14 @@ def personal_metrics(days: int = Query(7, ge=1, le=90), scope: Literal['period',
 @router.get('/runs')
 def personal_runs(page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=100),
                   days: int = Query(7, ge=1, le=90), scope: Literal['period', 'all'] = 'period',
-                  until: datetime | None = None, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
-    return monitoring.run_page(db, page, page_size, owner_id=user.id, days=days, scope=scope, until=until)
+                  until: datetime | None = None, user: User = Depends(authenticated_user), db: Session = Depends(get_db), health: str | None = None):
+    return monitoring.run_page(db, page, page_size, owner_id=user.id, days=days, scope=scope, until=until, health=health)
+
+
+@router.get('/runs/{run_id}/diagnosis')
+def run_diagnosis(run_id:str,user:User=Depends(authenticated_user),db:Session=Depends(get_db)):
+    from app.services.system_logs import diagnosis
+    return diagnosis(db,_owned_run(db,user,run_id))
 
 
 @router.get('/runs/{run_id}/steps')

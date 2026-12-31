@@ -91,6 +91,16 @@ def dispatch(registry, db, user, run_id, conversation_id, tool_call_id, name, ar
             audit.finished_at = _now()
             audit.duration_ms = duration
         db.commit()
+        from app.services.system_logs import emit_event
+        from app.agent.retrieval_details import current
+        step = current.get()
+        if step and code and not step.error_detail:
+            step.set_error(code=code)
+        emit_event('tool','dispatch_result','denied' if code in ('NOT_FOUND','FORBIDDEN','INVALID_ARGUMENTS')
+                   else 'timed_out' if code=='TOOL_TIMEOUT' else status,
+                   run_id=run_id,tool_call_id=tool_call_id,tool=tool.name if tool else 'unknown',
+                   step_id=step.id if step else None,cause_event_id=(step.error_detail or {}).get('event_id') if step else None,
+                   code=code,duration_ms=duration)
         return {'ok': code is None, 'tool_name': name, 'data': data,
                 'error': None if code is None else {'code': code, 'message': message},
                 'duration_ms': duration}
@@ -129,6 +139,9 @@ def dispatch(registry, db, user, run_id, conversation_id, tool_call_id, name, ar
         return finish('MODEL_CONFIG', '知识库检索需要配置可用的个人重排序模型')
     except PermissionError:
         return finish('FORBIDDEN', '没有权限访问该资源')
-    except Exception:
+    except Exception as exc:
+        from app.agent.retrieval_details import current
+        if current.get():
+            current.get().set_error(exc, code='TOOL_ERROR')
         return finish('TOOL_ERROR', '查询暂时不可用')
     return finish(None, None, data)

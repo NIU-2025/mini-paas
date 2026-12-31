@@ -226,7 +226,9 @@ class KnowledgeRetriever:
                         [args.query], timeout=self.remaining(7))[0])
                     lanes['dense'] = self.timed('qdrant_dense', lambda: store.candidates(
                         filters, vector, cfg.knowledge_dense_top_k, max(1, int(self.remaining(6)))))
-                except Exception:
+                except Exception as exc:
+                    from app.services.system_logs import emit_event
+                    emit_event('rag','dense_unavailable','degraded',error=exc)
                     result['warnings'].append('语义召回不可用')
             if mode != 'dense':
                 try:
@@ -234,7 +236,10 @@ class KnowledgeRetriever:
                         raise ValueError
                     lanes['bm25'] = self.timed('qdrant_bm25', lambda: store.candidates(
                         filters, args.query, cfg.knowledge_bm25_top_k, max(1, int(self.remaining(6)))))
-                except Exception:
+                except Exception as exc:
+                    from app.services.system_logs import emit_event
+                    emit_event('rag','bm25_unavailable','degraded',dependency='qdrant',error=exc,
+                               code='BM25_INDEX_MISSING' if not lexical else 'BM25_QUERY_FAILED')
                     result['warnings'].append('BM25 全文索引或查询不可用')
         finally:
             store.client.close()
@@ -269,7 +274,9 @@ class KnowledgeRetriever:
                         [h['content'] for h in hits], self.remaining(cfg.reranker_timeout_seconds)))
                     hits = [hits[i] for i in order]
                     result['rerank_status'] = 'available'
-                except Exception:
+                except Exception as exc:
+                    from app.services.system_logs import emit_event
+                    emit_event('rag','rerank_fallback','degraded',dependency='reranker',error=exc)
                     result['rerank_status'] = 'unavailable'
                     result['warnings'].append('个人重排服务暂不可用，请检查地址、协议和密钥，已沿用召回顺序')
             else:

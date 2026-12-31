@@ -1,3 +1,4 @@
+from app.services.system_logs import observe as observe_event
 import logging
 import math
 import re
@@ -51,6 +52,7 @@ class EmbeddingClient:
         self.config = config
         self.post = post
 
+    @observe_event('embedding', 'embedding', success='completed')
     def embed(self, texts, *, timeout=45):
         c = self.config
         if not all((c.embedding_api_base_url, c.embedding_api_key, c.embedding_model, c.embedding_dimensions)):
@@ -68,6 +70,11 @@ class EmbeddingClient:
             raise IngestionError('embedding_connection', '向量服务连接失败或超时，请稍后再试', True) from None
         # Retries are scheduled by the durable job queue, including after a restart.
         status = response.status_code
+        from app.services.system_logs import emit_event
+        emit_event('model','embedding_request','succeeded' if 200 <= status < 300 else 'failed',
+                   dependency='embedding',model_kind='embedding',http_status=status,count=len(texts),
+                   provider_request_id=response.headers.get('x-request-id') if hasattr(response,'headers') else None,
+                   code=None if 200<=status<300 else f'EMBEDDING_HTTP_{status}')
         trace = response.headers.get('x-siliconcloud-trace-id', '-')
         if not re.fullmatch(r'[a-zA-Z0-9._:-]{1,128}', trace) or c.embedding_api_key in trace:
             trace = '-'

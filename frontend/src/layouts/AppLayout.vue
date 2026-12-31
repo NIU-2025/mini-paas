@@ -1,4 +1,5 @@
 <script setup>
+import SystemNotices from '../components/SystemNotices.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useUserStore } from '../stores/user'
@@ -88,7 +89,8 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
           <strong class="breadcrumb-current">{{ title }}</strong>
         </div>
         <div class="topbar-end">
-          <span class="workspace-label" :title="user.hasRole('admin') ? '管理员' : (user.namespaceName || '工作空间')">{{ user.hasRole('admin') ? '管理员' : (user.namespaceName || '工作空间') }}</span>
+          <SystemNotices v-if="user.hasRole('admin')" />
+          <span class="workspace-label"  :title="user.hasRole('admin') ? '管理员' : (user.namespaceName || '工作空间')">{{ user.hasRole('admin') ? '管理员' : (user.namespaceName || '工作空间') }}</span>
           <el-dropdown trigger="click">
             <button class="user-menu" aria-label="用户菜单">
               <span class="avatar avatar-small">{{ (user.user?.username || 'U').slice(0, 1).toUpperCase() }}</span>

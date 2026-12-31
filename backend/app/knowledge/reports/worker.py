@@ -1,4 +1,5 @@
 """Report and snapshot queue. Only ingestion workers perform OCR and vector writes."""
+from app.services.system_logs import observe as observe_event
 import logging
 import time
 from datetime import timedelta
@@ -95,6 +96,7 @@ def heartbeat(lease, stop):
             log.warning('Heartbeat failed task=%s', lease.id)
 
 
+@observe_event('report', None, success='completed')
 def process(lease):
     with SessionLocal() as db:
         run = locked(db, lease)

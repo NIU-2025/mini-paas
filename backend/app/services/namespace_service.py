@@ -98,6 +98,10 @@ def provision_resource_limits(core, namespace, user_quota):
         patch(name, namespace, body, _request_timeout=8)
 
 # 
+from app.services.system_logs import observe as observe_event, emit_event
+
+
+@observe_event('namespace','kubernetes',success='completed')
 def provision_user_namespace(db, user) -> bool:
     user_id, username, namespace = user.id, user.username, user.namespace_name
     snapshot = None
@@ -176,6 +180,7 @@ def provision_user_namespace(db, user) -> bool:
         return True
     except Exception as error:
         # API exceptions can contain response bodies; never log them.
+        emit_event('namespace','provision','failed',dependency='kubernetes',error=error,namespace=namespace,target_user_id=user_id)
         logger.warning('Namespace provisioning failed: %s', type(error).__name__)
         db.rollback()
         if snapshot is not None:

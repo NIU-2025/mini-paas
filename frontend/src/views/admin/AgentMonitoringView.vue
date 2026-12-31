@@ -8,6 +8,13 @@ import { monitoringApi } from '../../api/agent'
 import { coverage, tokenCoverage, traceTiming, formatRunTime, formatTokens, loadRunPage, rate, runPageSize, runStatus, seconds, statusTone, tokenHint, traceName } from '../../utils/agent-monitoring'
 import { statusLabel } from '../../utils/platformOperation'
 
+import client from '../../api/client'
+const healthLabels={normal:'正常',failed:'失败',degraded:'已降级',partial:'部分完成',interrupted:'已中断',unknown:'未采集',in_progress:'进行中',recovered:'已恢复',cancelled:'已取消'}
+const healthFilter=ref(''),diagnosis=ref()
+function locate(id) {
+  const node=document.getElementById('trace-'+id)
+  if(node){node.open=true;node.scrollIntoView({block:'center'});node.querySelector('summary')?.focus()}
+}
 const admin = useUserStore().hasRole('admin')
 const route = useRoute()
 const api = monitoringApi(admin)
@@ -44,7 +51,7 @@ async function refresh(target = 1) {
     ...(admin && userId.value ? { user_id:userId.value } : {}),
   }
   try {
-    const [summary, list] = await Promise.all([api.metrics(query), loadRunPage(p => api.runs({ ...p, ...query }), target)])
+    const [summary, list] = await Promise.all([api.metrics(query), loadRunPage(p => api.runs({ ...p, ...query, health:healthFilter.value||undefined }), target)])
     if (current !== revision) return
     range = query
     metrics.value = summary
@@ -112,6 +119,10 @@ async function loadRemote() {
   } finally { if (!signal.aborted) remoteLoading.value = false }
 }
 function openTrace(row) {
+  diagnosis.value=null
+  client.get((admin?'/admin':'')+'/agent/runs/'+row.id+'/diagnosis').then(({data})=>{
+    if(run.value?.id===row.id)diagnosis.value=data
+  }).catch(()=>{if(run.value?.id===row.id)diagnosis.value={safe_summary:'诊断信息暂不可用'}})
   cancel()
   run.value = row
   open.value = true
@@ -169,7 +180,10 @@ onUnmounted(() => { revision++; cancel() })
       <div><h1>助手监控</h1><p>{{ admin ? '平台' : '个人' }}运行记录 · 按运行创建时间统计保留数据</p></div>
       <div class="page-actions">
         <el-input-number v-if="admin" v-model="userId" :min="1" :precision="0" :controls="false" placeholder="全部用户 ID" aria-label="用户 ID" @change="refresh()" />
-        <el-select v-model="days" aria-label="时间范围" style="width: 150px" @change="refresh()">
+        <el-select v-model="healthFilter" clearable placeholder="运行健康状态" style="width:150px" @change="refresh()">
+          <el-option v-for="(v,k) in healthLabels" :key="k" :label="v" :value="k"/>
+        </el-select>
+        <el-select v-model="days"  aria-label="时间范围" style="width: 150px" @change="refresh()">
           <el-option v-for="[n,label] in ranges" :key="n" :value="n" :label="label" />
         </el-select>
         <el-button :loading="loading" @click="refresh()">刷新</el-button>
@@ -214,7 +228,8 @@ onUnmounted(() => { revision++; cancel() })
           <el-table-column label="创建时间" min-width="170"><template #default="{row}">{{ formatRunTime(row.created_at) }}</template></el-table-column>
           <el-table-column v-if="admin" prop="username" label="用户名" min-width="100" show-overflow-tooltip />
           <el-table-column label="状态" min-width="106"><template #default="{row}"><el-tag :type="statusTone(row.status)">{{ runStatus(row.status) }}</el-tag></template></el-table-column>
-          <el-table-column label="执行耗时" min-width="110"><template #default="{row}">{{ duration(row.duration_ms) }}</template></el-table-column>
+          <el-table-column label="健康状态 / 异常摘要" min-width="155"><template #default="{row}">{{ healthLabels[row.health_status]||'未采集' }} {{ row.error_code }}</template></el-table-column>
+          <el-table-column label="执行耗时"  min-width="110"><template #default="{row}">{{ duration(row.duration_ms) }}</template></el-table-column>
           <el-table-column v-for="[key,label] in fields" :key="key" :label="'LLM '+label+' Token'" min-width="146" align="right">
             <template #default="{row}"><span :title="tokenHint(row.llm[key],row.llm)">{{ formatTokens(row.llm[key]) }}</span></template>
           </el-table-column>
@@ -238,6 +253,25 @@ onUnmounted(() => { revision++; cancel() })
           <div v-for="(issue,index) in usageIssues" :key="index" class="issue">{{ issue }}</div>
         </section>
         <p>{{ run.id }} {{ run.error_code }}</p>
+        <section v-if="diagnosis">
+          <h3>异常诊断 · {{ healthLabels[diagnosis.health_status] }}</h3>
+          <p>{{ diagnosis.safe_summary }}</p>
+          <p v-for="item in diagnosis.operations" :key="item.sequence">
+            第 {{ item.sequence }} 项 · {{ item.action }} · {{ item.status }} {{ item.error_code }}
+            <router-link v-if="admin && item.operation_id" :to="{path:'/admin/logs',query:{tab:'correlations',operation_id:item.operation_id}}">操作日志</router-link>
+          </p>
+          <template v-if="admin">
+            <router-link :to="{path:'/admin/logs',query:{tab:'correlations',run_id:run.id}}">关联日志</router-link>　
+            <router-link :to="{path:'/agent',state:{diagnosis:{kind:'run',id:run.id}}}">AI 只读诊断</router-link>
+          </template>
+          <article v-for="issue in [...(diagnosis.failure_steps||[]),...(diagnosis.degraded_steps||[]),...(diagnosis.recovered_steps||[])]" :key="issue.step_id || issue.event_id">
+            <b>{{ traceName(issue.stage) }} · {{ issue.diagnostic_code }}</b>
+            <p>已确认事实 · {{ issue.confirmed_facts.join(' · ') }}</p>
+            <p>可能原因 · {{ issue.possible_causes.join('；') }}</p>
+            <p>建议检查 · {{ issue.suggested_checks.join('；') }}</p>
+            <el-button v-if="issue.step_id" link type="primary" @click="locate(issue.step_id)">定位步骤</el-button>
+          </article>
+        </section>
         <p v-if="run.accounting_incomplete">本次运行存在用量记录缺失。</p>
         <p v-if="run.accounting_source==='legacy'">历史记录未采集逐次用量和详细步骤。</p>
         <p v-if="remoteLoading">远程 Trace 加载中…</p>
@@ -254,7 +288,7 @@ onUnmounted(() => { revision++; cancel() })
           <div v-if="run.approval_wait_ms">执行耗时已扣除审批等待 {{ duration(run.approval_wait_ms) }}。</div>
           <div v-if="timing.uncovered > 0">未覆盖时间包括步骤之间的间隔和未采集时段。</div>
         </div>
-        <details v-for="s in timeline" :key="s.id" class="step" :class="{ child:s.parent }">
+        <details :id="'trace-'+s.id" v-for="s in timeline"  :key="s.id" class="step" :class="{ child:s.parent }">
           <summary>
             <strong><span v-if="s.searchNumber">检索 {{ s.searchNumber }} · </span>{{ retrievalName(s.stage_code) || traceName(s.stage_code) }} {{ s.tool_name }}</strong>
             <span v-if="retrievalName(s.stage_code)"> · {{ retrievalSummary(s) }}</span>

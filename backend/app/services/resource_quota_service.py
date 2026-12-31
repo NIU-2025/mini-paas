@@ -1,3 +1,4 @@
+from app.services.system_logs import observe as observe_event
 from types import SimpleNamespace
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -70,6 +71,7 @@ def check_synced(quota):
         raise QuotaError('resource_quota_sync_pending', '资源配额正在同步')
 
 
+@observe_event('quota', None, success='completed')
 def reserve_instance_resources(db, quota, instance, cpu, memory, storage):
     if quota.user_id != instance.user_id or min(cpu, memory, storage) <= 0:
         raise QuotaError('resource_allocation_invalid', '资源预留参数无效')
@@ -86,6 +88,7 @@ def reserve_instance_resources(db, quota, instance, cpu, memory, storage):
     quota.storage_allocated_gib += storage
 
 
+@observe_event('quota', None, success='completed')
 def release_instance_resources(db, quota, instance):
     if quota.user_id != instance.user_id:
         raise QuotaError('resource_allocation_owner_mismatch', '资源归属异常')
@@ -117,6 +120,7 @@ def serialize_user_quota(q):
             'fixed_limits': {'pods': settings.user_namespace_quota_pods, 'persistentvolumeclaims': settings.user_namespace_quota_pvcs}}
 
 
+@observe_event('quota', None, success='completed')
 def update_user_quota(quota, cpu, memory, storage):
     if (cpu < quota.cpu_allocated_millicores or memory < quota.memory_allocated_mib or storage < quota.storage_allocated_gib):
         raise QuotaError('resource_quota_below_allocated', '新配额不能低于当前已预留资源')
@@ -141,6 +145,7 @@ def audit_resource_allocation_totals(db, quota):
     return current != totals
 
 
+@observe_event('quota', None, success='completed')
 def sync_user_resource_quota(bind, user_id):
     # The advisory lock serializes all quota writers for a user. It is not a row lock.
     from app.models import User
@@ -189,6 +194,7 @@ def sync_user_resource_quota(bind, user_id):
             connection.commit()
 
 
+@observe_event('quota', None, success='completed')
 def reconcile_resource_quotas():
     from app.db.session import SessionLocal, engine
     with SessionLocal() as db:

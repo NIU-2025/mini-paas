@@ -1,3 +1,4 @@
+from app.services.system_logs import observe as observe_event
 from contextlib import asynccontextmanager
 from hashlib import sha256
 
@@ -14,6 +15,7 @@ def checkpoint_conninfo():
                          connect_timeout=settings.checkpoint_db_connect_timeout_seconds)
 
 
+@observe_event('agent', 'postgresql', success='succeeded')
 async def migrate_checkpoints():
     from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
     async with AsyncPostgresSaver.from_conn_string(checkpoint_conninfo()) as saver:

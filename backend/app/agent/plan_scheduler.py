@@ -1,4 +1,5 @@
 """One fenced segment per plan. Never wait for Kubernetes reconciliation under a lease."""
+from app.services.system_logs import observe as observe_event
 import asyncio
 from sqlalchemy import select
 from app.agent.operation_plans import (VERSION, DONE, Item, Plan, load_plan, plan_info, sync_external,
@@ -136,6 +137,7 @@ def _prepare(user_id, conversation_id, run_id, call, fence):
             db.commit()
 
 
+@observe_event('plan', None, success='completed')
 async def dispatch_batch(step, work, fence):
     semaphore = asyncio.Semaphore(min(3, settings.agent_max_parallel_write_operations))
 
@@ -169,6 +171,7 @@ def matches_interrupt(snapshot, plan_id):
                 interrupts == [{'plan_id': plan_id}])
 
 
+@observe_event('plan', None, success='completed')
 async def schedule(run_id, plan_id, owner, epoch, saver):
     from app.agent.graph import build_graph
     from langgraph.types import Command

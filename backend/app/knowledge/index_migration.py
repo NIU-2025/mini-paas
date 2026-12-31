@@ -1,4 +1,5 @@
 """Resumable blue/green build. Each transaction owns one bounded, idempotent step."""
+from app.services.system_logs import observe as observe_event
 import logging
 import time
 from datetime import timedelta
@@ -39,6 +40,7 @@ def own_collection(row, store):
     require(row.collection == store.name and marker(store) == row.marker, '集合归属校验失败，已拒绝操作')
 
 
+@observe_event('embedding', 'qdrant', success='completed')
 def prepare_target(db, row, cfg, store):
     probe(cfg)
     registered = db.scalar(select(KnowledgeIndex).where(KnowledgeIndex.collection_name == row.collection))
@@ -165,6 +167,7 @@ def validate_source(db, row):
     require(not db.scalar(invalid.limit(1)), '当前文档缺少有效版本')
 
 
+@observe_event('embedding', 'qdrant', success='completed')
 def verify_target(db, row, cfg, store):
     validate_source(db, row)
     def chunks_for(version):
@@ -187,6 +190,7 @@ def clear_stage(db, row):
         db.execute(delete(model).where(model.generation_id == row.id))
 
 
+@observe_event('embedding', 'qdrant', success='completed')
 def switch(db, row, store, state):
     require(state.frozen and state.job_id == row.id and state.active_id == row.source_id and not state.cancel,
             '切换条件已变化')
@@ -227,6 +231,7 @@ def switch(db, row, store, state):
     audit(db, row.actor_id, 'switch', row)
 
 
+@observe_event('embedding', 'qdrant', success='completed')
 def stop(db, row, state, status, message=None):
     if state.job_id != row.id:
         return
@@ -327,6 +332,7 @@ def step(db):
     return True
 
 
+@observe_event('embedding', 'qdrant', success='completed')
 def cleanup(db):
     now = utcnow()
     expired = db.scalar(select(Generation).where(Generation.status == 'draft',

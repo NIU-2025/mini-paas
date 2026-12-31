@@ -1,4 +1,5 @@
 """Only configured registries and server-selected repositories are contacted."""
+from app.services.system_logs import observe as observe_event
 from hashlib import sha256
 from ipaddress import ip_address
 import re
@@ -113,6 +114,7 @@ def pod_registry_endpoint():
     return url, []
 
 
+@observe_event('registry', 'registry', success='completed')
 def inspect_image(ref, fingerprint, ssh):
     """None means the tag is absent. Any other failure must prevent an overwrite."""
     if ref.split(':')[-1] != 'fp-' + fingerprint:

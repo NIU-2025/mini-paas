@@ -355,6 +355,8 @@ def build_registry(*, enable_writes=False, catalog=False):
     register_knowledge(registry, catalog=catalog)
     from app.agent.tools.platform_ops import register as register_platform_ops
     register_platform_ops(registry, Input)
+    from .logs import register as register_logs
+    register_logs(registry)
     from app.schemas.platform_action import WRITES, scope, approval_only
     for name, (_, schema, description) in WRITES.items():
         registry.register(Tool(name, description, schema, approval_only, frozenset({'admin'}),
