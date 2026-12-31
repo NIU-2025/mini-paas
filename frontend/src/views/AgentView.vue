@@ -1,6 +1,15 @@
 <script setup>
 import { useRoute as useDiagnosisRoute } from 'vue-router'
 const diagnosisTarget=useDiagnosisRoute().query.diagnose
+function takeTarget(){
+  const legacy=typeof diagnosisTarget==='string' && /^(event|incident|alert|run)_id=([a-f0-9-]{36})$/.exec(diagnosisTarget)
+  const target=window.history.state?.diagnosis || (legacy && {kind:legacy[1],id:legacy[2]})
+  if(!target || !['event','incident','alert','run'].includes(target.kind)||!/^[a-zA-Z0-9_-]{1,64}$/.test(target.id))return
+  const url=new URL(location.href)
+  url.searchParams.delete('diagnose')
+  window.history.replaceState({...window.history.state,diagnosis:null,current:url.pathname+url.search},'',url)
+  return {kind:target.kind,id:target.id}
+}
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { marked } from 'marked'
@@ -217,7 +226,7 @@ function requestId() {
   const h = Array.from(bytes, x => x.toString(16).padStart(2, '0')).join('')
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
 }
-async function send(retry = false) {
+async function send(retry = false, target = null) {
   const text = retry ? pendingRequest.value?.message : input.value.trim()
   if (!text || composerDisabled.value) return
   try {
@@ -231,7 +240,7 @@ async function send(retry = false) {
     if (retry) answer.content = ''
     plan.value = null; approvals.value = []
     input.value = ''; busy.value = true; runId.value = null; stage.value = '正在连接'
-    if (!retry) pendingRequest.value = { request_id: requestId(), message: text }
+    if (!retry) pendingRequest.value = { request_id: requestId(), message: text, ...(target?{diagnose_target:target}:{}) }
     let terminalEvent = false, existingRun = false
     await agent.chat(id, pendingRequest.value, ({ event, data }) => {
       if (event === 'run_started') runId.value = data.run_id
@@ -375,16 +384,20 @@ function scheduleCheck() {
 
 let countdown
 onMounted(() => {
-  if(typeof diagnosisTarget==='string' && /^(event_id|incident_id|run_id)=[a-f0-9-]{36}$/.test(diagnosisTarget)){
-    input.value='只读诊断：请分析 '+diagnosisTarget+' 的已确认事实、可能原因和建议检查。'
-  }
+  const target=useUserStore().hasRole('admin') && takeTarget()
   observer = new ResizeObserver(scrollToLatest)
   observer.observe(messageStack.value)
   observer.observe(messageList.value)
   const initial = selection
   refresh().then(() => {
     if (selection !== initial || lifetime.signal.aborted) return
-    if (diagnosisTarget && input.value.startsWith('只读诊断：')) return create()
+    if(target)return create().then(async()=>{
+      if(!current.value||lifetime.signal.aborted)return
+      const label={event:'这条日志',alert:'这次告警',incident:'这组异常',run:'这次助手运行'}[target.kind]
+      input.value='请分析'+label+'的原因和影响，判断是否需要处理，并给出优先建议。'
+      await nextTick()
+      return send(false,target)
+    })
     const lastId = sessionStorage.getItem('mini-paas-agent-conversation')
     const item = conversations.value.find(c => c.id === lastId) || conversations.value.find(c => c.active_run_id)
     if (item) select(item)

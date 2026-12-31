@@ -309,3 +309,219 @@ class Logs(unittest.TestCase):
                 run.status = 'failed'
             with self.sessions() as db:
                 self.assertEqual(db.get(AgentRun, 'r').health_status, 'failed')
+
+    def test_missing_auth_is_one_request_without_identity(self):
+        app = FastAPI()
+        app.add_middleware(logs.RequestLog)
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: None
+        with (
+            patch.object(logs.settings, 'system_logs_enabled', True),
+            patch.object(logs, 'start'),
+            patch.object(logs, 'pending') as queue,
+        ):
+            result = TestClient(app).get('/admin/logs/notifications')
+            self.assertEqual(result.status_code, 401)
+            self.assertEqual(queue.put_nowait.call_count, 1)
+            fields = queue.put_nowait.call_args.args[0]
+            self.assertEqual(fields['error_code'], 'AUTH_TOKEN_MISSING')
+            self.assertNotIn('actor_user_id', fields)
+            self.assertEqual(fields['category'], 'system')
+
+    def test_semantic_page_and_diagnosis(self):
+        from app.agent.tools.logs import lookup, SCHEMAS
+
+        self.user.roles = [SimpleNamespace(role_code='admin')]
+        with self.sessions.begin() as db:
+            for n, level in enumerate(['INFO', 'WARNING']):
+                db.add(
+                    Event(
+                        id=str(n),
+                        occurred_at=now(),
+                        module='logs',
+                        stage_code='request',
+                        outcome='denied' if n else 'succeeded',
+                        level=level,
+                        http_status=401 if n else 200,
+                        category='system' if n else 'technical',
+                        error_code='AUTH_TOKEN_EXPIRED' if n else None,
+                        attributes={'route': '/admin/logs/notifications'},
+                    )
+                )
+        response = self.client.get('/admin/logs/events').json()
+        self.assertEqual(response['total'], 1)
+        self.assertIn('过期', response['items'][0]['description'])
+        self.assertTrue(response['items'][0]['occurred_at'].endswith('+00:00'))
+        self.assertEqual(self.client.get('/admin/logs/events?category=technical').json()['total'], 1)
+        with self.sessions() as db:
+            name = 'get_log_event_detail'
+            data = lookup(name, db, self.user, SCHEMAS[name](event_id='1'))
+            self.assertEqual(data['same_event_count'], 1)
+            self.assertFalse(data['diagnostic']['possible_causes'])
+
+    def test_rule_evidence(self):
+        from app.services.log_status import rule_list
+
+        with self.sessions.begin() as db:
+            seed(db)
+            stamp = now()
+            rule = db.get(Rule, 'agent')
+            rule.evaluated_at = stamp
+            rule.evaluation_state = 'checked'
+            for i, v in enumerate((20, 30)):
+                observe(
+                    db,
+                    rule,
+                    'platform',
+                    v,
+                    stamp + timedelta(minutes=i),
+                    measurement=dict(total=10, failed=i + 2),
+                )
+            alert = db.scalar(sa.select(Alert))
+            self.assertEqual(alert.trigger_details['failed'], 2)
+            self.assertEqual(alert.latest_details['failed'], 3)
+            self.assertEqual(
+                next(r for r in rule_list(db)['items'] if r['id'] == 'agent')['evaluation_state'], 'firing'
+            )
+
+    def test_business_migration(self):
+        from pathlib import Path
+        from importlib.util import spec_from_file_location, module_from_spec
+        from alembic.operations import Operations
+        from alembic.migration import MigrationContext
+
+        path = Path(__file__).parents[1] / 'alembic/versions/20261230_20_business_logs.py'
+        spec = spec_from_file_location('business_revision', path)
+        revision = module_from_spec(spec)
+        spec.loader.exec_module(revision)
+        with sa.create_engine('sqlite://').begin() as db:
+            for name in revision.fields:
+                db.exec_driver_sql('CREATE TABLE ' + name + ' (id INTEGER PRIMARY KEY)')
+                db.exec_driver_sql('INSERT INTO ' + name + ' VALUES (1)')
+            revision.op = Operations(MigrationContext.configure(db))
+            revision.upgrade()
+            revision.upgrade()
+            self.assertEqual(db.exec_driver_sql('SELECT id,category FROM system_log_events').one(), (1, None))
+            revision.downgrade()
+            self.assertEqual(db.exec_driver_sql('SELECT * FROM system_log_events').one(), (1,))
+
+    def test_controller_change_snapshot(self):
+        from app.services.log_business import snapshot
+
+        data = snapshot(
+            dict(
+                api_key='secret',
+                changes=[
+                    dict(label='image', before='app:v1', after='app:v2', raw='secret'),
+                    dict(label='password', after='secret'),
+                ],
+            )
+        )
+        self.assertEqual(
+            data, {'changes': [dict(label='image', before='app:v1', after='app:v2', container=None)]}
+        )
+
+    def test_diagnosis_target(self):
+        from app.api.agent import ChatRequest
+        from pydantic import ValidationError
+
+        with self.assertRaises(ValidationError):
+            ChatRequest(
+                request_id=logs.uid(),
+                message='分析',
+                diagnose_target=dict(kind='event', id='x', role='admin'),
+            )
+
+    def test_orm_snapshot_and_safe_changes(self):
+        from app.models.agent import OperationAudit
+        from app.services.log_business import controller_changes
+
+        def document(v):
+            return dict(
+                spec=dict(
+                    template=dict(
+                        spec=dict(
+                            containers=[
+                                dict(name='main', image=v, env=[dict(name='PASSWORD', value='secret' + v)])
+                            ]
+                        )
+                    )
+                )
+            )
+
+        changes = controller_changes(document('a:1'), document('a:2'))
+        self.assertEqual(changes, [dict(label='image', before='a:1', after='a:2', container='main')])
+        logs.install(self.sessions)
+        OperationAudit.__table__.create(self.sessions.kw['bind'])
+        with (
+            patch.object(logs.settings, 'system_logs_enabled', True),
+            patch.object(logs, 'start'),
+            patch.object(logs, 'pending') as queue,
+        ):
+            with self.sessions.begin() as db:
+                db.add(
+                    OperationAudit(
+                        id=42,
+                        operation_id='op',
+                        source='agent',
+                        actor_user_id=2,
+                        target_user_id=3,
+                        actor_name_snapshot='admin',
+                        target_name_snapshot='owner',
+                        action_type='controller_image',
+                        resource_type='platform_controller',
+                        resource_name='frontend',
+                        namespace_snapshot='niu-service',
+                        request_payload={
+                            'platform_preview': {'changes': changes},
+                            'arguments': {'container_name': 'main', 'kind': 'Deployment'},
+                        },
+                        payload_hash='h',
+                        approval_status='approved',
+                        execution_status='accepted',
+                        created_at=now(),
+                        updated_at=now(),
+                    )
+                )
+            values = queue.put_nowait.call_args.args[0]
+            self.assertEqual(values['business']['changes'], changes)
+            self.assertEqual(values['actor_name'], 'admin')
+            self.assertEqual(values['target_user_id'], 3)
+            self.assertNotIn('secret', str(values))
+
+    def test_detector_summary_without_external_probes(self):
+        from app.services import system_alerts as alerts
+        from app.services.log_status import service
+
+        with self.sessions.begin() as db:
+            alerts.seed(db)
+            for rule in db.scalars(sa.select(Rule)):
+                rule.enabled = rule.id == 'mysql'
+        with (
+            patch.object(alerts, 'SessionLocal', self.sessions),
+            patch.object(alerts, 'ping', return_value=0),
+            patch.object(alerts.cfg, 'system_alerts_enabled', True),
+        ):
+            alerts.evaluate()
+        with self.sessions() as db:
+            result = service(db)
+            self.assertEqual(result['expected'], 1)
+            self.assertEqual(result['counts']['completed'], 1)
+            self.assertEqual(result['state'], 'completed')
+
+    def test_alert_target_fact_access(self):
+        from app.agent.tools.logs import lookup, SCHEMAS
+
+        name = 'get_log_event_detail'
+        with self.sessions.begin() as db:
+            seed(db)
+            stamp = now()
+            observe(db, db.get(Rule, 'agent'), 'platform', 40, stamp, measurement=dict(total=10, failed=4))
+            alert = db.scalar(sa.select(Alert))
+            args = SCHEMAS[name](alert_id=alert.id)
+            with self.assertRaises(PermissionError):
+                lookup(name, db, self.user, args)
+            self.user.roles = [SimpleNamespace(role_code='admin')]
+            result = lookup(name, db, self.user, args)
+            self.assertEqual(result['target']['trigger_details']['failed'], 4)
+            self.assertIn('20%', result['target']['condition'])

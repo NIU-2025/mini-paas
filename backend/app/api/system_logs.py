@@ -13,6 +13,20 @@ from app.services import system_logs as logs
 from app.services.system_alerts import seed
 
 
+from app.services import log_business as business, log_status
+from app.models import User, Instance
+from sqlalchemy import cast, String, and_
+from functools import wraps
+
+
+def output(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        return business.utc_json(fn(*args, **kwargs))
+
+    return wrapped
+
+
 class LogRoute(APIRoute):
     def get_route_handler(self):
         original = super().get_route_handler()
@@ -61,6 +75,10 @@ class Filters(BaseModel):
     hours: int = Field(24, ge=1, le=2160)
     time_from: datetime | None = None
     time_to: datetime | None = None
+    category: Literal['business', 'technical', 'system'] | None = None
+    semantic_code: str | None = Field(None, max_length=96)
+    username: str | None = Field(None, max_length=128)
+    resource_name: str | None = Field(None, max_length=255)
     keyword: str | None = Field(None, max_length=80)
     page: int = Field(1, ge=1, le=10000)
     page_size: int = Field(20, ge=1, le=100)
@@ -106,36 +124,105 @@ def conditions(f, correlated=False):
     f.time_from, f.time_to = start, end
     terms = [Event.occurred_at >= start, Event.occurred_at < end]
     for k, v in f.model_dump(exclude_none=True).items():
+        if k in ('resource_name', 'category'):
+            continue
+        if k == 'module' and v == 'logs':
+            terms.append(
+                or_(
+                    Event.module == 'logs',
+                    and_(
+                        Event.stage_code == 'request',
+                        Event.attributes['route'].as_string().contains('/logs/'),
+                    ),
+                )
+            )
+            continue
         if hasattr(Event, k) and v:
             terms.append(getattr(Event, k) == v)
-    if f.keyword:
+    if f.category:
+        legacy = (
+            Event.stage_code == 'request'
+            if f.category == 'technical'
+            else Event.module.in_(['alerts', 'monitoring', 'observability', 'jobs', 'system', 'namespace'])
+            if f.category == 'system'
+            else Event.module.not_in(['alerts', 'monitoring', 'observability', 'jobs', 'system', 'namespace'])
+        )
+        if f.category != 'technical':
+            legacy = and_(legacy, Event.stage_code != 'request')
+        terms.append(or_(Event.category == f.category, and_(Event.category.is_(None), legacy)))
+    elif not correlated and not any(getattr(f, k) for k in ID_FIELDS) and not f.error_code:
         terms.append(
             or_(
+                Event.level.in_(['WARNING', 'ERROR', 'CRITICAL']),
+                Event.category.in_(['business', 'system']),
+                and_(Event.category.is_(None), Event.stage_code != 'request'),
+            )
+        )
+    if f.username:
+        terms.append(
+            or_(
+                Event.actor_name.contains(f.username, autoescape=True),
+                and_(
+                    Event.actor_name.is_(None),
+                    Event.actor_user_id.in_(
+                        select(User.id).where(User.username.contains(f.username, autoescape=True))
+                    ),
+                ),
+            )
+        )
+    if f.resource_name:
+        terms.append(
+            or_(
+                Event.resource_name.contains(f.resource_name, autoescape=True),
+                and_(
+                    Event.resource_name.is_(None),
+                    Event.resource_type.in_(['instance', 'instances']),
+                    Event.resource_id.in_(
+                        select(cast(Instance.id, String)).where(
+                            Instance.name.contains(f.resource_name, autoescape=True)
+                        )
+                    ),
+                ),
+            )
+        )
+    if f.keyword:
+        matches = [k for k, v in business.STAGES.items() if f.keyword in v]
+        terms.append(
+            or_(
+                Event.stage_code.in_(matches),
                 *(
                     col.contains(f.keyword, autoescape=True)
                     for col in (
                         Event.message,
+                        Event.resource_name,
+                        Event.actor_name,
+                        Event.semantic_code,
                         Event.error_code,
                         Event.module,
                         Event.stage_code,
                         Event.resource_id,
                     )
-                )
+                ),
             )
         )
     return terms
 
 
 def page(db, q, index, size):
+    rows = db.scalars(q.offset((index - 1) * size).limit(size)).all()
+    items = business.present(db, rows) if rows and isinstance(rows[0], Event) else [dto(row) for row in rows]
+    if rows and isinstance(rows[0], Incident):
+        groups(db, items)
     return dict(
         total=db.scalar(select(func.count()).select_from(q.order_by(None).subquery())),
         page=index,
         page_size=size,
-        items=[dto(row) for row in db.scalars(q.offset((index - 1) * size).limit(size))],
+        items=items,
     )
 
 
 @router.get('/events')
+@output
 def events(f: Filters = Depends(), db=DB):
     result = page(
         db,
@@ -147,6 +234,7 @@ def events(f: Filters = Depends(), db=DB):
 
 
 @router.get('/correlations')
+@output
 def correlations(f: Filters = Depends(), db=DB):
     result = page(
         db,
@@ -157,7 +245,39 @@ def correlations(f: Filters = Depends(), db=DB):
     return dict(**result, time_from=f.time_from, time_to=f.time_to)
 
 
+def groups(db, items):
+    ids = [r['id'] for r in items]
+    affected = dict(
+        db.execute(
+            select(Event.incident_id, func.count(func.distinct(Event.target_user_id)))
+            .where(Event.incident_id.in_(ids))
+            .group_by(Event.incident_id)
+        ).all()
+    )
+    latest = {
+        e['id']: e
+        for e in business.present(
+            db, db.scalars(select(Event).where(Event.id.in_([r['last_event_id'] for r in items])))
+        )
+    }
+    for r in items:
+        e = latest.get(r['last_event_id'], {})
+        r.update(
+            affected_users=affected.get(r['id']) or None,
+            module_label=business.MODULES.get(r['module'], '平台服务'),
+            description=e.get('description', '历史异常'),
+            resource_name=e.get('resource_name'),
+        )
+
+
+@router.get('/detector')
+@output
+def detector():
+    return log_status.cluster()
+
+
 @router.get('/overview')
+@output
 def overview(f: Filters = Depends(), db=DB):
     terms = conditions(f)
 
@@ -182,42 +302,65 @@ def overview(f: Filters = Depends(), db=DB):
     return dict(
         time_from=f.time_from,
         time_to=f.time_to,
+        business_count=db.scalar(
+            select(func.count())
+            .select_from(Event)
+            .where(*conditions(f.model_copy(update={'category': 'business'})))
+        ),
+        modules_available=business.MODULES,
         total=sum(levels.values()),
         levels=levels,
         modules=counts(Event.module),
         errors=counts(Event.error_code, True),
         top_errors=[dict(error_code=k, count=n) for k, n in db.execute(top)],
         incidents=db.scalar(select(func.count()).select_from(Incident).where(Incident.status == 'pending')),
-        active=[dto(a) for a in db.scalars(active.order_by(Alert.last_at.desc()).limit(10))],
+        processing=db.scalar(
+            select(func.count()).select_from(Incident).where(Incident.status == 'processing')
+        ),
+        service=log_status.service(db),
+        active=[
+            log_status.decorate(dto(a)) for a in db.scalars(active.order_by(Alert.last_at.desc()).limit(10))
+        ],
         firing=db.scalar(select(func.count()).select_from(Alert).where(Alert.status == 'firing')),
         queue_depth=logs.pending.qsize(),
         dropped=logs.dropped,
         last_write=logs.last_write,
-        latest=[
-            dto(e)
-            for e in db.scalars(
+        latest=business.present(
+            db,
+            db.scalars(
                 select(Event)
                 .where(*terms, Event.level.in_(['ERROR', 'CRITICAL']))
-                .order_by(Event.occurred_at.desc())
+                .order_by(Event.occurred_at.desc(), Event.id.desc())
                 .limit(10)
-            )
-        ],
+            ),
+        ),
     )
 
 
 @router.get('/events/{key}')
+@output
 def detail(key: str, db=DB):
     row = get(db, Event, key)
     diagnostic = None
-    if row.error_code:
+    if row.error_code or row.http_status in (401, 403):
         diagnostic = logs.diagnostic_view(
             row.stage_code, row.error_code, row.dependency, row.http_status, row.exception_type
         )
         diagnostic['event_id'] = row.id
-    return dict(**dto(row), diagnostic=diagnostic)
+    item = business.present(db, [row])[0]
+    if row.run_id:
+        from app.models.agent import AgentRun
+
+        run = db.get(AgentRun, row.run_id)
+        item['has_run'] = bool(run)
+        if run:
+            item['run_status'] = run.status
+            item['run_health'] = run.health_status
+    return dict(**item, diagnostic=diagnostic)
 
 
 @router.get('/incidents')
+@output
 def incidents(
     status: str | None = None,
     module: str | None = None,
@@ -247,26 +390,36 @@ def incidents(
 
 
 @router.get('/incidents/{key}')
+@output
 def incident(key: str, db=DB):
     row = get(db, Incident, key)
-    return dict(
-        **dto(row),
-        affected_users=db.scalar(
-            select(func.count(func.distinct(Event.actor_user_id))).where(Event.incident_id == key)
+    item = dto(row)
+    groups(db, [item])
+    item['events'] = business.present(
+        db,
+        db.scalars(
+            select(Event)
+            .where(Event.incident_id == key)
+            .order_by(Event.occurred_at.desc(), Event.id)
+            .limit(30)
         ),
-        events=[
-            dto(e)
-            for e in db.scalars(
-                select(Event).where(Event.incident_id == key).order_by(Event.occurred_at.desc()).limit(30)
-            )
-        ],
-        actions=[
-            dto(a)
-            for a in db.scalars(
-                select(Action).where(Action.incident_id == key).order_by(Action.created_at.desc()).limit(50)
-            )
-        ],
     )
+    actions = [
+        dto(a)
+        for a in db.scalars(
+            select(Action).where(Action.incident_id == key).order_by(Action.created_at.desc()).limit(50)
+        )
+    ]
+    if actions:
+        names = dict(
+            db.execute(
+                select(User.id, User.username).where(User.id.in_([a['actor_user_id'] for a in actions]))
+            ).all()
+        )
+        for a in actions:
+            a['actor_name'] = names.get(a['actor_user_id'])
+    item['actions'] = actions
+    return item
 
 
 class Change(BaseModel):
@@ -277,6 +430,7 @@ class Change(BaseModel):
 
 
 @router.patch('/incidents/{key}')
+@output
 def update_incident(key: str, change: Change, user=Depends(require_admin), db=DB):
     row = get(db, Incident, key, True)
     if row.version != change.expected_version or not row.active_key:
@@ -299,6 +453,7 @@ def update_incident(key: str, change: Change, user=Depends(require_admin), db=DB
 
 
 @router.get('/alerts')
+@output
 def alerts(
     alert_id: str | None = None,
     status: str | None = None,
@@ -327,23 +482,13 @@ def alerts(
     for item in result['items']:
         rule = policies.get(item['rule_id'])
         probe = checks.get(logs.digest(item['rule_id'], item['scope_key']))
-        item['evaluation_state'] = evaluation(rule, probe)
+        log_status.decorate(item)
+        item['evaluation_state'] = log_status.state(rule, probe, item['status'] == 'firing')
     return result
 
 
-def evaluation(rule, probe=None):
-    if not rule or not rule.enabled or not logs.settings.system_alerts_enabled:
-        return 'disabled'
-    if not rule.evaluated_at:
-        return 'unknown'
-    if now() - rule.evaluated_at > timedelta(minutes=3):
-        return 'stale'
-    if rule.evaluation_state != 'checked':
-        return rule.evaluation_state
-    return probe.state if probe else rule.evaluation_state
-
-
 @router.get('/alerts/{key}')
+@output
 def alert_detail(key: str, db=DB):
     alert = get(db, Alert, key)
     probe = db.get(Probe, logs.digest(alert.rule_id, alert.scope_key))
@@ -354,29 +499,24 @@ def alert_detail(key: str, db=DB):
             select(Event).where(col == alert.fired_evidence).order_by(Event.occurred_at.desc()).limit(1)
         )
     return dict(
-        dto(alert),
+        log_status.decorate(dto(alert)),
+        incident_id=ref.incident_id if ref else None,
+        run_id=ref.run_id if ref else None,
         event_id=ref.id if ref else None,
         check=dto(probe) if probe else None,
-        evaluation_state=evaluation(db.get(Rule, alert.rule_id), probe),
+        evaluation_state=log_status.state(db.get(Rule, alert.rule_id), probe, alert.status == 'firing'),
     )
 
 
 @router.get('/alert-rules')
+@output
 def rules(db=DB):
     try:
         seed(db)
         db.commit()
     except IntegrityError:
         db.rollback()
-    checks = {}
-    for row in db.scalars(select(Probe).order_by(Probe.checked_at.desc()).limit(500)):
-        checks.setdefault(row.rule_id, []).append(dto(row))
-    return dict(
-        items=[
-            dict(dto(r), evaluation_state=evaluation(r), checks=checks.get(r.id, []))
-            for r in db.scalars(select(Rule).order_by(Rule.id))
-        ]
-    )
+    return log_status.rule_list(db)
 
 
 class RulePatch(BaseModel):
@@ -391,6 +531,7 @@ class RulePatch(BaseModel):
 
 
 @router.patch('/alert-rules/{key}')
+@output
 def change_rule(key: str, change: RulePatch, user=Depends(require_admin), db=DB):
     row = get(db, Rule, key, True)
     if row.version != change.expected_version:
@@ -413,7 +554,7 @@ def change_rule(key: str, change: RulePatch, user=Depends(require_admin), db=DB)
     row.evaluation_state = 'pending' if row.enabled else 'disabled'
     for check in db.scalars(select(Probe).where(Probe.rule_id == key)):
         check.streak = check.healthy_streak = check.terminal_failures = 0
-        check.since = None
+        check.since = check.value = check.measurement = None
         check.state = row.evaluation_state
     db.commit()
     logs.emit_event('alerts', 'rule_change', 'succeeded', actor_user_id=user.id, rule_id=key)
@@ -421,6 +562,7 @@ def change_rule(key: str, change: RulePatch, user=Depends(require_admin), db=DB)
 
 
 @router.get('/notifications')
+@output
 def notices(
     user=Depends(require_admin),
     db=DB,
@@ -444,6 +586,7 @@ def notices(
 
 
 @router.post('/notifications/{key}/read')
+@output
 def read_notice(key: str, user=Depends(require_admin), db=DB):
     get(db, Notice, key)
     db.merge(Receipt(user_id=user.id, notice_id=key))
@@ -455,6 +598,7 @@ def read_notice(key: str, user=Depends(require_admin), db=DB):
 
 
 @router.post('/notifications/read-all')
+@output
 def read_all(until: datetime, user=Depends(require_admin), db=DB):
     watermark = min(utc(until), now())
     seen = select(Receipt.notice_id).where(Receipt.user_id == user.id)

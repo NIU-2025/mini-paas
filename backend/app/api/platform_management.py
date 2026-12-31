@@ -4,14 +4,12 @@ from typing import Annotated, Literal
 from uuid import uuid4
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
-from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.api.auth_dependencies import require_admin
 from app.db.dependencies import get_db
-from app.models import User, Instance
+from app.models import User
 from app.models.agent import OperationAudit
 from app.services.operation_service import payload_hash
 from app.services import platform_controllers as ctl, workload_storage as storage
@@ -19,7 +17,7 @@ from app.services.monitoring.log_sanitizer import redact
 import json
 import hashlib
 import hmac
-from app.services.workload_monitor import _all, TIMEOUT
+from app.services.workload_monitor import TIMEOUT
 
 router = APIRouter(prefix='/admin/platform', tags=['platform-management'])
 Kind = Literal['Deployment', 'StatefulSet', 'CronJob', 'Job']
@@ -116,6 +114,9 @@ def validate_edit(kind, namespace, name, body, db, *, preview=False):
         if len(before_yaml.splitlines()) > 5000 or len(body.yaml.splitlines()) > 5000:
             raise ValueError('YAML 超过 5000 行，无法完整预览，请缩小配置范围')
         return patch, paths, details, before_yaml
+    if paths and hasattr(db,'info') and isinstance(db.info,dict):
+        from app.services.log_business import controller_changes
+        db.info['controller_changes']=controller_changes(baseline,ctl.parse_yaml(body.yaml))
     return patch, paths
 
 
@@ -143,6 +144,7 @@ def save_controller(kind: Kind, namespace: Name, name: Name, body: Edit, user: U
         response = error(exc); finish(db,entry,'blocked' if response.status_code < 500 else 'failed','HTTP_'+str(response.status_code))
         raise response from None
     entry.request_payload = {**entry.request_payload, 'changed_fields':paths[:100]}
+    entry._log_changes=db.info.pop('controller_changes',[]) if isinstance(getattr(db,'info',None),dict) else []
     entry.payload_hash = payload_hash(entry.request_payload)
     if not paths:
         finish(db,entry,'succeeded')

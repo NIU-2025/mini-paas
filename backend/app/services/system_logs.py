@@ -240,6 +240,9 @@ def write(batch):
     for attempt in range(3):
         try:
             with SessionLocal.begin() as db:
+                from .log_business import enrich
+
+                enrich(db, batch)
                 for fields in batch:
                     store(db, Event(**fields))
             last_write = now()
@@ -292,7 +295,15 @@ def emit_event(
             context.get()['health']['fallback'] = True
         if not settings.system_logs_enabled:
             return
-        attrs = {**context.get(), **kw}
+        attrs = {**context.get(), **{k: v for k, v in kw.items() if v is not None}}
+        if stage == 'request' and '/logs/' in attrs.get('route', ''):
+            module = 'logs'
+        if (
+            stage == 'request'
+            and code in ('AUTH_LOGIN_FAILED', 'AUTH_USER_DISABLED', 'AUTH_USER_UNVERIFIED')
+            and attrs.get('route', '').endswith('/auth/login')
+        ):
+            stage = 'login'
         if error is not None and type(error).__name__ == 'ApiException':
             dependency = 'kubernetes'
         failed = outcome in ('failed', 'interrupted', 'unavailable', 'timed_out', 'compensation_failed')
@@ -338,6 +349,9 @@ def emit_event(
         route = attrs.get('route')
         if route and re.fullmatch(r'[a-zA-Z0-9_/{.}:-]{1,200}', route):
             values['attributes']['route'] = route
+        from .log_business import prepare
+
+        prepare(values, attrs)
         if not worker or not worker.is_alive():
             start()
         try:
@@ -406,6 +420,7 @@ class RequestLog:
                         module,
                         'disconnect' if method == 'WS' else 'request',
                         'failed' if status >= 500 else 'denied' if status >= 400 else 'succeeded',
+                        code=context.get().get('auth_failure'),
                         method=method,
                         route=path,
                         http_status=status,
@@ -459,6 +474,15 @@ def diagnostic_view(stage, code, dependency, status, kind):
         info['exception_type'] = kind
         info['confirmed_facts'].append(kind)
     info['safe_summary'] = ' · '.join(info['confirmed_facts'])
+    from .log_business import AUTH
+
+    if code in AUTH or status in (401, 403) and not dependency and stage == 'request':
+        info['confirmed_facts'].append(AUTH.get(code, '身份认证未通过' if status == 401 else '请求被拒绝'))
+        info['suggested_checks'] = [
+            '查看同类拒绝频率和登录失效后的轮询行为' if status == 401 else '核对操作账号及所需角色'
+        ]
+        info['possible_causes'] = []
+        info['safe_summary'] = ' · '.join(info['confirmed_facts'])
     return info
 
 
@@ -586,6 +610,10 @@ MODULES = {
     'knowledge_document_versions': 'knowledge',
     'knowledge_indexes': 'index',
     'personal_model_current': 'model',
+    'personal_model_versions': 'model',
+    'container_images': 'registry',
+    'embedding_build_versions': 'embedding',
+    'knowledge_audits': 'knowledge',
 }
 
 
@@ -643,25 +671,55 @@ def install(factory):
                     and data.get('error_code') in ('FORBIDDEN', 'NOT_FOUND')
                 ):
                     state = 'denied'
-                rid = data.get('id')
+                from .log_business import capture
+
+                extras = capture(obj, data, table)
+                if (
+                    table == 'operation_audits'
+                    and data.get('resource_type') == 'controller'
+                    and state == 'succeeded'
+                ):
+                    state = (
+                        'submitted'
+                        if (data.get('request_payload') or {}).get('changed_fields')
+                        else 'unchanged'
+                    )
+                if table == 'instances' and state == 'idle':
+                    state = data.get('creation_status') or 'updated'
+                if table == 'personal_model_current' and obj in db.dirty:
+                    from sqlalchemy import inspect
+
+                    if not inspect(obj).attrs.version_id.history.has_changes():
+                        continue
+                rid = (
+                    data.get('resource_id')
+                    if table == 'operation_audits'
+                    else data.get('version_id')
+                    if table == 'personal_model_current'
+                    else data.get('id')
+                )
                 db.info.setdefault('events', []).append(
                     (
                         MODULES[table],
                         table,
                         state,
                         dict(
+                            **extras,
+                            duration_ms=data.get('duration_ms'),
                             resource_type=data.get('resource_type') or table,
                             resource_id=rid or data.get('instance_id'),
                             actor_user_id=data.get('actor_user_id') or context.get().get('actor_user_id'),
                             target_user_id=rid
                             if table == 'users'
-                            else data.get('user_id') or data.get('owner_user_id'),
+                            else data.get('target_user_id')
+                            or data.get('user_id')
+                            or data.get('owner_user_id'),
                             namespace=data.get('namespace_snapshot') or data.get('namespace_name'),
                             reason=data.get('action_type') or data.get('step') or data.get('approval_status'),
                             run_id=rid
                             if table == 'agent_runs'
                             else data.get('run_id') or context.get().get('run_id'),
-                            operation_id=data.get('operation_id'),
+                            operation_id=data.get('operation_id') or data.get('active_operation_id'),
                             conversation_id=data.get('conversation_id'),
                             trace_id=data.get('trace_id'),
                             tool_call_id=data.get('tool_call_id'),

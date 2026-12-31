@@ -1,4 +1,5 @@
 <script setup>
+import {time} from '../views/admin/logDisplay'
 import {ref,onMounted,onUnmounted} from 'vue'
 import {ElMessage} from 'element-plus'
 import {useRouter} from 'vue-router'
@@ -37,7 +38,7 @@ onUnmounted(()=>{
     <el-button v-if="data.unread"  link type="primary" @click="readAll">全部已读</el-button>
     <div style="max-height:340px;overflow:auto">
       <p v-if="!data.items?.length">{{ data.items?'暂无通知':'通知暂不可用' }}</p>
-      <p v-for="n in data.items" :key="n.id"><el-button :type="n.read?'info':'primary'" link @click="read(n)">{{ n.message }}</el-button><br>{{ new Date(n.created_at+'Z').toLocaleString() }}</p>
+      <p v-for="n in data.items" :key="n.id"><el-button :type="n.read?'info':'primary'" link @click="read(n)">{{ n.message }}</el-button><br>{{ time(n.created_at) }}</p>
     </div>
   </el-popover>
 </template>

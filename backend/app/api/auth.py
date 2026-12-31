@@ -23,9 +23,11 @@ def login(body: LoginRequest, db: Session = Depends(get_db)):
     user = db.scalars(select(User).where(or_(User.username == account, User.email == account))).first()
     valid = verify_password(body.password, user.password_hash if user else _DUMMY_HASH)
     if not user or not valid or user.status != 'active' or user.email_verified_at is None:
+        from app.api.auth_dependencies import rejected
+        rejected('AUTH_LOGIN_FAILED' if not user or not valid else 'AUTH_USER_DISABLED' if user.status!='active' else 'AUTH_USER_UNVERIFIED')
         raise HTTPException(status_code=401, detail='账号或密码错误', headers={'WWW-Authenticate': 'Bearer'})
     from app.services.system_logs import emit_event
-    emit_event('auth','login','succeeded',actor_user_id=user.id)
+    emit_event('auth','login','succeeded',actor_user_id=user.id,actor_name=user.username)
     return {'access_token': create_access_token(user.id, user.token_version), 'token_type': 'bearer',
             'expires_in': settings.access_token_expire_minutes * 60, 'user': user_info(user)}
 

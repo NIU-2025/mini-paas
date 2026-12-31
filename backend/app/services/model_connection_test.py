@@ -11,7 +11,9 @@ _MAX_RESPONSE = 65536
 
 
 class ConnectionTestError(ValueError):
-    pass
+    def __init__(self,message,status_code=None):
+        super().__init__(message)
+        self.status_code=status_code
 
 
 def test_connection(snapshot):
@@ -40,11 +42,11 @@ def _test(snapshot):
             with client.stream('POST', url, headers={'Authorization':'Bearer ' + snapshot.api_key}, json=body) as response:
                 status = response.status_code
                 if status in (401, 403):
-                    raise ConnectionTestError('模型服务认证或权限失败')
+                    raise ConnectionTestError('模型服务认证或权限失败',status)
                 if status == 429:
-                    raise ConnectionTestError('模型服务请求过于频繁')
+                    raise ConnectionTestError('模型服务请求过于频繁',status)
                 if not 200 <= status < 300:
-                    raise ConnectionTestError('模型服务拒绝请求，请检查地址、模型和协议')
+                    raise ConnectionTestError('模型服务拒绝请求，请检查地址、模型和协议',status)
                 data = bytearray()
                 for part in response.iter_bytes():
                     data.extend(part)

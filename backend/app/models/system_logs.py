@@ -29,6 +29,11 @@ class Event(Record, Base):
         sa.Index('ix_log_resource', 'resource_type', 'resource_id', 'occurred_at'),
         sa.Index('ix_log_code', 'error_code', 'occurred_at'),
     )
+    category = col(sa.String(16),index=True)
+    semantic_code = col(sa.String(96),index=True)
+    actor_name = col(sa.String(128),index=True)
+    resource_name = col(sa.String(255),index=True)
+    business = col(sa.JSON)
     occurred_at = col(PreciseTime, nullable=False)
     schema_version = col(sa.Integer, default=1)
     module = col(sa.String(48))
@@ -108,6 +113,7 @@ class Rule(Record, Base):
 
 
 class Probe(Record, Base):
+    measurement = col(sa.JSON)
     __tablename__ = 'system_alert_checks'
     rule_id = col(sa.String(64), index=True)
     scope_key = col(sa.String(160))
@@ -124,6 +130,8 @@ class Probe(Record, Base):
 
 
 class Alert(Record, Base):
+    trigger_details = col(sa.JSON)
+    latest_details = col(sa.JSON)
     __tablename__ = 'system_alerts'
     rule_id = col(sa.String(64), index=True)
     scope_key = col(sa.String(160))
@@ -155,4 +163,13 @@ class Receipt(Base):
     read_at = col(PreciseTime, default=now)
 
 
-tables = [m.__table__ for m in (Event, Incident, Action, Rule, Probe, Alert, Notice, Receipt)]
+class Evaluation(Record,Base):
+    __tablename__ = 'system_alert_evaluations'
+    finished_at = col(PreciseTime)
+    duration_ms = col(sa.Integer)
+    state = col(sa.String(24))
+    results = col(sa.JSON)
+    expected = col(sa.Integer)
+
+
+tables = [m.__table__ for m in (Event, Incident, Action, Rule, Probe, Alert, Notice, Receipt, Evaluation)]

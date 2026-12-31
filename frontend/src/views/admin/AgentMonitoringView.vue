@@ -262,7 +262,7 @@ onUnmounted(() => { revision++; cancel() })
           </p>
           <template v-if="admin">
             <router-link :to="{path:'/admin/logs',query:{tab:'correlations',run_id:run.id}}">关联日志</router-link>　
-            <router-link :to="{path:'/agent',query:{diagnose:'run_id='+run.id}}">AI 只读诊断</router-link>
+            <router-link :to="{path:'/agent',state:{diagnosis:{kind:'run',id:run.id}}}">AI 只读诊断</router-link>
           </template>
           <article v-for="issue in [...(diagnosis.failure_steps||[]),...(diagnosis.degraded_steps||[]),...(diagnosis.recovered_steps||[])]" :key="issue.step_id || issue.event_id">
             <b>{{ traceName(issue.stage) }} · {{ issue.diagnostic_code }}</b>

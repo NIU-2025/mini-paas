@@ -65,7 +65,7 @@ def select_tools(tools,roles,question,domains):
         tools = [t for t in tools if t.risk_level=='readonly']
         preferred = list(NAMES)
         for pattern, name in [(r'run_id|助手|Agent|运行失败|分析\s*run', 'diagnose_agent_run'),
-                              ('异常组|incident_id','get_error_group_detail'),('event_id','get_log_event_detail'),
+                              ('异常组','get_error_group_detail'),('event_id|incident_id|alert_id','get_log_event_detail'),
                               ('关联事件','get_correlated_events'),('错误统计','get_error_statistics')]:
             if re.search(pattern,question,re.I):
                 preferred.insert(0,name)

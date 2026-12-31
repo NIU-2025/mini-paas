@@ -339,7 +339,7 @@ class Request:
     def close(self, status, code=None):
         if not self.attempt:
             return
-        logs.emit_event('model','model_attempt',status,model_kind=self.kind,attempt=self.attempt,
+        logs.emit_event('model','model_attempt',status,model_kind=self.kind,model_name=self.model,attempt=self.attempt,
                         resource_id=self.id,step_id=self.step.id,provider_request_id=self.request_id,
                         http_status=(self.step.error_detail or {}).get('http_status'),
                         code=(self.step.error_detail or {}).get('diagnostic_code',code),dependency=self.kind,cause_event_id=(self.step.error_detail or {}).get('event_id'))

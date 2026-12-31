@@ -1,4 +1,8 @@
 from datetime import timedelta, timezone
+from app.models import User
+from app.models.model_service import PersonalModelVersion
+from app.models.system_logs import Evaluation
+from .log_business import clean, utc_json
 import httpx
 import sqlalchemy as sa
 from app.core.config import settings as cfg
@@ -11,7 +15,7 @@ from .system_logs import digest, emit_event, safe
 RULES = {
     'agent': ('助手运行失败率', 20, 10, 10, 1),
     'llm': ('个人模型连续失败', 1, 60, 1, 5),
-    'reranker': ('重排序降级比例', 30, 15, 10, 1),
+    'reranker': ('重排序调用失败率', 30, 15, 10, 1),
     'compensation': ('实例资源补偿失败', 1, 60, 1, 1),
     'jobs': ('后台任务连续失败', 1, 1440, 1, 3),
     'pod': ('平台工作负载持续异常', 1, 5, 1, 1),
@@ -21,6 +25,22 @@ RULES = {
         for k in ('mysql', 'postgresql', 'kubernetes', 'qdrant', 'langfuse', 'prometheus')
     },
 }
+
+
+def condition(key, params):
+    minutes = params['window_minutes']
+    n = params['consecutive']
+    pct = params['threshold']
+    if key in ('agent', 'reranker'):
+        return f'近 {minutes} 分钟失败率 ≥ {pct:g}%，至少 {params["min_samples"]} 次'
+    if key == 'pod':
+        return f'工作负载未就绪持续 {minutes} 分钟'
+    if key == 'disk':
+        return f'根文件系统使用率 > {pct:g}% 持续 {minutes} 分钟'
+    if key == 'compensation':
+        return '已确认实例资源补偿失败'
+    scope = {'jobs': '同一计划任务', 'llm': '同一用户和模型版本', 'langfuse': '实际链路查询'}.get(key)
+    return (f'近 {minutes} 分钟{scope}' if scope else '独立探测') + f'连续失败 {n} 次'
 
 
 def seed(db):
@@ -42,7 +62,9 @@ def seed(db):
     db.flush()
 
 
-def observe(db, rule, scope, value, stamp, evidence=None, state=None, source=None, consecutive=None):
+def observe(
+    db, rule, scope, value, stamp, evidence=None, state=None, source=None, consecutive=None, measurement=None
+):
     key = digest(rule.id, scope)
     check = db.get(Probe, key, with_for_update=True)
     if not check:
@@ -52,14 +74,29 @@ def observe(db, rule, scope, value, stamp, evidence=None, state=None, source=Non
     if previous and previous.replace(second=0, microsecond=0) >= stamp.replace(second=0, microsecond=0):
         return
     check.checked_at = stamp
+    check.measurement = utc_json(
+        dict(
+            object=scope,
+            sample_at=source[0] if source else stamp,
+            window_minutes=rule.window_minutes,
+            unit='%' if rule.id in ('agent', 'reranker', 'disk') else '次',
+            value=value,
+            reason=safe(evidence) if not source else None,
+            source_id=source[1] if source else None,
+            **(measurement or {}),
+        )
+    )
     if previous and stamp - previous > timedelta(minutes=2):
         check.since, check.streak, check.healthy_streak = None, 0, 0
     if source:
         observed, identity = source
         if check.source_at and (observed, identity) <= (check.source_at, check.source_id):
             # A window without fresh evidence cannot advance the recovery streak.
+            check.state = 'no_new_data'
+            check.measurement = {**check.measurement, 'value': None}
+            check.value = None
             if rule.id in ('agent', 'reranker'):
-                check.state, check.healthy_streak = 'insufficient_data', 0
+                check.healthy_streak = 0
             return
         check.source_at, check.source_id = observed, identity
     if state or value is None:
@@ -92,15 +129,22 @@ def observe(db, rule, scope, value, stamp, evidence=None, state=None, source=Non
         check.healthy_streak = 0 if bad else consecutive
     check.since = (check.since or stamp) if bad else None
     check.state = 'abnormal' if bad else 'healthy'
+    check.measurement = {
+        **check.measurement,
+        'streak': check.streak,
+        'duration_seconds': int((stamp - check.since).total_seconds()) if bad else 0,
+    }
+    active = db.scalar(sa.select(Alert).where(Alert.active_key == key).with_for_update())
+    if active:
+        active.latest_details = check.measurement
+        active.last_at, active.value, active.evidence = stamp, value, check.evidence
     if bad and check.streak < rule.consecutive:
         return
     if bad and rule.id in ('disk', 'pod') and stamp - check.since < timedelta(minutes=rule.window_minutes):
         return
     if not bad and not terminal and rule.id != 'compensation' and check.healthy_streak < 2:
         return
-    active = db.scalar(sa.select(Alert).where(Alert.active_key == key).with_for_update())
     if active:
-        active.last_at, active.value, active.evidence = stamp, value, check.evidence
         if bad:
             return
         active.active_key, active.status, active.recovered_at = None, 'recovered', stamp
@@ -123,13 +167,24 @@ def observe(db, rule, scope, value, stamp, evidence=None, state=None, source=Non
             fired_value=value,
             fired_evidence=check.evidence,
             rule_snapshot=snapshot,
+            trigger_details=check.measurement,
+            latest_details=check.measurement,
         )
         db.add(active)
     else:
         return
     db.add(
         Notice(
-            alert_id=active.id, kind=active.status, message=rule.name + (' · 已触发' if bad else ' · 已恢复')
+            alert_id=active.id,
+            kind=active.status,
+            message=(
+                RULES[rule.id][0]
+                + (' · 已触发' if bad else ' · 已恢复')
+                + ' · '
+                + (check.measurement.get('display') or scope)
+                + ' · '
+                + condition(rule.id, active.rule_snapshot)
+            )[:250],
         )
     )
     db.info.setdefault('events', []).append(
@@ -164,12 +219,19 @@ def terminal_sample(db, rule, scope, ordered):
             continue
         if previous and previous.source_at and (ended, job_id) <= (previous.source_at, previous.source_id):
             continue
+        if (
+            previous
+            and previous.source_at
+            and latest is None
+            and ended - previous.source_at > timedelta(minutes=rule.window_minutes)
+        ):
+            streak = 0
         seen.add(job_id)
         streak = streak + 1 if status == 'Failed' else 0
         latest = ended, job_id
     if latest:
         return scope, streak, latest[1], None, latest
-    return scope, None, None, 'unknown'
+    return scope, None, None, 'no_new_data'
 
 
 def ping(name):
@@ -224,8 +286,16 @@ def samples(db, rule, stamp):
             db.execute(sa.select(model.status, sa.func.count()).where(*terms).group_by(model.status)).all()
         )
         total = sum(counts.values())
+        stats = dict(
+            source='助手终态记录' if key == 'agent' else '重排序实际调用',
+            total=total,
+            failed=counts.get('failed', 0),
+            succeeded=counts.get('succeeded', 0),
+            partial=counts.get('partial', 0),
+            display='全平台',
+        )
         if total < rule.min_samples:
-            yield 'platform', None, None, 'insufficient_data'
+            yield 'platform', None, None, 'insufficient_data' if total else 'no_samples', stats
         else:
             last = db.execute(
                 sa.select(model.finished_at, model.id)
@@ -233,14 +303,14 @@ def samples(db, rule, stamp):
                 .order_by(model.finished_at.desc(), model.id.desc())
                 .limit(1)
             ).one()
-            yield 'platform', 100 * counts.get('failed', 0) / total, last.id, None, tuple(last)
+            yield 'platform', 100 * counts.get('failed', 0) / total, last.id, None, tuple(last), stats
     elif key == 'langfuse':
         if not (
             cfg.langfuse_base_url
             and cfg.langfuse_secret_key
             and (cfg.langfuse_project_id or cfg.langfuse_public_key)
         ):
-            yield key, None, None, 'disabled'
+            yield key, None, None, 'unconfigured'
             return
         # Never probe Langfuse from CronJob. These are real reads, excluding cache hits.
         rows = db.scalars(
@@ -255,7 +325,7 @@ def samples(db, rule, stamp):
             .limit(max(rule.consecutive, 2))
         ).all()
         if not rows:
-            yield key, None, None, 'unknown'
+            yield key, None, None, 'no_samples'
             return
         last = rows[0]
         count = 0
@@ -263,12 +333,50 @@ def samples(db, rule, stamp):
             if row.outcome != last.outcome:
                 break
             count += 1
-        yield key, int(last.outcome != 'succeeded'), last.id, None, (last.occurred_at, last.id), count
+        totals = dict(
+            db.execute(
+                sa.select(Event.outcome, sa.func.count())
+                .where(
+                    Event.module == 'observability',
+                    Event.stage_code == 'trace_query',
+                    Event.occurred_at >= since,
+                    Event.occurred_at < stamp,
+                )
+                .group_by(Event.outcome)
+            ).all()
+        )
+        yield (
+            key,
+            int(last.outcome != 'succeeded'),
+            last.id,
+            None,
+            (last.occurred_at, last.id),
+            count,
+            dict(
+                source='非缓存链路查询',
+                succeeded=totals.get('succeeded', 0),
+                failed=totals.get('unavailable', 0),
+                error=last.error_code,
+            ),
+        )
     elif key == 'llm':
         c, b = AgentModelCall, AgentModelBinding
         query = (
-            sa.select(c.id, c.status, c.user_id, b.llm_version_id, c.finished_at)
+            sa.select(
+                c.id,
+                c.status,
+                c.user_id,
+                b.llm_version_id,
+                c.finished_at,
+                c.error_code,
+                User.username,
+                PersonalModelVersion.model_name,
+                PersonalModelVersion.version,
+            )
+            .select_from(c)
             .join(b, b.run_id == c.run_id)
+            .join(User, User.id == c.user_id)
+            .join(PersonalModelVersion, PersonalModelVersion.id == b.llm_version_id)
             .where(
                 c.model_kind == 'llm',
                 c.finished_at >= since,
@@ -278,11 +386,22 @@ def samples(db, rule, stamp):
             .order_by(c.finished_at.desc(), c.id.desc())
         )
         groups = {}
-        for cid, status, user, version, finished in db.execute(query):
+        for cid, status, user, version, finished, error, username, model, num in db.execute(query):
             scope = f'{user}:{version}'
             values = groups.setdefault(scope, [])
             if len(values) < rule.consecutive:
-                values.append((cid, status, finished))
+                values.append(
+                    (
+                        cid,
+                        status,
+                        finished,
+                        dict(
+                            source='模型调用',
+                            display=f'{clean(username) or "账号"} · {clean(model) or "模型"} v{num}',
+                            error=safe(error),
+                        ),
+                    )
+                )
         for scope, rows in groups.items():
             streak = next((i for i, r in enumerate(rows) if r[1] != 'failed'), len(rows))
             yield (
@@ -291,6 +410,7 @@ def samples(db, rule, stamp):
                 rows[0][0],
                 'unknown' if rows[0][1] == 'unknown' else None,
                 (rows[0][2], rows[0][0]),
+                rows[0][3],
             )
     elif key == 'compensation':
         # Confirmation comes from the reconciler, only after cleanup and quota release commit.
@@ -310,13 +430,33 @@ def samples(db, rule, stamp):
             if scope in seen:
                 continue
             seen.add(scope)
-            yield scope, int(row.outcome == 'compensation_failed'), row.id, None, (row.occurred_at, row.id)
+            yield (
+                scope,
+                int(row.outcome == 'compensation_failed'),
+                row.id,
+                None,
+                (row.occurred_at, row.id),
+                dict(
+                    source='实例资源补偿',
+                    display=row.resource_name or row.resource_id,
+                    owner=(row.business or {}).get('owner'),
+                    stage=row.stage_code,
+                    namespace=row.namespace,
+                ),
+            )
     elif key == 'disk':
         from app.services.monitoring.prometheus_provider import disk_usage
 
-        values, warned, _ = disk_usage()
+        values, warned, collected = disk_usage()
         for node, value in values.items():
-            yield safe(node) or digest(node), None if warned else value, None, None
+            yield (
+                safe(node) or digest(node),
+                None if warned else value,
+                None,
+                'unavailable' if warned else None,
+                (collected.replace(tzinfo=None), safe(node) or digest(node)),
+                dict(source='Prometheus 根挂载点', display=safe(node)),
+            )
     elif key in ('pod', 'jobs'):
         from kubernetes import client
         from app.services.instance_service import make_instance_clients
@@ -327,6 +467,7 @@ def samples(db, rule, stamp):
             allowed.update(('mini-paas-alerts', 'mini-paas-log-cleanup'))
             jobs = client.BatchV1Api().list_namespaced_job('niu-service', _request_timeout=5).items
             grouped = {}
+            names = {}
             for job in jobs:
                 for owner in job.metadata.owner_references or []:
                     if owner.kind != 'CronJob' or owner.name not in allowed:
@@ -337,11 +478,32 @@ def samples(db, rule, stamp):
                             and cond.status == 'True'
                             and cond.last_transition_time
                         ):
+                            names[job.metadata.uid] = safe(job.metadata.name)
                             grouped.setdefault(owner.name, []).append(
                                 (cond.last_transition_time, job.metadata.uid, cond.type)
                             )
             for scope, rows in grouped.items():
-                yield terminal_sample(db, rule, scope, rows)
+                rows = [r for r in rows if r[0].astimezone(timezone.utc).replace(tzinfo=None) >= since]
+                result = terminal_sample(db, rule, scope, rows)
+                if result[2]:
+                    status = max(rows)[2]
+                    emit_event(
+                        'jobs',
+                        'job_terminal',
+                        'failed' if status == 'Failed' else 'succeeded',
+                        job_uid=result[2],
+                        job_name=names[result[2]],
+                        resource_name=scope,
+                    )
+                yield (
+                    *result,
+                    dict(
+                        source='Kubernetes Job',
+                        job_name=names.get(result[2]),
+                        display=scope,
+                        terminal=max(rows)[2] if rows else None,
+                    ),
+                )
         else:
             for ns in ('niu-service', 'kube-system'):
                 for pod in core.list_namespaced_pod(ns, _request_timeout=5).items:
@@ -385,13 +547,37 @@ def samples(db, rule, stamp):
                         None if not reason or reason == 'Unknown' else int(not ready),
                         reason,
                         None,
+                        dict(
+                            source='Kubernetes',
+                            display=safe(pod.metadata.name),
+                            controller=safe(owners[0].name) if owners else None,
+                            namespace=ns,
+                            node=safe(pod.spec.node_name),
+                            ready=ready,
+                            pod_uid=safe(pod.metadata.uid),
+                        ),
                     )
     else:
         try:
             value = ping(key)
-            yield key, value, None, 'disabled' if value is None else None
+            yield key, value, None, 'unconfigured' if value is None else None, dict(source='只读健康探测')
         except Exception as exc:
-            yield key, 1, type(exc).__name__, None
+            from .system_logs import classify_error
+
+            error = classify_error(exc, 'probe', key)
+            yield (
+                key,
+                1,
+                type(exc).__name__,
+                None,
+                dict(
+                    source='只读健康探测',
+                    error=error['diagnostic_code']
+                    if error['diagnostic_code'] != 'UNKNOWN'
+                    else type(exc).__name__,
+                    http_status=error['http_status'],
+                ),
+            )
 
 
 def evaluate():
@@ -404,6 +590,9 @@ def evaluate():
     try:
         with SessionLocal.begin() as db:
             seed(db)
+            run_id = uid()
+            expected = sum(r.enabled for r in db.scalars(sa.select(Rule)) if r.id in RULES)
+            db.add(Evaluation(id=run_id, created_at=stamp, state='running', expected=expected))
     except sa.exc.SQLAlchemyError:
         # Storage is unavailable. Do not synthesize any checks or notifications.
         for name in ('postgresql', 'kubernetes', 'qdrant', 'prometheus'):
@@ -415,39 +604,90 @@ def evaluate():
                 result = type(exc).__name__
             print(f'alert_probe storage=unavailable dependency={name} result={result}')
         raise
-    _evaluate_rules(stamp, deadline)
+    results = {}
+    state = 'failed'
+    try:
+        _evaluate_rules(stamp, deadline, results)
+        state = (
+            'timeout'
+            if 'timeout' in results.values()
+            else 'partial'
+            if 'failed' in results.values()
+            else 'completed'
+        )
+    finally:
+        finished = now()
+        print(f'alert_evaluation state={state} rules={results}')
+        with SessionLocal.begin() as db:
+            record = db.get(Evaluation, run_id)
+            record.results = results
+            record.state = state
+            record.finished_at = finished
+            record.duration_ms = int((finished - stamp).total_seconds() * 1000)
+    if state != 'completed':
+        return 1
 
 
-def _evaluate_rules(stamp, deadline):
+def _evaluate_rules(stamp, deadline, results):
     from time import monotonic
 
     for name in RULES:
         if monotonic() >= deadline:
             emit_event('alerts', 'evaluation_deadline', 'warning', rule_id=name)
+            with SessionLocal.begin() as db:
+                for remaining in db.scalars(
+                    sa.select(Rule).where(Rule.id.not_in(list(results))).with_for_update()
+                ):
+                    results[remaining.id] = 'timeout' if remaining.enabled else 'disabled'
+                    if remaining.enabled and (not remaining.evaluated_at or remaining.evaluated_at < stamp):
+                        remaining.evaluation_state = 'timeout'
             break
+        results[name] = 'skipped'
         try:
             with SessionLocal() as db:
                 rule = db.get(Rule, name)
                 if not rule.enabled:
+                    results[name] = 'disabled'
                     continue
+                started = monotonic()
                 rows = list(samples(db, rule, stamp))
+                duration = int((monotonic() - started) * 1000)
                 version = rule.version
             with SessionLocal.begin() as db:
                 rule = db.get(Rule, name, with_for_update=True)
                 if not rule.enabled or rule.version != version:
                     continue
-                if rule.evaluated_at and rule.evaluated_at >= stamp:
+                if rule.evaluated_at and rule.evaluated_at.replace(second=0, microsecond=0) >= stamp.replace(
+                    second=0, microsecond=0
+                ):
                     continue
                 rule.evaluated_at = stamp
-                rule.evaluation_state = 'checked' if rows else 'unknown'
+                rule.evaluation_state = 'checked' if rows else 'no_samples'
+                if monotonic() > deadline:
+                    results[name] = 'timeout'
+                    rule.evaluation_state = 'timeout'
+                    continue
                 seen = set()
                 for scope, value, evidence, state, *extra in rows:
                     seen.add(scope)
-                    observe(db, rule, scope, value, stamp, evidence, state, *extra)
+                    measurement = extra.pop() if extra and isinstance(extra[-1], dict) else {}
+                    observe(
+                        db,
+                        rule,
+                        scope,
+                        value,
+                        stamp,
+                        evidence,
+                        state,
+                        *extra,
+                        measurement=dict(measurement, duration_ms=duration),
+                    )
                 for probe in db.scalars(sa.select(Probe).where(Probe.rule_id == name)):
                     if probe.scope_key not in seen:
-                        observe(db, rule, probe.scope_key, None, stamp)
+                        observe(db, rule, probe.scope_key, None, stamp, state='no_samples')
+            results[name] = 'completed'
         except Exception as exc:
+            results[name] = 'failed'
             with SessionLocal.begin() as db:
                 rule = db.get(Rule, name, with_for_update=True)
                 if rule and (not rule.evaluated_at or rule.evaluated_at < stamp):
@@ -465,6 +705,9 @@ def cleanup():
     stamp = now()
     cutoff = stamp - timedelta(days=cfg.system_error_retention_days)
     with SessionLocal.begin() as db:
+        ids = db.scalars(sa.select(Evaluation.id).where(Evaluation.created_at < cutoff).limit(5000)).all()
+        if ids:
+            db.execute(sa.delete(Evaluation).where(Evaluation.id.in_(ids)))
         old = db.scalars(
             sa.select(Alert.id).where(Alert.status == 'recovered', Alert.recovered_at < cutoff).limit(500)
         ).all()
