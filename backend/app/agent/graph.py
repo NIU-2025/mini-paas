@@ -67,8 +67,10 @@ def visible_text(content):
 
 def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: int, check_cancel=None, on_token=None,
                 parallel_limit=3, budget_results=None, write_tools=(), prepare_operation=None, execute_approved=None, checkpointer=None,
-                final_knowledge=None, plan_knowledge=None, audit_rejection=None):
+                final_knowledge=None, plan_knowledge=None, audit_rejection=None, coordinator=None):
     async def call_model(state: AgentState):
+        if coordinator and getattr(coordinator,'immediate',None):
+            return {'messages':[AIMessage(content=coordinator.immediate)]}
         if check_cancel:
             await check_cancel()
         combined = None
@@ -81,6 +83,9 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
         if combined is None:
             raise RuntimeError('model returned an empty stream')
         message = message_chunk_to_message(combined)
+        if coordinator and not message.tool_calls and coordinator.outstanding:
+            message = AIMessage(content='',tool_calls=coordinator.outstanding)
+            coordinator.outstanding = []
         from app.agent.tools.audit import call_id
         for call in message.tool_calls:
             call['id'] = call_id(call.get('id'))
@@ -105,11 +110,37 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
         return 'tools'
 
     async def tools(state: AgentState):
+        if not coordinator:
+            return await batch(state)
+        messages = []
+        current = state
+        iterations = state.get('iterations', 0)
+        while True:
+            if check_cancel:
+                await check_cancel()
+            update = await batch(current)
+            messages.extend(update['messages'])
+            iterations += 1
+            remaining = max_tool_calls - update['tool_count'] if iterations < max_iterations else 0
+            calls, answer = coordinator.advance(remaining, update['stop_reason'])
+            if answer:
+                messages.append(AIMessage(content=answer))
+            if not calls:
+                return {**update, 'messages': messages, 'iterations': iterations}
+            if len(calls)>remaining or any(c['name'] in write_tools for c in calls):
+                raise RuntimeError('invalid read continuation')
+            request = AIMessage(content='',tool_calls=calls)
+            messages.append(request)
+            current = {**update,'messages':[request]}
+
+    async def batch(state: AgentState):
         calls = state['messages'][-1].tool_calls
         messages = []
         stop_reason = ''
         reads = [call for call in calls if call['name'] not in write_tools]
         results = await parallel_reads(reads, dispatch_tool, parallel_limit, check_cancel)
+        if coordinator:
+            coordinator.consume(reads,results)
         if budget_results:
             results = budget_results(results)
         responses = iter(results)
@@ -229,6 +260,8 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
     # A server-seeded knowledge call uses the same limits and audited tool node as model calls.
     def start(state: AgentState):
         last = state['messages'][-1] if state.get('messages') else None
+        if coordinator and isinstance(last, AIMessage):
+            return route(state)
         if isinstance(last, AIMessage) and len(last.tool_calls) == 1 and last.tool_calls[0]['name'] in ('search_knowledge','get_platform_user_count','get_log_event_detail','diagnose_agent_run'):
             return route(state)
         return 'model'
@@ -237,13 +270,15 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
     builder.add_conditional_edges('model', route, {'tools': 'tools', 'limit': 'limit',
         'reject_mixed': 'reject_mixed', 'prepare_operation': 'prepare_operation', END: END})
     def after_tools(state):
+        if coordinator and isinstance(state['messages'][-1],AIMessage):
+            return END
         if isinstance(state['messages'][-1], ToolMessage) and state['messages'][-1].name == 'get_platform_user_count':
             return 'user_count_answer'
         if final_knowledge and any(isinstance(m, ToolMessage) and m.name == 'search_knowledge'
                                    for m in state['messages'][-state.get('last_tool_batch', 0):]):
             return 'knowledge_planner' if plan_knowledge else 'knowledge_answer'
         return 'blocked' if state.get('stop_reason') else 'model'
-    destinations = {'blocked': 'blocked', 'model': 'model', 'user_count_answer': 'user_count_answer'}
+    destinations = {END: END, 'blocked': 'blocked', 'model': 'model', 'user_count_answer': 'user_count_answer'}
     if final_knowledge:
         destinations['knowledge_answer'] = 'knowledge_answer'
         if plan_knowledge:

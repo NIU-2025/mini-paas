@@ -20,7 +20,6 @@ def response(domains, ambiguous=False):
 
 class IntentRouting(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        from unittest.mock import AsyncMock
         client = MagicMock(aclose=AsyncMock())
         self.enterContext(patch('app.core.model_transport.checked_clients', return_value=(MagicMock(), client)))
         self.enterContext(patch('app.agent.chat._saved_message_time', return_value=None))
@@ -83,6 +82,90 @@ class IntentRouting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(metadata['prompt_version'], version)
         self.version.assert_called_once_with('run', version)
         return actual
+
+    async def platform_turn(self,question,handler,role='admin'):
+        self.context.return_value = ({role}, [('user',question)],None,[],[],0)
+        self.router.return_value = response(['knowledge'])
+        self.dispatch.reset_mock()
+        self.dispatch.side_effect = lambda u,c,r,call,event: handler(call['name'],call['args'])
+        queue = asyncio.Queue()
+        await chat._run(1,'conversation','run',queue,InMemorySaver())
+        events = []
+        while (item:=queue.get_nowait()) is not None:
+            events.append(item)
+        self.assertEqual(events[-1][0],'run_completed',events)
+        text = ''.join(v['content'] for k,v in events if k=='message_delta')
+        self.assertEqual(text,self.finish.call_args.args[4])
+        return text
+
+    async def test_actual_controller_path(self):
+        from app.agent.orchestration import LIST,DETAIL
+        from app.services import system_logs
+        rows = [dict(name=n,uid=n,namespace='test-ns',kind='Deployment') for n in ('backend','frontend')]
+        def handler(name,args):
+            if name==LIST:
+                data = dict(items=rows,total=2)
+            elif name==DETAIL:
+                data = dict(**args,resource_version='1',containers=[dict(name='main',type='container',
+                    image='registry.example:8080/'+args['name']+':v1',resources={'limits':{'memory':'256Mi'}})])
+            else:
+                return dict(ok=False,tool_name=name,error={'code':'MODEL_CONFIG'})
+            return dict(ok=True,tool_name=name,data=data)
+
+        with system_logs.bind(health={}):
+            text = await self.platform_turn('目前前后端镜像用的是什么？',handler)
+            self.assertEqual(self.dispatch.call_count,3)
+            for row in rows:
+                self.assertIn('registry.example:8080/'+row['name']+':v1',text)
+            health = system_logs.context.get()['health']
+            health['previous'] = health['business_context']
+            text = await self.platform_turn('后端内存呢？',handler)
+            self.assertEqual(self.dispatch.call_count,1)
+            self.assertIn('256Mi',text)
+            self.assertNotIn('frontend',text)
+            text = await self.platform_turn('查询当前后端镜像，并根据文档解释',handler)
+            self.assertIn('backend:v1',text)
+            self.assertIn('不可用',text)
+        text = await self.platform_turn('backend的镜像地址是什么',handler,'user')
+        self.assertIn('权限',text)
+        self.dispatch.assert_not_called()
+
+    async def test_supplement_preserves_partial_success(self):
+        from app.agent.orchestration import LIST, DETAIL
+        from app.agent.tools import selection
+        rows = [dict(name=n,uid=n,namespace='ns',kind='Deployment') for n in ('backend','frontend')]
+        def handler(name,args):
+            if name==LIST:
+                return dict(ok=True,tool_name=name,data=dict(items=rows,total=2))
+            if args['name']=='frontend':
+                return dict(ok=False,tool_name=name,error={'code':'FORBIDDEN'})
+            return dict(ok=True,tool_name=name,data=dict(**args,resource_version='2',
+                containers=[dict(type='init',name='init',image='repo.example/init:v2')]))
+        original = selection.select_tools
+        def limited(tools,roles,question,domains,priority):
+            return original([t for t in tools if t.name==priority[0]],roles,question,domains,priority)
+        with patch.object(selection,'select_tools',limited):
+            text = await self.platform_turn('backend 和 frontend 的镜像地址是什么',handler)
+        self.assertIn('repo.example/init:v2',text)
+        self.assertIn('frontend：没有权限',text)
+        self.assertEqual(self.dispatch.call_count,3)
+        self.assertEqual([c.args[0][0]['function']['name'] for c in self.model.bind_tools.call_args_list],[LIST,DETAIL])
+
+    async def test_controller_pages_and_failures(self):
+        from app.agent.orchestration import LIST
+        def handler(name,args):
+            if name==LIST:
+                start = (args['page']-1)*args['limit']
+                items = [dict(namespace='ns',name=f'app-{i}',kind='Deployment') for i in range(start,min(start+args['limit'],25))]
+                return dict(ok=True,tool_name=name,data=dict(total=25,items=items))
+            return dict(ok=False,tool_name=name,error={'code':'FORBIDDEN'})
+        text = await self.platform_turn('查询目前控制器有哪些',handler)
+        self.assertIn('app-24',text)
+        self.assertEqual(self.dispatch.call_count,2)
+        with patch.object(settings,'agent_max_list_pages',1):
+            text = await self.platform_turn('查询所有控制器',handler)
+            self.assertIn('下一页',text)
+            self.assertEqual(self.dispatch.call_count,1)
 
     async def test_scenarios(self):
         for question, predicted, expected in [
@@ -182,7 +265,7 @@ class IntentRouting(unittest.IsolatedAsyncioTestCase):
                 bad = response([])
                 bad.content = invalid
                 self.router.side_effect = [bad]
-                self.assertEqual(await self.run_turn('private-question', []), [*DOMAIN_FILES, 'platform_maintenance'])
+                self.assertEqual(await self.run_turn('private-question', []), ['readonly','monitoring','knowledge','platform_maintenance'])
                 self.assertIsNone(self.finish.call_args.args[6])
                 self.assertNotIn('private', str(logs.output))
 

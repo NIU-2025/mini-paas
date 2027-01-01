@@ -5,7 +5,7 @@ from math import ceil
 from sqlalchemy import case, func, select
 
 from app.agent.accounting import identifier, number
-from app.agent.remote_trace import fetch_trace
+from app.agent.remote_trace import fetch_trace as fetch_trace
 from app.models import User
 from app.models.agent import (AgentModelCall as Call, AgentRun as Run, AgentToolExecution as Tool,
                               AgentTraceStep as Step, OperationAudit as Audit)
@@ -156,8 +156,57 @@ def run_page(db, page, page_size, *, owner_id, days, scope, until, admin=False, 
     return dict(items=items, page=page, page_size=page_size, total=total, **limits)
 
 
+ROUTING_FIELDS = {
+    'route_decision': '来源 降级原因 任务 领域 目标 字段 继承上下文 范围',
+    'tool_selection': '候选数 选中数 工具 预算占用 预算上限 未选中',
+    'tool_supplement': '补选 已绑定 停止原因',
+    'tool_dispatch': '工具 结果 条数 目标 数据来源',
+    'query_coverage': '预期目标 页数 覆盖条数 已取详情 失败数 待补查 停止原因 结果 缺失项',
+    'graph_finalize': '结果 已验证目标',
+}
+
+
+ROUTE_LABELS = {
+    'LLM':'模型分类', 'rules':'本地规则', 'server':'服务端指定', 'fallback':'降级规则',
+    'platform_read':'平台实时查询', 'platform_write':'申请平台变更', 'diagnosis':'故障诊断',
+    'historical_query':'历史查询', 'document_qa':'文档问答', 'technical_qa':'技术问答',
+    'mixed':'混合任务', 'conversation':'普通对话', 'unknown':'待确认',
+    'readonly':'只读资源', 'monitoring':'监控', 'platform_maintenance':'平台运维',
+    'instance_write':'实例操作', 'knowledge':'知识库', 'image_build':'镜像构建',
+    'single':'单个对象', 'specific_targets':'指定对象', 'list_page':'指定页或数量', 'list_all':'完整列表',
+    'runtime_image':'实际运行镜像', 'container_image':'模板镜像', 'resources':'资源配置',
+    'schedule':'调度时间', 'replicas':'副本数', 'usage':'用量', 'logs':'日志', 'events':'事件',
+    'quota':'配额', 'capacity':'容量', 'status':'状态', 'suspend':'暂停状态',
+}
+
+
+def routing_details(stage, details):
+    import re
+    from app.services.monitoring.log_sanitizer import redact
+    if not isinstance(details,dict):
+        return {}
+    def safe(v):
+        if isinstance(v,(bool,int)):
+            return v
+        if isinstance(v,str) and re.fullmatch(r'[\w .，、（）“”/：-]{1,120}',v) and not re.search(r'(?i)sk-|password|secret|api.key',v):
+            return redact(v,limit=120)
+        return '已隐藏'
+    return {k:([safe(v) for v in details[k][:40]] if isinstance(details[k],list) else safe(details[k]))
+            for k in ROUTING_FIELDS.get(stage,'').split() if k in details}
+
+
 def _row(obj, run):
     data = {col.name: getattr(obj, col.name) for col in obj.__table__.columns if col.name != 'error_detail'}
+    routing = routing_details(data.get('stage_code'),data.get('details'))
+    if routing and data['stage_code']=='route_decision':
+        for key in ('来源','任务','领域','字段','范围'):
+            value = routing.get(key)
+            if isinstance(value,list):
+                routing[key] = [ROUTE_LABELS.get(v,v) for v in value]
+            elif isinstance(value,str):
+                routing[key] = ROUTE_LABELS.get(value,value)
+    if routing:
+        data['routing'] = routing
     if data['status'] == 'started' and run.status in FINAL:
         data['status'] = 'unknown'
     return data

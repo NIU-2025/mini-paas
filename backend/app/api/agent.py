@@ -166,12 +166,10 @@ def _conversation_owned(user_id, conversation_id):
 
 
 def _prepare_run(user_id, conversation_id, request_id, message, version, diagnosing=False):
-    from app.agent.tools.knowledge import question_kind
-    from app.agent.prompts.manager import knowledge_available
     with SessionLocal() as db:
         try:
             run, created = begin_run(db, user_id, conversation_id, request_id, message, None, version,
-                personal_models=True, require_reranker=(not diagnosing and knowledge_available() and question_kind(message) in ('document', 'technical')))
+                personal_models=True)
             return run.id, run.status, created
         except Exception:
             db.rollback()

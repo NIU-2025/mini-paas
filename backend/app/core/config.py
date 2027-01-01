@@ -167,6 +167,9 @@ class Settings(BaseSettings):
     langfuse_secret_key: str = ''
     langfuse_base_url: str = ''
     langfuse_project_id: str = ''
+    agent_max_tool_supplements: int = Field(2, ge=0, le=5)
+    agent_max_list_pages: int = Field(3, ge=1, le=10)
+    agent_max_list_items: int = Field(100, ge=1, le=500)
     agent_max_tool_calls: int = 10
     agent_max_parallel_write_operations: int = Field(default=2, ge=1, le=3)
     agent_max_parallel_read_tools: int = Field(default=3, ge=1, le=3)

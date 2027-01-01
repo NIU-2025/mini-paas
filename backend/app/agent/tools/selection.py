@@ -4,13 +4,13 @@ from app.core.config import settings
 from app.core.token_budget import count_object
 from app.schemas.platform_action import WRITES
 
-OPS = re.compile(r'平台服务|服务器|控制器|工作负载|异常|故障|诊断|后端|前端|快照|定时任务|副本|调度|存储卷|失败任务|模型服务|迁移状态|操作编号|操作结果|操作状态|刚才的操作|上次操作|断线|生效|每天|每周|凌晨|平台操作|暂停|恢复运行|backend|frontend|deployment|statefulset|cronjob|pod|pvc|pv\b|embedding|qdrant|mysql|postgresql',re.I)
+OPS = re.compile(r'前后端|平台服务|服务器|控制器|工作负载|异常|故障|诊断|后端|前端|快照|定时任务|副本|调度|存储卷|失败任务|模型服务|迁移状态|操作编号|操作结果|操作状态|刚才的操作|上次操作|断线|生效|每天|每周|凌晨|平台操作|暂停|恢复运行|backend|frontend|deployment|statefulset|cronjob|pod|pvc|pv\b|embedding|qdrant|mysql|postgresql',re.I)
 ADVICE = re.compile(r'什么是|是什么|教程|文档|如何|怎么操作|不要执行|只问|仅解释')
 CHANGE = re.compile(r'调至|改|换|更新|升级|设置|调整|扩容|缩容|暂停|恢复|删除|删掉|停用|启用|切到|设为|切换|变更|扩到|缩到|重设|scale',re.I)
 
 
 def platform_question(question):
-    if re.search(r'什么是|是什么|教程|根据文档|知识库文档|原理|语法|区别|如何使用|怎么使用|^解释', question):
+    if re.search(r'什么是|教程|根据文档|知识库文档|原理|语法|区别|如何使用|怎么使用|^解释', question):
         return False
     return bool(OPS.search(question) or any(entry.split(':',1)[-1].strip() in question
                 for entry in settings.workload_controller_allowlist.split(',') if ':' in entry))
@@ -59,7 +59,7 @@ def compact(schema):
     return {k:compact(v) for k,v in schema.items() if k!='title' or isinstance(v,dict)}
 
 
-def select_tools(tools,roles,question,domains):
+def select_tools(tools,roles,question,domains,priority=()):
     from .logs import TRIGGER, NAMES
     if 'admin' in roles and TRIGGER.search(question):
         tools = [t for t in tools if t.risk_level=='readonly']
@@ -96,6 +96,7 @@ def select_tools(tools,roles,question,domains):
         preferred.extend(['get_my_resource_quota','get_user_resource_quota'])
     if '趋势' in question or '历史' in question:
         preferred.extend(t.name for t in tools if 'metrics' in t.name)
+    preferred = list(priority) + preferred
     selected, schemas = [], []
     allow_change = bool(platform_question(question) and CHANGE.search(question) and not ADVICE.search(question))
     for tool in sorted(tools,key=lambda t:preferred.index(t.name) if t.name in preferred else len(preferred)):

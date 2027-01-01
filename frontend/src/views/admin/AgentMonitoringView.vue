@@ -298,6 +298,12 @@ onUnmounted(() => { revision++; cancel() })
             <span v-if="timing?.bars.has(s.id)" class="track" aria-hidden="true"><i :style="timing.bars.get(s.id)" /></span>
           </summary>
           <p>{{ formatRunTime(s.started_at) }} → {{ formatRunTime(s.finished_at) }} <span v-if="s.parent"> · 上级 {{ s.parent }}</span></p>
+          <dl v-if="s.routing" class="routing-facts">
+            <template v-for="(value, key) in s.routing" :key="key">
+              <dt>{{ key }}</dt>
+              <dd>{{ Array.isArray(value) ? value.join('、') || '无' : typeof value === 'boolean' ? (value ? '是' : '否') : value }}</dd>
+            </template>
+          </dl>
           <RetrievalStepDetails v-if="retrievalName(s.stage_code)" :step="s" />
           <small v-if="s.remote">已关联 Langfuse</small>
           <div v-if="s.tool_name">鉴权 {{ state(s.authorization_status) }} · 执行 {{ state(s.execution_status) }} · {{ s.result_summary || '未记录摘要' }}
@@ -343,4 +349,7 @@ summary { cursor:pointer }
 .call { background:var(--el-fill-color-light); border-radius:8px; margin:8px 0; padding:12px }
 a { color:var(--el-color-primary) }
 @media(max-width:760px) { .usage { grid-template-columns:1fr } .stats { grid-template-columns:1fr 1fr } }
+.routing-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 12px; font-size: 13px; }
+.routing-facts dt { font-weight: 600; }
+.routing-facts dd { margin: 0; overflow-wrap: anywhere; }
 </style>
