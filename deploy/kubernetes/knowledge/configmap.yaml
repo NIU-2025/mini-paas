@@ -4,8 +4,6 @@ metadata:
   name: knowledge-config  
   namespace: niu-service  
 data:  # 以下各项以字符串形式注入容器环境。
-  MODEL_SERVICE_NETWORK_MODE: "direct"
-  MODEL_SERVICE_PROXY_ALLOWED_HOSTS: "[]"
   # 管理员在模型服务页确认接管后，平台模型由数据库管理。以下原配置仅供接管前使用。
   EMBEDDING_RETENTION_HOURS: "24"
   EMBEDDING_CAPACITY_QUERY: 'min(kubelet_volume_stats_available_bytes{namespace="niu-service",persistentvolumeclaim="knowledge-qdrant"})'

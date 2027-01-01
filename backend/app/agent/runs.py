@@ -72,6 +72,11 @@ def begin_run(db, user_id, conversation_id, request_id, message, model_name, pro
 
 def finish_run(db, user_id, conversation_id, run_id, status, content=None, error_code=None, token_usage=None,
                *, lease_owner=None, execution_epoch=None, sources=None, plan_cancel=False):
+    from app.services import system_logs
+    context = system_logs.context.get().get('health',{}).get('business_context')
+    metadata = {'knowledge_sources':sources} if sources else {}
+    if status=='succeeded' and context:
+        metadata['business_context'] = dict(context,run_id=run_id)
     if status not in ('succeeded', 'partial', 'failed', 'cancelled', 'interrupted'):
         raise ValueError('invalid terminal status')
     conversation = db.scalars(select(AgentConversation).where(AgentConversation.id == conversation_id,
@@ -104,7 +109,7 @@ def finish_run(db, user_id, conversation_id, run_id, status, content=None, error
             AgentMessage.conversation_id == conversation_id)) + 1
         db.add(AgentMessage(conversation_id=conversation_id, sequence_no=sequence, run_id=run_id,
                             role='assistant', message_type='text', content=content,
-                            message_metadata={'knowledge_sources': sources} if sources else None,
+                            message_metadata=metadata or None,
                             message_status='complete' if status == 'succeeded' or getattr(run, 'graph_version', None) == 'multi-op-v1' else 'partial'))
         conversation.last_message_at = now
     if status in ('cancelled','failed','interrupted'):

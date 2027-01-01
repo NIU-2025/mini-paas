@@ -273,11 +273,11 @@ def controller_row(obj, kind):
             'read_only':kind=='Job', 'terminal':kind == 'Job' and terminal(obj), 'strategy':getattr(getattr(obj.spec, 'update_strategy', None), 'type', None), 'progress':progress}
 
 
-def inventory(db, keyword='', namespace='', kind='', page=1, page_size=20):
+def inventory(db, keyword='', namespace='', kind='', page=1, page_size=20, *, names=None):
     rows, unavailable, attempted = [], [], 0
     namespaces = [s.strip() for s in settings.workload_platform_namespaces.split(',') if s.strip()]
     for ns in namespaces:
-        if namespace and namespace.lower() not in ns.lower(): continue
+        if namespace and (namespace!=ns if names else namespace.lower() not in ns.lower()): continue
         if db.scalar(select(User.id).where(User.namespace_name == ns).limit(1)) is not None: continue
         parents = None
         for resource_kind in KINDS:
@@ -292,7 +292,7 @@ def inventory(db, keyword='', namespace='', kind='', page=1, page_size=20):
                     cron_api, _ = api('CronJob')
                     parents = {o.metadata.name:o.metadata.uid for o in _all(lambda **kw: cron_api.list_namespaced_cron_job(ns, **kw))}
                 for obj in objects:
-                    if keyword.lower() in obj.metadata.name.lower() and permitted(db, resource_kind, ns, obj.metadata.name, obj=obj, parents=parents, namespace_checked=True):
+                    if (not names or obj.metadata.name in names) and keyword.lower() in obj.metadata.name.lower() and permitted(db, resource_kind, ns, obj.metadata.name, obj=obj, parents=parents, namespace_checked=True):
                         rows.append(controller_row(obj, resource_kind))
             except Exception: unavailable.append(f'{ns}/{resource_kind}')
     if attempted and len(unavailable) == attempted:

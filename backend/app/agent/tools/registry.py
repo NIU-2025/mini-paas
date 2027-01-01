@@ -18,6 +18,11 @@ class Tool:
     admin_input_schema: type[BaseModel] | None = None
     internal: bool = False
 
+    @property
+    def capability(self):
+        from .capabilities import capability
+        return capability(self)
+
 
 class ToolRegistry:
     def __init__(self):

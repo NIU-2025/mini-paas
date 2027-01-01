@@ -118,6 +118,18 @@ async function loadRemote() {
     if (!signal.aborted) remote.value = { status:'unavailable', safe_reason:'远程链路查询失败', items:[] }
   } finally { if (!signal.aborted) remoteLoading.value = false }
 }
+function stepLabel(s) {
+  const title = retrievalName(s.stage_code) || traceName(s.stage_code)
+  if (s.stage_code !== 'tool_dispatch') return title
+  const info = s.routing || {}
+  const tool = s.tool_name || info['工具']?.[0]
+  const labels = {list_platform_controllers:'控制器列表', get_platform_controller_usage:'实时用量', get_platform_controller_detail:'控制器详情'}
+  if (!labels[tool]) return title
+  const target = info['目标']?.join('、')
+  const page = info['页码'] ? '第 ' + info['页码'] + ' 页' : ''
+  return labels[tool] + ' · ' + ([page,target].filter(Boolean).join(' · ') || '参数未记录')
+}
+
 function openTrace(row) {
   diagnosis.value=null
   client.get((admin?'/admin':'')+'/agent/runs/'+row.id+'/diagnosis').then(({data})=>{
@@ -290,14 +302,20 @@ onUnmounted(() => { revision++; cancel() })
         </div>
         <details :id="'trace-'+s.id" v-for="s in timeline"  :key="s.id" class="step" :class="{ child:s.parent }">
           <summary>
-            <strong><span v-if="s.searchNumber">检索 {{ s.searchNumber }} · </span>{{ retrievalName(s.stage_code) || traceName(s.stage_code) }} {{ s.tool_name }}</strong>
+            <strong><span v-if="s.searchNumber">检索 {{ s.searchNumber }} · </span>{{ stepLabel(s) }} {{ s.tool_name }}</strong>
             <span v-if="retrievalName(s.stage_code)"> · {{ retrievalSummary(s) }}</span>
             <span v-if="s.parallel"> · 并行</span>
             <el-tag size="small" :type="statusTone(s.status)">{{ state(s.status) }}</el-tag>
             {{ duration(s.duration_ms) }} {{ errors[s.error_code] || s.error_code }}
             <span v-if="timing?.bars.has(s.id)" class="track" aria-hidden="true"><i :style="timing.bars.get(s.id)" /></span>
           </summary>
-          <p>{{ formatRunTime(s.started_at) }} → {{ formatRunTime(s.finished_at) }} <span v-if="s.parent"> · 上级 {{ s.parent }}</span></p>
+          <p>{{ formatRunTime(s.started_at) }} → {{ formatRunTime(s.finished_at) }} <span v-if="s.parent"> · 上级 {{ s.parent }}（已包含该子步骤耗时）</span></p>
+          <dl v-if="s.routing" class="routing-facts">
+            <template v-for="(value, key) in s.routing" :key="key">
+              <dt>{{ key }}</dt>
+              <dd>{{ Array.isArray(value) ? value.join('、') || '无' : typeof value === 'boolean' ? (value ? '是' : '否') : value }}</dd>
+            </template>
+          </dl>
           <RetrievalStepDetails v-if="retrievalName(s.stage_code)" :step="s" />
           <small v-if="s.remote">已关联 Langfuse</small>
           <div v-if="s.tool_name">鉴权 {{ state(s.authorization_status) }} · 执行 {{ state(s.execution_status) }} · {{ s.result_summary || '未记录摘要' }}
@@ -343,4 +361,7 @@ summary { cursor:pointer }
 .call { background:var(--el-fill-color-light); border-radius:8px; margin:8px 0; padding:12px }
 a { color:var(--el-color-primary) }
 @media(max-width:760px) { .usage { grid-template-columns:1fr } .stats { grid-template-columns:1fr 1fr } }
+.routing-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 12px; font-size: 13px; }
+.routing-facts dt { font-weight: 600; }
+.routing-facts dd { margin: 0; overflow-wrap: anywhere; }
 </style>

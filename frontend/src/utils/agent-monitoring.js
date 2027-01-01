@@ -3,6 +3,7 @@ const traceNames = {
   run_start: '任务创建与调度', trace_init: '初始化 Langfuse 链路', trace_save: '保存链路编号',
   tool_registry: '检查权限与可用工具', model_config: '读取个人模型配置',
   http_clients: '校验地址与准备 HTTP 客户端', llm_client: '初始化模型客户端',
+  route_decision: '理解用户问题与意图分类', tool_supplement: '补选只读工具', query_coverage: '分页与结果完整性',
   prompt_load: '加载提示词与保存版本', tool_selection: '筛选工具与计算预算',
   history_prepare: '整理历史与摘要', prompt_build: '构建提示词和上下文', bind_tools: '绑定工具与准备消息',
   graph_build: '构建执行图', graph_execution: '执行图调度与运行', graph_finalize: '核验检查点与审批状态',

@@ -167,6 +167,9 @@ class Settings(BaseSettings):
     langfuse_secret_key: str = ''
     langfuse_base_url: str = ''
     langfuse_project_id: str = ''
+    agent_max_tool_supplements: int = Field(2, ge=0, le=5)
+    agent_max_list_pages: int = Field(3, ge=1, le=10)
+    agent_max_list_items: int = Field(100, ge=1, le=500)
     agent_max_tool_calls: int = 10
     agent_max_parallel_write_operations: int = Field(default=2, ge=1, le=3)
     agent_max_parallel_read_tools: int = Field(default=3, ge=1, le=3)
@@ -183,6 +186,7 @@ class Settings(BaseSettings):
     workload_system_namespaces: str = 'kube-system,calico-system,monitoring'
     agent_max_iterations: int = 8
     agent_run_timeout_seconds: int = 120
+    agent_intent_history_tokens: int = Field(default=1200, ge=0, le=10000)
     agent_intent_timeout_seconds: float = Field(default=30, gt=0, le=300)
     agent_intent_max_output_tokens: int = Field(default=3000, gt=0)
     agent_intent_response_format: Literal['json_object', 'json_schema', 'text'] = 'json_object'

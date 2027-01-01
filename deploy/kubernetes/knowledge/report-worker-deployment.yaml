@@ -24,6 +24,9 @@ spec:
             - configMapRef: {name: knowledge-config}
             - secretRef: {name: backend-db-secret}
           env:
+            - name: MODEL_SERVICE_PROXY_URL
+              valueFrom:
+                secretKeyRef: {name: knowledge-secret, key: MODEL_SERVICE_PROXY_URL, optional: true}
             - name: LLM_API_KEY
               valueFrom:
                 secretKeyRef: {name: backend-agent-secret, key: LLM_API_KEY, optional: true}
