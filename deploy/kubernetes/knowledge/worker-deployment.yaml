@@ -17,7 +17,7 @@ spec:
       securityContext: {fsGroup: 1000}
       containers:
         - name: worker
-          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.3.8
+          image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.3.9
           command: ['python', '-m', 'app.knowledge.worker']
           envFrom:
             - configMapRef: {name: backend-config}
