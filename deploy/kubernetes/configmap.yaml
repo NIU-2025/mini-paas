@@ -45,6 +45,7 @@ data:
   WORKLOAD_SYSTEM_NAMESPACES: "kube-system,calico-system,monitoring"
   
   AGENT_MAX_ITERATIONS: "8" # 最大迭代次数
+  AGENT_INTENT_HISTORY_TOKENS: "1200" # 意图识别历史 Token 上限
   AGENT_INTENT_TIMEOUT_SECONDS: "30" # 意图识别超时（秒）
   AGENT_INTENT_MAX_OUTPUT_TOKENS: "3000"
   AGENT_INTENT_RESPONSE_FORMAT: "json_object"

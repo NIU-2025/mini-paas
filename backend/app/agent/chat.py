@@ -295,6 +295,8 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                 step.details = dict(数据来源=source if source in ('mysql','kubernetes','kubernetes,metrics-server') else '业务工具',工具=[display_name],结果='成功' if result.get('ok') else '失败',
                     条数=len(data) if isinstance(data,list) else len(data.get('items') or []) if isinstance(data,dict) else 0,
                     目标=[data['name']] if isinstance(data,dict) and display_name=='get_platform_controller_detail' and data.get('name') else [])
+                from app.agent.monitoring import tool_evidence
+                step.details = tool_evidence(step.details,call,registered,data)
                 if not result.get('ok'):
                     step.status = 'failed'
                     step.code = (result.get('error') or {}).get('code', 'TOOL_ERROR')
@@ -446,12 +448,12 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
             available = available_domains(visible_tools, writes_enabled=writes_enabled, image_build=image_build)
             prediction.set((None,'rules',''))
             with stages.measure('route_decision') as decision:
-                domains = () if diagnosing or plan.fast else await route(raw_model, snapshot.model_name, trace, question, history[:-1], available)
+                domains = () if diagnosing or plan.fast else await route(raw_model, snapshot.model_name, trace, question, history[:-1], available, business=plan.previous, summary=summary)
                 domains = plan.resolve(domains,available)
                 kind = plan.kind
                 candidates = plan.candidates(visible_tools)
                 from app.agent.monitoring import routing_details
-                decision.details = routing_details('route_decision',dict(来源=plan.source,降级原因=plan.reason or '无',任务=plan.intent,
+                decision.details = routing_details('route_decision',dict(分类路径='明确只读快路径' if plan.precise else plan.source,来源=plan.source,降级原因=plan.reason or '无',任务=plan.intent,
                     领域=list(domains),目标=plan.names,字段=plan.fields,继承上下文=plan.inherited,范围=plan.coverage))
             with stages.measure('prompt_load'):
                 prompt, prompt_version = load_prompt(domains)
@@ -830,7 +832,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                                     await emit('message_delta', {'content': final})
                             current_stream = ''
             with stages.measure('graph_finalize') as conclusion:
-                conclusion.details = dict(结果='需澄清' if plan.clarify else
+                conclusion.details = dict(结果=plan.business_status if plan.controlled or plan.clarify else
                     '部分完成' if plan.partial or plan.stop or plan.failures else '已生成' if final else '等待审批',
                     已验证目标=[key[2] for key in plan.details])
                 if writes_enabled:

@@ -43,7 +43,19 @@ def register(registry, Input):
         name: Name
         uid: str | None = Field(default=None, pattern=r'^[A-Za-z0-9-]{1,128}$')
 
+    class ControllerDetail(ControllerInput):
+        include_pods: bool = True
+
+    class ControllerUsage(ControllerInput):
+        denominator: Literal['requests','limits'] = 'limits'
+
+    def usage(db,user,args):
+        from app.agent.controller_metrics import read_usage
+        admin(db,user)
+        return read_usage(db,args)
+
     class ControllerList(Input):
+        names: list[Name] = Field(default_factory=list,max_length=10)
         kind: Literal['Deployment', 'StatefulSet', 'CronJob', 'Job'] | None = None
         namespace: str = Field(default='', max_length=253)
         keyword: str = Field(default='', max_length=128)
@@ -220,10 +232,10 @@ def register(registry, Input):
                                   for group in ('requests', 'limits')}})
         missing, pods = [], []
         try:
-            related = platform_controllers.related_pods(obj,args.kind)
+            related = platform_controllers.related_pods(obj,args.kind) if getattr(args,'include_pods',True) else []
             related.sort(key=lambda p:workload_monitor.classify_status(p)[0]!='abnormal')
-            pods = [{**{k:v for k,v in diag.pod_summary(p).items() if k!='containers'},'images':runtime_images(p)} for p in related[:5]]
-            if len(related)>5:
+            pods = [{**{k:v for k,v in diag.pod_summary(p).items() if k!='containers'},'images':runtime_images(p)} for p in related[:settings.agent_max_list_items]]
+            if len(related)>settings.agent_max_list_items:
                 missing.append('additional_pods')
         except Exception:
             missing.append('pods')
@@ -251,7 +263,8 @@ def register(registry, Input):
 
     def controller_list(db,user,args):
         admin(db,user)
-        rows = platform_controllers.inventory(db,args.keyword,args.namespace,args.kind,args.page,args.limit)
+        rows = platform_controllers.inventory(db,args.keyword,args.namespace,args.kind,args.page,args.limit,
+                                              **({'names':set(args.names)} if args.names else {}))
         return {**rows,'collected_at':datetime.now(timezone.utc),'source':'kubernetes','partial':bool(rows['unavailable']),'unavailable_sources':rows['unavailable']}
 
     def storage_rows(db, user, kind):
@@ -320,8 +333,9 @@ def register(registry, Input):
         ('get_workload_pod_detail', '查询授权范围内 Pod 状态和资源', PodInput, pod_detail),
         ('get_workload_pod_logs', '查询授权 Pod 的有限脱敏日志', PodLogs, pod_logs),
         ('get_pod_owner', '查询 Pod 经验证的归属', PodInput, pod_owner),
-        ('get_platform_controller_detail', '查询允许范围内控制器的容器镜像和资源配置', ControllerInput, controller_detail),
+        ('get_platform_controller_detail', '查询允许范围内控制器的容器镜像和资源配置', ControllerDetail, controller_detail),
         ('list_knowledge_index_jobs','查询平台知识库索引任务进度和状态',IndexList,index_jobs),
+        ('get_platform_controller_usage','按控制器归属汇总 Pod 实时 CPU、内存及使用率',ControllerUsage,usage),
         ('list_platform_controllers', '查询白名单中的平台控制器', ControllerList, controller_list),
         ('list_storage_resources', '查询存储卷及绑定状态', StorageList, storage_list),
         ('get_storage_resource_detail', '查询指定存储卷的绑定和使用量', StorageDetail, storage_detail),

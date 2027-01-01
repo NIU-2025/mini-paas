@@ -98,6 +98,48 @@ class IntentRouting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(text,self.finish.call_args.args[4])
         return text
 
+    async def test_resource_query_metrics(self):
+        from app.agent.orchestration import LIST,METRIC
+        from app.agent import controller_metrics as metrics
+        from app.agent.tools.platform import build_registry
+        from types import SimpleNamespace as NS
+        rows=[dict(name=n,uid=n,namespace='test',kind='Deployment') for n in ('backend','frontend')]
+        registry=build_registry()
+        tool=registry.get(METRIC)
+        self.assertNotIn(tool,registry.visible({'user'}))
+        db=MagicMock()
+        db.scalar.return_value=NS(status='active',roles=[NS(role_code='admin')])
+        def pods(obj,kind):
+            return [NS(metadata=NS(namespace='test',uid=n,name=n,labels={}),status=NS(phase='Running'),
+                       spec=NS(containers=[NS(name='main',resources=NS(limits={'cpu':'200m','memory':'512Mi'}))]))
+                    for n in (['one','two'] if obj.metadata.name=='backend' else ['three'])]
+        samples=[dict(metadata=dict(namespace='test',name=n),window='15s',
+                  containers=[dict(name='main',usage=dict(cpu=cpu,memory=mem))])
+                  for n,cpu,mem in [('one','70m','200Mi'),('two','30m','100Mi'),('three','10m','50Mi')]]
+        def handler(name,args):
+            if name==LIST:
+                return dict(ok=True,tool_name=name,data=dict(items=rows,total=2))
+            if name==METRIC:
+                data=tool.handler(db,NS(id=1),tool.input_schema.model_validate(args))
+                return dict(ok=True,tool_name=name,data=data)
+            raise AssertionError(name)
+        with patch.object(metrics.controllers,'read',side_effect=lambda db,k,ns,n:NS(metadata=NS(uid=n,name=n,namespace=ns))), \
+             patch.object(metrics.controllers,'related_pods',side_effect=pods),patch.object(metrics.client,'CustomObjectsApi'), \
+             patch.object(metrics,'get_metrics',return_value=(samples,True)):
+            text=await self.platform_turn('前后端的资源使用是多少',handler)
+            self.assertIn('100m | 300 MiB | 2/2',text)
+            self.assertIn('10m | 50 MiB | 1/1',text)
+            self.assertNotIn('采集时间',text)
+            self.router.assert_not_called()
+            self.assertEqual(self.dispatch.call_count,3)
+            samples.pop(1)
+            text=await self.platform_turn('前后端分别使用了多少资源',handler)
+            self.assertIn('部分合计 70m',text)
+            self.assertIn('1/2',text)
+            text=await self.platform_turn('前后端 CPU 使用率',handler)
+            self.assertIn('不可计算',text)
+            self.assertIn('5.00%',text)
+
     async def test_actual_controller_path(self):
         from app.agent.orchestration import LIST,DETAIL
         from app.services import system_logs
@@ -121,7 +163,7 @@ class IntentRouting(unittest.IsolatedAsyncioTestCase):
             health['previous'] = health['business_context']
             text = await self.platform_turn('后端内存呢？',handler)
             self.assertEqual(self.dispatch.call_count,1)
-            self.assertIn('256Mi',text)
+            self.assertIn('256 MiB',text)
             self.assertNotIn('frontend',text)
             text = await self.platform_turn('查询当前后端镜像，并根据文档解释',handler)
             self.assertIn('backend:v1',text)
@@ -229,8 +271,8 @@ class IntentRouting(unittest.IsolatedAsyncioTestCase):
         messages = self.router.call_args.args[0]
         self.assertEqual(len(messages), 2)
         payload = json.loads(messages[1].content)
-        self.assertEqual(len(payload['recent']), 3)
-        for value in ('discard-me', 'private-password', 'private-memory', 'admin'):
+        self.assertEqual(len(payload['recent']), 4)
+        for value in ('private-password', 'private-memory', 'admin'):
             self.assertNotIn(value, str(payload))
         self.assertEqual(set(payload), {'recent', 'question', 'available'})
         self.assertTrue(all(type(v) is bool for v in payload['available'].values()))

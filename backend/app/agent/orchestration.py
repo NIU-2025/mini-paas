@@ -1,4 +1,6 @@
+import json
 import re
+from .resource_answer import CONFIG, LIVE, METRIC, normalize, render as render_fields
 from uuid import uuid4
 
 from app.core.config import settings
@@ -11,7 +13,8 @@ LIST = "list_platform_controllers"
 DETAIL = "get_platform_controller_detail"
 KINDS = ("Deployment", "StatefulSet", "CronJob", "Job")
 FIELDS = {
-    "runtime_image": r"imageid|实际运行|运行中.{0,10}镜像|实际.{0,6}digest",
+    **dict.fromkeys((*CONFIG, *LIVE), r"(?!)"),
+    "runtime_image": r"imageid|实际运行|运行中.{0,10}镜像|实际.{0,6}(?:digest|镜像)|pod.{0,8}当前运行",
     "container_image": "镜像|版本|image|digest",
     "resources": "cpu|内存|limit|request|资源配置",
     "suspend": "暂停|挂起",
@@ -201,6 +204,22 @@ class Plan:
         self.model_first = False
         self.required = []
         self.priority = []
+        self.coverage_map = {}
+        self.denominator = "requests" if re.search("申请|请求|request", q) else "limits"
+        self.precise = bool(
+            self.names
+            and not (
+                self.follow or self.history or self.doc or self.advice or self.diagnosis
+            )
+            and re.search("资源|用量|使用率|占用|cpu|内存|镜像|副本|消耗", q)
+            and not re.search(
+                "并|解释|为什么|同时|建议|对比|分析|日志|趋势|故障|异常|如何|创建|构建|启动|停止|重启|执行|操作|审批|或者|还是|失败|诊断",
+                q,
+            )
+            and not CHANGE.search(q)
+        )
+        self.fast |= self.precise
+        self.fetched = set()
         self.direct = []
         self.controlled = False
         self.clarify = False
@@ -241,6 +260,12 @@ class Plan:
             )
         if self.names and not self.fields and self.inherited and not self.next_page:
             self.fields = [f for f in self.previous.get("fields", []) if f in FIELDS]
+        if self.controller:
+            self.fields = normalize(q, self.fields)
+            if self.inherited and not self.fields and not self.next_page:
+                self.fields = normalize(
+                    q, [f for f in self.previous.get("fields", []) if f in FIELDS]
+                )
         change = CHANGE.search(q) or re.search(
             "重启|启动|停止|创建|构建|制作|生成.{0,20}镜像", q
         )
@@ -353,9 +378,7 @@ class Plan:
             self.controller
             and self.live
             and not (self.write or self.diagnosis or self.index)
-            and not re.search(
-                "异常|失败|故障|诊断|日志|事件|使用率|趋势|操作记录|构建", q
-            )
+            and not re.search("异常|失败|故障|诊断|日志|事件|趋势|操作记录|构建", q)
         )
         if (
             self.controlled
@@ -409,6 +432,11 @@ class Plan:
             coverage=self.coverage,
             clarification_reason="需要确认目标" if self.clarify else "",
         )
+        self.readers = []
+        if set(self.fields).intersection(LIVE):
+            self.readers.append(METRIC)
+        if set(self.fields).difference(LIVE) or not self.fields:
+            self.readers.append(DETAIL)
         self.prepare()
         self.model_first = self.required == ["get_cluster_overview"] and not self.mixed
         return self.domains
@@ -426,7 +454,7 @@ class Plan:
             self.previous.get("page", 0) + 1 if self.next_page else 1
         )
         if self.controlled:
-            self.priority = [LIST, DETAIL]
+            self.priority = [LIST, *self.readers]
             known = [
                 r
                 for r in self.prior
@@ -440,8 +468,10 @@ class Plan:
                 and self.inherited
                 and all(sum(r["name"] == n for r in known) == 1 for n in self.names)
             ):
-                self.priority = [DETAIL, LIST]
-                self.direct.extend(call(DETAIL, **identifier(r)) for r in known)
+                self.priority = [*self.readers, LIST]
+                self.direct.extend(
+                    self.read_call(t, r) for r in known for t in self.readers
+                )
             else:
                 self.direct.append(self.list_call(self.start))
         elif self.instance_ids:
@@ -512,12 +542,22 @@ class Plan:
         self.required = list(dict.fromkeys(c["name"] for c in self.direct))
         self.priority = list(dict.fromkeys(self.priority + self.required))
 
+    def read_call(self, tool, row):
+        args = identifier(row)
+        if tool == METRIC:
+            args["denominator"] = self.denominator
+        elif tool == DETAIL:
+            args["include_pods"] = "runtime_image" in self.fields
+        return call(tool, **args)
+
     def list_call(self, page):
         args = dict(page=page, limit=self.limit)
         if self.namespace:
             args["namespace"] = self.namespace
         if self.kind_filter:
             args["kind"] = self.kind_filter
+        if self.names:
+            args["names"] = self.names
         if len(self.names) == 1:
             args["keyword"] = self.names[0]
         return call(LIST, **args)
@@ -540,7 +580,7 @@ class Plan:
             and (t.name != "get_report_metrics" or self.history)
         ]
         if self.controlled and not self.mixed:
-            return [t for t in tools if t.name in (LIST, DETAIL)]
+            return [t for t in tools if t.name in (LIST, *self.readers)]
         if (self.source == "fallback" and not self.write) or self.intent == "unknown":
             tools = [t for t in tools if t.risk_level == "readonly"]
         targets = {t.type.lower() for t in self.route.targets}
@@ -567,12 +607,18 @@ class Plan:
                 item for item in self.outstanding if item["name"] != c["name"]
             ]
             name, args = c["name"], c["args"]
+            if name in (METRIC, DETAIL):
+                self.fetched.add(
+                    (name, args.get("namespace"), args.get("kind"), args.get("name"))
+                )
             ok = result.get("ok")
             code = (result.get("error") or {}).get("code", "查询失败")
             data = result.get("data") if ok else {}
             if not ok:
                 self.failures[
-                    args.get("name") if name == DETAIL and args.get("name") else name
+                    args.get("name")
+                    if name in (DETAIL, METRIC) and args.get("name")
+                    else name
                 ] = {
                     "FORBIDDEN": "没有权限",
                     "TOOL_TIMEOUT": "查询超时",
@@ -596,7 +642,10 @@ class Plan:
                 and type(args.get("instance_id")) is int
             ):
                 self.verified_instances.append(args["instance_id"])
-            self.partial |= bool(data.get("partial") or data.get("truncated"))
+            if name not in (METRIC, DETAIL) or (
+                name == DETAIL and "runtime_image" in self.fields
+            ):
+                self.partial |= bool(data.get("partial") or data.get("truncated"))
             if name in self.pool and self.pool[name].capability.paged and name != LIST:
                 page, limit = args.get("page", 1), args.get("limit", 20)
                 items, total = data.get("items") or [], data.get("total")
@@ -656,8 +705,24 @@ class Plan:
                             self.rows[
                                 row.get("uid")
                                 or (row["kind"], row["namespace"], row["name"])
-                            ] = identifier(row)
-            elif name == DETAIL and valid(data):
+                            ] = {
+                                k: row.get(k)
+                                for k in (
+                                    "kind",
+                                    "namespace",
+                                    "name",
+                                    "uid",
+                                    "progress",
+                                    "ready",
+                                    "desired",
+                                    "suspend",
+                                    "schedule",
+                                    "terminal",
+                                    "succeeded",
+                                    "failed",
+                                )
+                            }
+            elif name in (METRIC, DETAIL) and valid(data):
                 if any(
                     data.get(k) != args[k]
                     for k in ("namespace", "name", "kind", "uid")
@@ -665,7 +730,15 @@ class Plan:
                 ):
                     self.failures[args["name"]] = "对象已变化"
                     continue
-                self.details[(data["namespace"], data["kind"], data["name"])] = data
+                key = (data["namespace"], data["kind"], data["name"])
+                target = self.details.setdefault(key, identifier(data))
+                if target.get("uid") and target["uid"] != data.get("uid"):
+                    self.failures[data["name"]] = "对象已变化"
+                    continue
+                if name == METRIC:
+                    target["metrics"] = data
+                else:
+                    target.update(data)
             elif name == "list_abnormal_workloads":
                 self.abnormal = (getattr(self, "abnormal", None) or []) + (
                     data.get("items") or []
@@ -710,8 +783,11 @@ class Plan:
                         )
                         continue
                     key = (row["namespace"], row["kind"], row["name"])
-                    if key not in self.details and row["name"] not in self.failures:
-                        calls.append(call(DETAIL, **row))
+                    for tool in self.readers:
+                        if (tool, *key) not in self.fetched and row[
+                            "name"
+                        ] not in self.failures:
+                            calls.append(self.read_call(tool, row))
                 return calls
         if getattr(self, "abnormal", None) and re.search(
             "原因|为什么|诊断|排查|日志|事件", self.q
@@ -739,7 +815,7 @@ class Plan:
         return []
 
     def remember(self):
-        targets = list(self.rows.values()) or [
+        targets = [identifier(r) for r in self.rows.values()] or [
             identifier(d) for d in self.details.values()
         ]
         if self.verified_instances:
@@ -777,99 +853,7 @@ class Plan:
             return "请指定要查询的对象名称或列表范围。"
         if not self.controlled:
             return ""
-        lines = []
-        for (ns, kind, name), data in self.details.items():
-            lines.append(f"{kind} {ns}/{name}")
-            if not self.collected:
-                self.collected = str(data.get("collected_at") or "")[:32]
-            if "runtime_image" in self.fields:
-                pods = data.get("pods") or []
-                for pod in pods:
-                    for row in pod.get("images") or []:
-                        lines.append(
-                            f"{pod['name']} {row['type']} {row['name']} 实际镜像 {row.get('image') or '未知'} · imageID {row.get('imageID') or '未知'}"
-                        )
-                if not any(p.get("images") for p in pods):
-                    lines.append("未获取实际运行镜像")
-                    self.partial = True
-            containers = data.get("containers") or []
-            if not containers and set(self.fields) & {"container_image", "resources"}:
-                lines.append("未取得模板容器信息")
-                self.partial = True
-            for row in containers:
-                prefix = (
-                    ("初始化容器" if row.get("type") == "init" else "普通容器")
-                    + " "
-                    + str(row.get("name", ""))
-                )
-                if "container_image" in self.fields:
-                    lines.append(
-                        prefix + " 模板镜像 " + str(row.get("image") or "未获取")
-                    )
-                    self.partial |= (
-                        not bool(row.get("image")) or row.get("image") == "[REDACTED]"
-                    )
-                if "resources" in self.fields:
-                    for group in ("limits", "requests"):
-                        if ("限制" in self.q and group != "limits") or (
-                            "请求" in self.q and group != "requests"
-                        ):
-                            continue
-                        for k in ("cpu", "memory"):
-                            if (
-                                "cpu" in self.q
-                                and "内存" not in self.q
-                                and k == "memory"
-                            ) or (
-                                "内存" in self.q and "cpu" not in self.q and k == "cpu"
-                            ):
-                                continue
-                            value = (row.get("resources") or {}).get(group) or {}
-                            lines.append(
-                                f"{prefix} {group}.{k} "
-                                + str(
-                                    value.get(k)
-                                    or ("未配置" if "resources" in row else "未获取")
-                                )
-                            )
-            for f, label in [
-                ("suspend", "暂停状态"),
-                ("schedule", "调度时间"),
-                ("replicas", "副本数"),
-                ("status", "状态"),
-            ]:
-                if f in self.fields:
-                    value = (
-                        (
-                            data.get("progress")
-                            or data.get("progress_status")
-                            or data.get("ready")
-                        )
-                        if f == "status"
-                        else data.get(f)
-                    )
-                    if f not in data and f != "status":
-                        self.partial = True
-                        lines.append(label + " 未获取")
-                        continue
-                    lines.append(
-                        label
-                        + " "
-                        + str(value if value is not None else "不适用或未获取")
-                    )
-            if data.get("collected_at"):
-                lines.append("采集时间 " + str(data["collected_at"]))
-        if "版本" in self.q and self.details:
-            lines.append("镜像标签不能确认实际软件版本。")
-        if not self.fields and self.pages:
-            rows = list(self.rows.values())[: self.quantity]
-            lines.append(
-                f"已读取 {len(rows)} 个控制器"
-                + (f"，列表总计 {self.total} 个" if self.total is not None else "")
-            )
-            lines.extend(f"{r['kind']} {r['namespace']}/{r['name']}" for r in rows)
-            if self.collected:
-                lines.append("采集时间 " + self.collected)
+        lines = render_fields(self)
         done = (
             {k[2] for k in self.details}
             if self.fields
@@ -889,8 +873,6 @@ class Plan:
             "get_report_metrics": "历史报告",
         }
         lines.extend(f"{labels.get(k, k)}：{v}" for k, v in self.failures.items())
-        if self.pages > 1 or self.next_page:
-            lines.append("按各页采集时刻汇总，资源可能发生变化。")
         if (
             self.partial
             and len(self.prior) > 10
@@ -921,6 +903,20 @@ class Plan:
             )
         return text
 
+    @property
+    def business_status(self):
+        if self.clarify:
+            return "需澄清"
+        values = [s for row in self.coverage_map.values() for s in row.values()]
+        if (
+            self.controlled
+            and (values or self.failures or self.stop)
+            and not any(s in ("完整", "部分") for s in values)
+            and not (self.rows and not self.fields)
+        ):
+            return "失败"
+        return "部分完成" if self.partial or self.failures or self.stop else "完成"
+
     def bind(self, candidates, selected, registry, stages, rebind):
         self.pool = {t.name: t for t in candidates if t.risk_level == "readonly"}
         self.selected = selected
@@ -950,7 +946,7 @@ class Plan:
         fresh = []
         for c in calls:
             name = c["name"]
-            key = (name, tuple(sorted(c["args"].items())))
+            key = (name, json.dumps(c["args"], sort_keys=True, ensure_ascii=False))
             if key in self.seen:
                 continue
             self.seen.add(key)
@@ -968,7 +964,12 @@ class Plan:
         if missing and ready:
             self.pending = [c for c in fresh if c["name"] in missing]
             for c in self.pending:
-                self.seen.discard((c["name"], tuple(sorted(c["args"].items()))))
+                self.seen.discard(
+                    (
+                        c["name"],
+                        json.dumps(c["args"], sort_keys=True, ensure_ascii=False),
+                    )
+                )
         elif missing:
             with self.stages.measure("tool_supplement") as step:
                 if (
@@ -1002,30 +1003,33 @@ class Plan:
             pending, self.pending = self.pending + self.outstanding, []
             self.outstanding = []
             for c in pending:
-                self.seen.discard((c["name"], tuple(sorted(c["args"].items()))))
+                self.seen.discard(
+                    (
+                        c["name"],
+                        json.dumps(c["args"], sort_keys=True, ensure_ascii=False),
+                    )
+                )
             calls = [] if blocked else self.schedule(pending + self.more(), remaining)
             if not calls and not blocked and self.deferred_knowledge:
                 calls = self.schedule(self.deferred_knowledge, remaining)
                 self.deferred_knowledge = []
             self.remember()
-            answer = (
-                self.render()
-                if not calls and self.controlled and not self.mixed
-                else ""
-            )
+            rendered = self.render() if not calls and self.controlled else ""
+            answer = "" if self.mixed else rendered
             step.details = dict(
                 预期目标=len(self.names) or self.total or 0,
                 页数=self.pages,
                 覆盖条数=len(self.rows) or len(self.entities),
                 已取详情=len(self.details),
+                字段覆盖=[
+                    f"{k} {f} {v}"
+                    for k, states in self.coverage_map.items()
+                    for f, v in states.items()
+                ][:40],
                 失败数=len(self.failures),
                 缺失项=[k + " " + v for k, v in list(self.failures.items())[:10]],
                 待补查=len(calls),
                 停止原因=self.stop or ("继续查询" if calls else "无其他可补查项"),
-                结果="部分完成"
-                if self.partial or self.failures or self.stop
-                else "查询中"
-                if calls
-                else "完成",
+                结果="查询中" if calls else self.business_status,
             )
             return calls, answer

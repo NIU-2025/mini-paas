@@ -157,11 +157,11 @@ def run_page(db, page, page_size, *, owner_id, days, scope, until, admin=False, 
 
 
 ROUTING_FIELDS = {
-    'route_decision': '来源 降级原因 任务 领域 目标 字段 继承上下文 范围',
+    'route_decision': '分类路径 来源 降级原因 任务 领域 目标 字段 继承上下文 范围',
     'tool_selection': '候选数 选中数 工具 预算占用 预算上限 未选中',
     'tool_supplement': '补选 已绑定 停止原因',
-    'tool_dispatch': '工具 结果 条数 目标 数据来源',
-    'query_coverage': '预期目标 页数 覆盖条数 已取详情 失败数 待补查 停止原因 结果 缺失项',
+    'tool_dispatch': '工具 含义 结果 条数 目标 数据来源 类型 命名空间 页码 每页条数 样本覆盖 指标状态 采样起点 采样终点 采样窗口',
+    'query_coverage': '预期目标 页数 覆盖条数 已取详情 失败数 待补查 停止原因 结果 缺失项 字段覆盖',
     'graph_finalize': '结果 已验证目标',
 }
 
@@ -174,6 +174,8 @@ ROUTE_LABELS = {
     'readonly':'只读资源', 'monitoring':'监控', 'platform_maintenance':'平台运维',
     'instance_write':'实例操作', 'knowledge':'知识库', 'image_build':'镜像构建',
     'single':'单个对象', 'specific_targets':'指定对象', 'list_page':'指定页或数量', 'list_all':'完整列表',
+    'cpu_usage':'CPU 当前用量','memory_usage':'内存当前用量','cpu_utilization':'CPU 使用率','memory_utilization':'内存使用率',
+    'cpu_requests':'CPU requests','cpu_limits':'CPU limits','memory_requests':'内存 requests','memory_limits':'内存 limits',
     'runtime_image':'实际运行镜像', 'container_image':'模板镜像', 'resources':'资源配置',
     'schedule':'调度时间', 'replicas':'副本数', 'usage':'用量', 'logs':'日志', 'events':'事件',
     'quota':'配额', 'capacity':'容量', 'status':'状态', 'suspend':'暂停状态',
@@ -188,11 +190,28 @@ def routing_details(stage, details):
     def safe(v):
         if isinstance(v,(bool,int)):
             return v
-        if isinstance(v,str) and re.fullmatch(r'[\w .，、（）“”/：-]{1,120}',v) and not re.search(r'(?i)sk-|password|secret|api.key',v):
+        if isinstance(v,str) and re.fullmatch(r'[\w .，、（）“”/：:+-]{1,120}',v) and not re.search(r'(?i)sk-|password|secret|api.key',v):
             return redact(v,limit=120)
         return '已隐藏'
     return {k:([safe(v) for v in details[k][:40]] if isinstance(details[k],list) else safe(details[k]))
             for k in ROUTING_FIELDS.get(stage,'').split() if k in details}
+
+
+def tool_evidence(details,call,tool,data):
+    args=call.get('args') or {}
+    if tool:
+        details['含义']=tool.description
+    if call['name'] in ('get_platform_controller_usage','get_platform_controller_detail','list_platform_controllers','get_workload_pod_detail'):
+        for k,label in [('kind','类型'),('namespace','命名空间'),('page','页码'),('limit','每页条数')]:
+            if args.get(k):
+                details[label]=args[k]
+        target=args.get('name') or args.get('pod_name')
+        details['目标']=[target] if target else args.get('names') or []
+        if isinstance(data,dict) and call['name']=='get_platform_controller_usage':
+            details.update(数据来源='Metrics Server',样本覆盖=[f"{r} {data[r].get('samples','未知')}/{data.get('total','未知')}" for r in ('cpu','memory') if isinstance(data.get(r),dict)],
+                           指标状态=data.get('reason') or ('完整' if all((data.get(r) or {}).get('status')=='available' for r in ('cpu','memory')) else '未取得完整指标'),采样起点=data.get('sample_start') or '未记录',
+                           采样终点=data.get('sample_end') or '未记录',采样窗口=data.get('windows') or ['未记录'])
+    return routing_details('tool_dispatch',details)
 
 
 def _row(obj, run):

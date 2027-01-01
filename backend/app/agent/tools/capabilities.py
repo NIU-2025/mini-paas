@@ -28,7 +28,9 @@ DOMAINS = (
     ("error|log|event|diagnose", "日志诊断"),
 )
 FIELDS = {
+    "get_platform_controller_usage": ("cpu_usage","memory_usage","cpu_utilization","memory_utilization"),
     "get_platform_controller_detail": (
+        "cpu_requests","cpu_limits","memory_requests","memory_limits",
         "container_image",
         "runtime_image",
         "resources",
@@ -37,7 +39,7 @@ FIELDS = {
         "status",
     ),
     "list_platform_controllers": ("list", "status", "schedule", "replicas", "suspend"),
-    "get_workload_pod_detail": ("status", "resources", "runtime_image"),
+    "get_workload_pod_detail": ("status", "resources", "runtime_image","usage","cpu_usage","memory_usage","cpu_requests","cpu_limits","memory_requests","memory_limits"),
     "get_cluster_overview": ("status", "usage", "nodes"),
     "get_node_detail": ("status", "usage", "resources"),
     "list_storage_resources": ("list", "capacity", "status"),

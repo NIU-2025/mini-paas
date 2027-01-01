@@ -118,6 +118,18 @@ async function loadRemote() {
     if (!signal.aborted) remote.value = { status:'unavailable', safe_reason:'远程链路查询失败', items:[] }
   } finally { if (!signal.aborted) remoteLoading.value = false }
 }
+function stepLabel(s) {
+  const title = retrievalName(s.stage_code) || traceName(s.stage_code)
+  if (s.stage_code !== 'tool_dispatch') return title
+  const info = s.routing || {}
+  const tool = s.tool_name || info['工具']?.[0]
+  const labels = {list_platform_controllers:'控制器列表', get_platform_controller_usage:'实时用量', get_platform_controller_detail:'控制器详情'}
+  if (!labels[tool]) return title
+  const target = info['目标']?.join('、')
+  const page = info['页码'] ? '第 ' + info['页码'] + ' 页' : ''
+  return labels[tool] + ' · ' + ([page,target].filter(Boolean).join(' · ') || '参数未记录')
+}
+
 function openTrace(row) {
   diagnosis.value=null
   client.get((admin?'/admin':'')+'/agent/runs/'+row.id+'/diagnosis').then(({data})=>{
@@ -290,14 +302,14 @@ onUnmounted(() => { revision++; cancel() })
         </div>
         <details :id="'trace-'+s.id" v-for="s in timeline"  :key="s.id" class="step" :class="{ child:s.parent }">
           <summary>
-            <strong><span v-if="s.searchNumber">检索 {{ s.searchNumber }} · </span>{{ retrievalName(s.stage_code) || traceName(s.stage_code) }} {{ s.tool_name }}</strong>
+            <strong><span v-if="s.searchNumber">检索 {{ s.searchNumber }} · </span>{{ stepLabel(s) }} {{ s.tool_name }}</strong>
             <span v-if="retrievalName(s.stage_code)"> · {{ retrievalSummary(s) }}</span>
             <span v-if="s.parallel"> · 并行</span>
             <el-tag size="small" :type="statusTone(s.status)">{{ state(s.status) }}</el-tag>
             {{ duration(s.duration_ms) }} {{ errors[s.error_code] || s.error_code }}
             <span v-if="timing?.bars.has(s.id)" class="track" aria-hidden="true"><i :style="timing.bars.get(s.id)" /></span>
           </summary>
-          <p>{{ formatRunTime(s.started_at) }} → {{ formatRunTime(s.finished_at) }} <span v-if="s.parent"> · 上级 {{ s.parent }}</span></p>
+          <p>{{ formatRunTime(s.started_at) }} → {{ formatRunTime(s.finished_at) }} <span v-if="s.parent"> · 上级 {{ s.parent }}（已包含该子步骤耗时）</span></p>
           <dl v-if="s.routing" class="routing-facts">
             <template v-for="(value, key) in s.routing" :key="key">
               <dt>{{ key }}</dt>

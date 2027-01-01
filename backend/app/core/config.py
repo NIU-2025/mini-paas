@@ -186,6 +186,7 @@ class Settings(BaseSettings):
     workload_system_namespaces: str = 'kube-system,calico-system,monitoring'
     agent_max_iterations: int = 8
     agent_run_timeout_seconds: int = 120
+    agent_intent_history_tokens: int = Field(default=1200, ge=0, le=10000)
     agent_intent_timeout_seconds: float = Field(default=30, gt=0, le=300)
     agent_intent_max_output_tokens: int = Field(default=3000, gt=0)
     agent_intent_response_format: Literal['json_object', 'json_schema', 'text'] = 'json_object'
