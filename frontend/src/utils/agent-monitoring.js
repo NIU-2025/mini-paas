@@ -152,7 +152,7 @@ function meaningful(v) {
 
 export function hasMeaningfulDetails(s) {
   const { schema_version, stage, search_id, ...retrieval } = s.details || {}
-  return [s.budget,s.quality,s.fallback_action,s.routing,s.attempts,s.tool_name,s.operation_id,
+  return [s.result_data,s.budget,s.quality,s.fallback_action,s.routing,s.attempts,s.tool_name,s.operation_id,
     s.error_code,s.remote,retrieval,s.issue].some(meaningful)
 }
 
@@ -244,10 +244,12 @@ export function timelineChart(run, wall, observed) {
 export function budgetText(b) {
   const scopes = { single_tool:'单条工具结果份额',turn_tools:'本轮 AI 消息与非知识工具结果累计',schema:'工具定义',input:'整体请求',
     evidence:'知识证据',system:'系统提示',user:'用户输入' }
-  const reasons = {trimmed:'已安全裁剪列表',unsafe_trim:'没有可安全裁剪的列表',required_fields:'必要字段已超限'}
+  const reasons = {compressed:'已精简本轮只读工具详情',projection:'已省略非必要字段',placeholder:'详情超限，仅保留执行状态',log_tail:'仅保留日志尾部，前文已省略',trimmed:'已安全裁剪列表',unsafe_trim:'没有可安全裁剪的列表',required_fields:'必要字段已超限'}
   const numbers = [['actual_tokens','实际'],['limit_tokens','有效上限'],['excess_tokens','超出'],['batch_limit','整批上限'],
     ['before_tokens','裁剪前'],['after_tokens','裁剪后'],['minimum_tokens','最小必要结果'],['input_limit','输入总上限'],['safety_margin','安全余量']]
   return ['内部 Token 估算',b.encoding,scopes[b.scope] || b.category,b.trigger_location,b.tool,b.tool_call_id,
     ...numbers.filter(([key],i)=>i<3 || b[key]!=null).map(([key,label])=>label+' '+(b[key]??'未采集')),
+    b.compressed_count != null && '精简 '+b.compressed_count+' 条',
+    b.returned != null && '共 '+(b.total??'未知')+' 项，保留 '+b.returned+' 项',
     reasons[b.reason] || '请求未通过校验'].filter(Boolean).join(' · ')
 }

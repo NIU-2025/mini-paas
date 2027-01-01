@@ -628,8 +628,12 @@ class Plan:
                     "LIMIT": "预算不足",
                 }.get(code, "查询失败")
                 continue
+            if name == "list_my_instances" and isinstance(data,dict) and "items" in data:
+                self.partial |= bool(data.get("has_more") or data.get("page",1)>1)
+                data = data["items"]
             if not isinstance(data, dict):
                 if name == "list_my_instances" and isinstance(data, list):
+                    self.partial |= len(data)>10 and "状态" in self.q
                     self.instances = data[:10]
                     self.verified_instances = [
                         r["id"]

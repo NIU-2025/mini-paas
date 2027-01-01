@@ -22,7 +22,8 @@ from app.agent.observability import ObservedModel, _safe, create_trace
 from app.agent.prompts.intent_router import available_domains, route
 from app.agent.prompts.manager import load_prompt
 from app.agent.runs import finish_run, utcnow
-from app.agent.tools.dispatcher import bounded_token_result, dispatch, tool_result_view
+from app.agent.tools.dispatcher import dispatch, tool_result_view
+from app.agent.tool_results import Outcome, allocate, describe
 from app.agent.tools.platform import build_registry
 from app.agent.tools.knowledge import TOOLS, GroundedStream, grounded_answer, search_arguments, platform_user_question
 from app.knowledge.evidence import pack, size
@@ -93,12 +94,13 @@ def _context(user_id, conversation_id, run_id):
         run.heartbeat_at = utcnow()
         roles = {role.role_code for role in user.roles}
         messages = db.scalars(select(AgentMessage).where(AgentMessage.conversation_id == conversation_id,
-            AgentMessage.message_type == 'text', AgentMessage.message_status == 'complete',
+            AgentMessage.message_type == 'text', AgentMessage.message_status.in_(['complete','partial']),
             AgentMessage.sequence_no > conversation.summary_until_sequence_no,
             AgentMessage.role.in_(['user', 'assistant'])).order_by(AgentMessage.sequence_no.desc())).all()
         from app.services import system_logs as logs
         previous = next((m for m in messages if m.role=='assistant'),None)
         logs.context.get().get('health',{})['previous'] = (getattr(previous,'message_metadata',None) or {}).get('business_context')
+        messages = [m for m in messages if m.message_status=='complete']
         summary = conversation.summary
         question = messages[0].content if messages else ''
         memories = relevant_memories(db, user_id, question, settings.internal_budget_memory_tokens)
@@ -226,6 +228,9 @@ def start_chat(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
 async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagnose_target=None):
     from app.services import system_logs as logs
     from app.agent.evidence_trace import EvidenceTrace
+    outcome = Outcome()
+    health = logs.context.get().get('health',{})
+    conclusion_saved = False
     stages = accounting.Stages()
     audit = EvidenceTrace(stages)
     trace = None
@@ -298,6 +303,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                     条数=len(data) if isinstance(data,list) else len(data.get('items') or []) if isinstance(data,dict) else 0,
                     目标=[data['name']] if isinstance(data,dict) and display_name=='get_platform_controller_detail' and data.get('name') else [])
                 step.details = tool_evidence(step.details,call,registered,data)
+                step.details.update(describe(result))
                 if not result.get('ok'):
                     step.status = 'failed'
                     step.code = (result.get('error') or {}).get('code', 'TOOL_ERROR')
@@ -354,11 +360,19 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
         # Share the remaining context in call order, independently of completion order.
         # Match the graph's JSON model view (which serializes timestamps via str).
         original = results
-        results = [tool_result_view(result) for result in results]
-        sizes = [count_object(r) for r in results]
-        remaining_tool_tokens = settings.internal_budget_tool_results_tokens
+        results = []
+        for result in original:
+            try:
+                view = tool_result_view(result)
+                count_object(view)
+            except BudgetError:
+                if plan.write or not result.get("ok") or result.get("tool_name") in TOOLS:
+                    raise
+                view = dict(ok=False,tool_name=result.get("tool_name"),execution_status="succeeded",
+                            data=None,error={"code":"UNSUPPORTED_INPUT"})
+            results.append(view)
         limited = list(results)
-        for i, idx in enumerate(sorted(range(len(results)), key=sizes.__getitem__)):
+        for idx in range(len(results)):
             item = results[idx]
             if item.get('tool_name') == 'search_knowledge' and not item.get('data'):
                 code = (item.get('error') or {}).get('code')
@@ -377,27 +391,37 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                 knowledge_bytes = max(0, knowledge_bytes - size(data))
                 knowledge_tokens = max(0, knowledge_tokens - count_object(data))
                 continue
-            share = remaining_tool_tokens // (len(results) - i)
-            if sizes[idx] <= share:
-                limited[idx] = results[idx]
+        def record(idx, budget):
+            with stages.measure("tool_result_budget") as step:
+                budget.update(tool=accounting.identifier(reads[idx]["name"]),
+                              tool_call_id=accounting.identifier(reads[idx]["id"]))
+                step.details = dict(budget=budget)
+                health["degraded"] = True
+        try:
+            limited = allocate(limited,reads,settings.internal_budget_tool_results_tokens,record,protect=plan.write)
+        except BudgetError:
+            with stages.measure("tool_result_budget"):
+                raise
+        for idx,item in enumerate(limited):
+            if item.get("tool_name") in TOOLS and item.get("ok"):
+                raw = results[idx].get("data") or {}
+                packed = item.get("data") or {}
+                if len(raw.get("hits",[]))>len(packed.get("hits",[])):
+                    packed["partial"] = True
+                    health["degraded"] = True
+                if raw.get("rerank_status") in ("not_configured","unavailable") and packed.get("hits"):
+                    outcome.notices.append("未使用个人重排，已沿用召回顺序。")
+                    health["degraded"] = True
+            if plan.controlled and not plan.mixed and item is not results[idx] and item.get("tool_name") not in TOOLS:
+                outcome.observe(results[idx])
             else:
-                with stages.measure('tool_result_budget') as step:
-                    meta = dict(tool=accounting.identifier(reads[idx]['name']), tool_call_id=accounting.identifier(reads[idx]['id']),
-                                batch_limit=settings.internal_budget_tool_results_tokens)
-                    try:
-                        limited[idx] = bounded_token_result(results[idx], share)
-                    except BudgetError as exc:
-                        exc.measurement.update(meta)
-                        raise
-                    step.details = dict(budget=dict(**meta,category='TOOL_BUDGET_EXCEEDED',measurement_version=1,
-                        encoding='cl100k_base', trigger_location='bounded_token_result',scope='single_tool',
-                        actual_tokens=sizes[idx], limit_tokens=share, excess_tokens=sizes[idx]-share,
-                        after_tokens=count_object(limited[idx]),reason='trimmed'))
-            remaining_tool_tokens -= count_object(limited[idx])
+                outcome.observe(item)
         for result in limited:
             data, name = result.get('data'), result.get('tool_name')
             if not result.get('ok') or not data or (isinstance(data, dict) and data.get('truncated')):
                 continue
+            if name in ('list_my_instances','list_available_images') and isinstance(data,dict):
+                data = data.get('items',[])
             if name in ('get_platform_controller_detail','get_workload_pod_detail'):
                 target = data if name=='get_platform_controller_detail' else {**data,'kind':'Pod'}
                 if not all(target.get(k) for k in ('kind','namespace','name','uid','resource_version')):
@@ -455,7 +479,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                 from app.agent.orchestration import Plan
                 from app.agent.prompts.intent_router import prediction
                 from app.agent.tools.selection import select_tools
-                plan = Plan(question, roles, logs.context.get().get('health',{}), diagnosing)
+                plan = Plan(question, roles, health, diagnosing)
                 user_count_request = not diagnosing and platform_user_question(question)
             from app.core.model_transport import checked_clients
             with stages.measure('model_config'):
@@ -477,6 +501,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
             with stages.measure('route_decision') as decision:
                 domains = () if diagnosing or plan.fast else await route(raw_model, snapshot.model_name, trace, question, history[:-1], available, business=plan.previous, summary=summary)
                 domains = plan.resolve(domains,available)
+                health['protect_write'] = plan.write
                 kind = plan.kind
                 candidates = plan.candidates(visible_tools)
                 from app.agent.monitoring import routing_details
@@ -536,6 +561,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                     history = [(item.role, item.content) for item in old[consumed:]] + history
             with stages.measure('prompt_build'):
                 prompt += '\n\n' + build_permission_context(registry, roles, visible_tools)
+                prompt += '\n工具结果标记 truncated、partial、has_more 或 RESULT_TOO_LARGE 时，说明缺失范围，不得当作全量或空查询；分页不是原子快照。'
                 if user_count_request:
                     prompt += '\n平台用户总数问题必须调用 get_platform_user_count；结果仅来自数据库，未获授权不得猜测。'
                 if plan.history:
@@ -556,6 +582,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                 history_budget = settings.internal_budget_history_tokens
                 history = clip_history(history, history_budget)
                 if len(history) < original_history_length:
+                    health.update(history_limited=True,degraded=True)
                     messages.append(HumanMessage(content='部分较早历史因上下文预算未纳入本次请求；如需这些信息，请向用户说明。'))
                 messages.extend(HumanMessage(content=content) if role == 'user' else AIMessage(content=content)
                                 for role, content in history)
@@ -660,6 +687,8 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                 had_evidence = bool(evidence)
                 while evidence and count_object(request_payload(selection_messages())) > settings.internal_budget_input_tokens - settings.internal_budget_safety_tokens:
                     evidence.pop()
+                    outcome.missing = True
+                    health.update(degraded=True,evidence_limited=True)
                     logger.info('internal_token_budget scene=knowledge_selection removed_evidence=1 reason=input_limit')
                 audit.snapshot('selection_budget', evidence, 'budget_exhausted' if had_evidence and not evidence else 'ok')
                 if had_evidence:
@@ -676,6 +705,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                         packed_history.append(msg)
                     history_messages = packed_history
                 if had_evidence and not evidence and kind == 'document':
+                    outcome.blocked = True
                     answer = '知识证据超过上下文预算，无法根据上传文档作答，请缩小问题范围。'
                     await emit('message_delta', {'content': answer})
                     content += answer; current_stream += answer
@@ -706,6 +736,9 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                     evidence[:] = [hit for hit in evidence if hit['source_id'] in ids]
                     audit.snapshot('selected_sources', evidence, 'ok' if selection_ok else 'failed')
                     if not evidence:
+                        if not selection_ok:
+                            outcome.blocked = True
+                            outcome.notices.append('未能验证知识证据，请缩小问题后重试。')
                         search_status_local = 'no_match' if selection_ok else 'selection_uncertain'
                     else:
                         search_status_local = search_status
@@ -742,6 +775,8 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                         if error.code not in ('INPUT_BUDGET_EXCEEDED', 'EVIDENCE_BUDGET_EXCEEDED'):
                             raise
                         evidence.pop()
+                        outcome.missing = True
+                        health.update(degraded=True,evidence_limited=True)
                         logger.info('internal_token_budget scene=knowledge_answer removed_evidence=1 reason=%s', error.code)
                         valid = {hit['source_id'] for hit in evidence}
                         cleaned = []
@@ -756,6 +791,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                 if had_evidence and not evidence:
                     search_status_local = 'unavailable'
                     if kind == 'document':
+                        outcome.blocked = True
                         answer = '知识证据超过上下文预算，无法根据上传文档作答，请缩小问题范围。'
                         await emit('message_delta', {'content': answer})
                         content += answer; current_stream += answer
@@ -837,6 +873,12 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                 async for data in graph.astream({'messages': messages, 'iterations': 0, 'tool_count': 0},
                                                 stream_mode='updates', **stream_options):
                     for update in data.values():
+                        if isinstance(update,dict) and (update.get("stop_reason")=="WRITE_UNAVAILABLE" or
+                                ("operation_result" in update and not (update["operation_result"] or {}).get("ok"))):
+                            outcome.blocked = True
+                        if isinstance(update,dict) and update.get('limit_reached'):
+                            outcome.missing = True
+                            outcome.notices.append('已达到查询上限，请缩小查询范围。')
                         if isinstance(update, dict) and update.get('messages'):
                             last = update['messages'][-1]
                             if isinstance(last, AIMessage) and not last.tool_calls:
@@ -863,8 +905,8 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                                     await emit('message_delta', {'content': final})
                             current_stream = ''
             with stages.measure('graph_finalize') as conclusion:
-                conclusion.details = dict(结果=plan.business_status if plan.controlled or plan.clarify else
-                    '部分完成' if plan.partial or plan.stop or plan.failures else '已生成' if final else '等待审批',
+                label = {'failed':'失败','partial':'部分完成','succeeded':'完成'}[outcome.status(plan,health)]
+                conclusion.details = dict(结果=('需澄清' if plan.clarify else label) if final else '等待审批',
                     已验证目标=[key[2] for key in plan.details])
                 if writes_enabled:
                     snapshot = await graph.aget_state(config)
@@ -896,15 +938,34 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                     await check_cancel()
             if status != 'awaiting_approval':
                 content = final if final is not None else content
-                status, error_code = 'succeeded', None
+                status = outcome.status(plan,health)
+                if not content:
+                    status = 'failed'
+                error_code = ("FORBIDDEN" if outcome.denied else "DATA_UNAVAILABLE") if status=="failed" else None
+                conclusion_saved = bool(content)
     except BudgetError as exc:
         logs.failure(exc)
         error_code = exc.code
         budget_error_message = exc.public_message
     except (ModelConfigError, ModelDestinationError) as exc:
+        from app.agent.observability import TransientModelError
         logs.failure(exc)
         error_code = 'MODEL_CONFIG_UNAVAILABLE'
         budget_error_message = str(exc)
+        if isinstance(exc,TransientModelError) and not content and outcome.useful and not outcome.denied and not plan.write and plan.controlled:
+            facts = plan.render()
+            if facts and plan.business_status != "失败":
+                try:
+                    await check_cancel()
+                except RunCancelled:
+                    status,error_code = "cancelled",None
+                else:
+                    content = facts
+                    conclusion_saved = True
+                    status,error_code = "partial",None
+                    health["degraded"] = True
+                    outcome.notices.append("模型未能完成分析，仅列出已核验的平台事实。")
+                    await emit("message_delta",{"content":facts})
     except RunCancelled:
         status, error_code = 'cancelled', None
     except TimeoutError as exc:
@@ -913,6 +974,17 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
     except Exception as exc:
         logs.failure(exc)
         error_code = 'AGENT_ERROR'
+    if health.get('evidence_limited'):
+        outcome.notices.append('部分知识片段超出上下文预算，未用于回答。')
+    if health.get('model_retry'):
+        outcome.notices.append('只读模型请求暂时超时或限流，已重试一次。')
+    if health.get("compressed"):
+        outcome.notices.append("本轮工具详情已精简，未保留的内容请单独查询。")
+    if health.get("history_limited"):
+        outcome.notices.append("部分历史信息未送入模型，请补充必要背景。")
+    summary_view = dict(status=status, degraded=bool(health.get("degraded")),
+                        notices=list(dict.fromkeys(outcome.notices))[:10])
+    health["result_summary"] = summary_view
     saved_time = None
     if sources:
         cited = set(re.findall(r'\[(K[0-9]+)\]', content))
@@ -948,13 +1020,13 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
             _safe(trace.end)
         if status == 'awaiting_approval':
             pass
-        elif status == 'succeeded':
-            await emit('run_completed', {'run_id': run_id, 'status': status, 'sources': sources, 'created_at': saved_time})
+        elif conclusion_saved and error_code != 'PERSISTENCE_ERROR':
+            await emit('run_completed', {'result_summary':summary_view, 'run_id': run_id, 'status': status, 'sources': sources, 'created_at': saved_time})
         elif status == 'cancelled':
-            await emit('run_cancelled', {'run_id': run_id, 'status': status, 'created_at': saved_time,
+            await emit('run_cancelled', {'result_summary':summary_view,'run_id': run_id, 'status': status, 'created_at': saved_time,
                                          'sources': sources if saved_time else []})
         else:
-            await emit('error', {'run_id': run_id, 'code': error_code, 'message': budget_error_message or '助手执行失败，请稍后重试',
+            await emit('error', {'result_summary':dict(summary_view,status=status),'run_id': run_id, 'code': error_code, 'message': budget_error_message or '助手执行失败，请稍后重试',
                                  'created_at': saved_time, 'sources': sources if saved_time else []})
         await queue.put(None)
 

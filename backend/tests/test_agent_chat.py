@@ -105,6 +105,40 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
     @patch('app.agent.chat.create_trace', return_value=None)
     @patch('app.agent.chat._context', return_value=({'user'}, [('user', 'hi')], None, [], [], 0))
     @patch('app.agent.chat.ChatOpenAI')
+    async def test_partial_model_view_matches_persistence_and_sse(self, model_class, context, trace, cancel, finish, dispatch):
+        from app.core.config import settings
+        dispatch.return_value = dict(ok=True,tool_name="list_my_instances",
+            data=[dict(id=i,name=f"instance-{i}") for i in range(300)])
+        model = MagicMock()
+        calls = 0
+
+        async def stream(messages):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                yield AIMessageChunk(content="",tool_call_chunks=[
+                    dict(name="list_my_instances",args="{}",id="read-1",index=0)])
+            else:
+                yield AIMessageChunk(content="部分实例")
+
+        model.astream.side_effect = stream
+        model_class.return_value.bind_tools.return_value = model
+        queue = asyncio.Queue()
+        with patch.object(settings,"internal_budget_tool_results_tokens",500):
+            await _run(1,"conversation","run",queue)
+        terminal = [item for item in queue._queue if item][-1]
+        self.assertEqual(terminal[0],"run_completed",terminal)
+        self.assertEqual(terminal[1]["status"],"partial")
+        self.assertEqual(finish.call_args.args[3],"partial")
+        self.assertTrue(terminal[1]["result_summary"]["notices"])
+        self.assertEqual(dispatch.call_count,1)
+
+    @patch('app.agent.chat._dispatch', return_value={'ok': True, 'data': {}})
+    @patch('app.agent.chat._finish', return_value=True)
+    @patch('app.agent.chat._check_cancel')
+    @patch('app.agent.chat.create_trace', return_value=None)
+    @patch('app.agent.chat._context', return_value=({'user'}, [('user', 'hi')], None, [], [], 0))
+    @patch('app.agent.chat.ChatOpenAI')
     async def test_tool_then_answer_leaves_accounting_to_requests(self, model_class, context, trace, cancel, finish, dispatch):
         model = MagicMock()
         calls = 0

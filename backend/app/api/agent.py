@@ -131,6 +131,7 @@ def list_messages(conversation_id: str, before_sequence: int | None = Query(None
     return [{'id': item.id, 'sequence_no': item.sequence_no, 'role': item.role, 'message_type': item.message_type,
              'content': item.content if authorized(item) else '关联知识已删除或访问权限发生变化。',
              'sources': refs[item.id] if authorized(item) else [],
+             'result_summary': (item.message_metadata or {}).get('result_summary') if authorized(item) else None,
              'message_status': item.message_status, 'created_at': _utc_time(item.created_at)}
             for item in reversed(messages)]
 

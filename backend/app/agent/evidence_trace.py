@@ -91,7 +91,7 @@ class EvidenceTrace:
         for stage in ('selection_budget', 'selected_sources', 'answer_budget'):
             self.snapshot(stage, [], 'skipped')
         self.snapshot('sent_sources', [], 'unknown' if self.attempted else 'not_sent')
-        if status == 'succeeded':
+        if status in ('succeeded','partial'):
             self.snapshot('cited_sources', sources)
         else:
             self.snapshot('cited_sources', [], 'unknown')

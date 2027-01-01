@@ -93,6 +93,14 @@ def quality(tool, data):
 def project(stage, raw):
     raw = raw if isinstance(raw, dict) else {}
     result = {}
+    executions = dict(succeeded="成功",failed="失败",timeout="超时",denied="被拒绝",cancelled="取消")
+    states = dict(complete="完整",partial="部分可用",unavailable="不可用",no_data="为空",
+                  no_match="无匹配",not_applicable="不适用",unknown="未知")
+    if str(raw.get("execution_status")) in executions and str(raw.get("data_status")) in states:
+        cov = raw.get("coverage")
+        result["result_data"] = dict(execution=executions[raw["execution_status"]],status=states[raw["data_status"]])
+        if isinstance(cov,dict):
+            result["result_data"].update({k:v for k,v in cov.items() if k in ("returned","total","omitted") and type(v) is int and v>=0})
     b = raw.get("budget")
     if isinstance(b, dict) and b.get("measurement_version") == 1:
         safe = {
@@ -100,6 +108,7 @@ def project(stage, raw):
             for k, v in b.items()
             if k
             in (
+                "returned", "total", "omitted", "compressed_count",
                 "actual_tokens",
                 "limit_tokens",
                 "excess_tokens",

@@ -19,3 +19,11 @@ test('parallel intervals and filter ancestry',()=>{
   assert.equal(a.rows[3].bar,null)
   assert.deepEqual(matchingSteps(rows,'failed'),rows.slice(0,2))
 })
+
+test('tool views preserve unknown totals and zero retained rows', async () => {
+  const { budgetText } = await import('../src/utils/agent-monitoring.js')
+  const text = budgetText({ scope:'single_tool', reason:'placeholder', returned:0, after_tokens:49 })
+  assert.match(text, /仅保留执行状态/)
+  assert.match(text, /未知.*保留 0 项/)
+  assert.match(text, /裁剪后 49/)
+})

@@ -414,6 +414,9 @@ onUnmounted(() => { revision++; cancel() })
             <span v-if="timing?.bars.has(s.id)" class="track" aria-hidden="true"><i :style="timing.bars.get(s.id)" /></span>
           </component>
           <small v-if="s.error_code">技术信息 · {{ s.error_code }}</small>
+          <p v-if="s.result_data">执行{{ s.result_data.execution }} · 数据{{ s.result_data.status }}
+            <span v-if="s.result_data.returned != null"> · 返回 {{ s.result_data.returned }} 项，总数 {{ s.result_data.total ?? '未知' }}</span>
+          </p>
           <p v-if="s.budget">{{ budgetText(s.budget) }}</p>
           <p v-if="s.quality">{{ s.quality.dependency }} · {{ s.quality.fact }} · {{ s.quality.impact }} · {{ s.quality.action || '未记录替代路径' }}</p>
           <p v-if="s.fallback_action">{{ s.fallback_action }}</p>

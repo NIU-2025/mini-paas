@@ -153,9 +153,11 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
             else:
                 result = next(responses)
             code = (result.get('error') or {}).get('code')
-            if code in ('FORBIDDEN', 'INVALID_ARGUMENTS'):
+            if isinstance(result.get('data'),dict) and result['data'].get('status')=='forbidden':
+                code = 'FORBIDDEN'
+            if stop_reason != 'FORBIDDEN' and code in ('FORBIDDEN', 'INVALID_ARGUMENTS'):
                 stop_reason = code
-            messages.append(ToolMessage(content=json.dumps(result, ensure_ascii=False, default=str), tool_call_id=call['id'], name=call['name']))
+            messages.append(ToolMessage(content=json.dumps(result, ensure_ascii=False, default=str,sort_keys=True,separators=(',',':')), tool_call_id=call['id'], name=call['name']))
         return {'messages': messages, 'last_tool_batch': len(calls), 'tool_count': state.get('tool_count', 0) + len(calls), 'stop_reason': stop_reason}
 
     async def plan_more_knowledge(state: AgentState):
@@ -203,7 +205,7 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
             for call in calls:
                 await audit_rejection(call,'WRITE_UNAVAILABLE')
         results = [ToolMessage(content='未产生写操作。请将实例操作合并到同一个计划，镜像构建和平台操作需逐项单独申请。', tool_call_id=call['id']) for call in calls]
-        return {'messages': [*results, AIMessage(content='未提交写操作，请确认审批服务可用，实例操作需合并为一个计划，镜像构建和平台操作逐项单独申请。')]}
+        return {'stop_reason':'WRITE_UNAVAILABLE','messages': [*results, AIMessage(content='未提交写操作，请确认审批服务可用，实例操作需合并为一个计划，镜像构建和平台操作逐项单独申请。')]}
 
     async def prepare_write(state: AgentState):
         call = state['messages'][-1].tool_calls[0]
@@ -274,6 +276,8 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
             return END
         if isinstance(state['messages'][-1], ToolMessage) and state['messages'][-1].name == 'get_platform_user_count':
             return 'user_count_answer'
+        if state.get('stop_reason')=='FORBIDDEN':
+            return 'blocked'
         if final_knowledge and any(isinstance(m, ToolMessage) and m.name == 'search_knowledge'
                                    for m in state['messages'][-state.get('last_tool_batch', 0):]):
             return 'knowledge_planner' if plan_knowledge else 'knowledge_answer'

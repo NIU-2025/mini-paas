@@ -19,7 +19,7 @@ def tool_result_view(result):
     """Use the same string conversion as graph ToolMessage serialization."""
     try:
         return json.loads(json.dumps(result, ensure_ascii=False, default=str, allow_nan=False))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         raise BudgetError('UNSUPPORTED_INPUT', '工具结果无法安全计量，请缩小查询范围。') from None
 
 
@@ -35,7 +35,6 @@ def bounded_token_result(result, token_budget):
     data = result.get('data')
     if isinstance(data, list):
         fixed = {**result, 'data': {'items': [], 'truncated': True}}
-        items, key = data, 'items'
     elif isinstance(data, dict):
         keys = [key for key, value in data.items() if isinstance(value, list)]
         if not keys:
@@ -43,24 +42,21 @@ def bounded_token_result(result, token_budget):
         fixed = {**result, 'data': {**data, 'truncated': True}}
         for key in keys:
             fixed['data'][key] = []
-        if count_object(fixed) > token_budget:
-            raise rejected('required_fields','工具结果的关键字段超过预算，请缩小查询范围。',count_object(fixed))
-        for key in keys:
-            for item in data[key]:
-                fixed['data'][key].append(item)
-                if count_object(fixed) > token_budget:
-                    fixed['data'][key].pop()
-                    break
-        return fixed
     else:
         raise rejected('unsafe_trim','工具结果过大且无法安全裁剪，请缩小查询范围。')
     if count_object(fixed) > token_budget:
         raise rejected('required_fields','工具结果的关键字段超过预算，请缩小查询范围。',count_object(fixed))
-    for item in items:
-        fixed['data'][key].append(item)
-        if count_object(fixed) > token_budget:
-            fixed['data'][key].pop()
-            break
+    for key in (keys if isinstance(data,dict) else ['items']):
+        rows = data[key] if isinstance(data,dict) else data
+        low,high = 0,len(rows)
+        while low < high:
+            middle = (low+high+1)//2
+            fixed['data'][key] = rows[:middle]
+            if count_object(fixed)<=token_budget:
+                low = middle
+            else:
+                high = middle-1
+        fixed['data'][key] = rows[:low]
     return fixed
 
 

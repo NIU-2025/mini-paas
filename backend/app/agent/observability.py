@@ -8,6 +8,8 @@ from langfuse import Langfuse
 from app.core.config import settings
 from app.core.token_budget import BudgetError, count_object, prepare_messages, request_payload
 
+from app.services.personal_model_config import ModelConfigError
+
 logger = logging.getLogger('uvicorn.error')
 _client = None
 _client_lock = Lock()
@@ -48,6 +50,10 @@ def create_trace(run_id, conversation_id, user_id, prompt_version=None):
     return span
 
 
+class TransientModelError(ModelConfigError):
+    pass
+
+
 class ObservedModel:
     def __init__(self, model, trace, model_name):
         self.model, self.trace, self.model_name = model, trace, model_name
@@ -76,15 +82,14 @@ class ObservedModel:
             code = body.get('code') or (nested.get('code') if isinstance(nested, dict) else None)
         if code == 'context_length_exceeded':
             raise BudgetError('PROVIDER_CONTEXT_EXCEEDED', '模型上下文超限，请缩短问题或联系管理员调低内部预算。') from None
-        from app.services.personal_model_config import ModelConfigError
         from app.core.model_transport import ModelDestinationError, network_error_message
         if isinstance(error, ModelDestinationError):
             raise ModelConfigError(network_error_message(error)) from None
         status = getattr(error, 'status_code', None)
         if status in (401, 402, 403):
             raise ModelConfigError('个人模型认证、权限或余额不足，请检查模型服务设置。') from None
-        if status == 429:
-            raise ModelConfigError('个人模型服务已限流，请稍后重试。') from None
+        if status == 429 or isinstance(error,TimeoutError) or type(error).__name__ in ("APITimeoutError","ReadTimeout","ConnectTimeout"):
+            raise TransientModelError("个人模型服务已限流，请稍后重试。" if status==429 else "个人模型请求超时，请稍后重试。") from None
         if status in (400, 404, 422):
             raise ModelConfigError('个人模型拒绝请求，请核对模型、协议和工具调用能力。') from None
         if type(error).__module__.startswith(('openai', 'httpx', 'httpcore')):
@@ -97,8 +102,15 @@ class ObservedModel:
         try:
             async with accounting.Step(name, 'model', observation=generation) as step:
                 messages, stats = self._prepare(messages, 'agent' if name == 'model_call' else name)
+                from app.services import system_logs
+                health = system_logs.context.get().get("health",{})
+                if stats.get("tool_compression"):
+                    step.details = dict(budget=stats["tool_compression"])
+                    health.update(degraded=True, compressed=True)
+                if stats.get("removed_history_turns") or stats.get("trimmed_summary"):
+                    health.update(degraded=True, history_limited=True)
                 if generation:
-                    _safe(generation.update, metadata={'internal_budget': stats, 'step_id': step.id})
+                    _safe(generation.update, metadata={"internal_budget": stats, 'step_id': step.id})
                 async with accounting.model_request(step, self.model_name) as call:
                     yield messages, call
                     if generation:
@@ -132,6 +144,25 @@ class ObservedModel:
             return result
 
     async def astream(self, messages, *, generation_name='model_call', evidence_trace=None):
+        from app.services import system_logs
+        health = system_logs.context.get().get("health",{})
+        for attempt in range(2):
+            started = False
+            try:
+                async with aclosing(self._stream_once(messages,generation_name,evidence_trace)) as stream:
+                    async for chunk in stream:
+                        started = True
+                        yield chunk
+                return
+            except TransientModelError:
+                if (started or attempt or health.get("model_retry") or health.get("protect_write") is not False
+                        or generation_name not in ("model_call","knowledge_answer")):
+                    raise
+                health.update(model_retry=True,degraded=True)
+                import asyncio
+                await asyncio.sleep(0.25)
+
+    async def _stream_once(self,messages,generation_name,evidence_trace):
         planning = answered = False
         async with self._request(messages, generation_name) as (prepared, call):
             if evidence_trace:

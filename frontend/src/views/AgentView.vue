@@ -256,8 +256,11 @@ async function send(retry = false, target = null) {
       if (event === 'tool_completed') stage.value = '正在整理查询结果'
       if (event === 'tool_failed') stage.value = '部分查询未完成，正在整理结果'
       if (event === 'message_delta') answer.content += data.content
+      if (['run_completed','error','run_cancelled'].includes(event)) {
+        answer.result_summary = data.result_summary || { status: data.status || (event === 'error' ? 'failed' : 'cancelled') }
+      }
       if (event === 'run_cancelled') { answer.created_at = data.created_at; answer.sources = data.sources; terminalEvent = true; stage.value = '已取消'; runId.value = null; pendingRequest.value = null }
-      if (event === 'run_completed') { answer.sources = data.sources; answer.created_at = data.created_at; terminalEvent = true; stage.value = '已完成'; runId.value = null; pendingRequest.value = null }
+      if (event === 'run_completed') { answer.sources = data.sources; answer.created_at = data.created_at; terminalEvent = true; stage.value = runLabels[data.status] || '已完成'; runId.value = null; pendingRequest.value = null }
       if (event === 'error') { answer.created_at = data.created_at; answer.sources = data.sources; terminalEvent = true; stage.value = data.message; runId.value = null; pendingRequest.value = null; ElMessage.error(data.message) }
       if (event === 'approval_required') { terminalEvent = true; approvals.value = [data]; runId.value = data.run_id; pendingRequest.value = null; stage.value = '等待确认' }
       if (event === 'operation_plan_required') {
@@ -468,9 +471,15 @@ onUnmounted(() => {
           </div>
           <div ref="messageStack" class="message-stack">
             <article v-for="(message, index) in messages" :key="messageKey(message, index)"
-                     v-memo="[message.role, message.content, message.sources, message.created_at]" class="message" :class="message.role">
+                     v-memo="[message.role, message.content, message.sources, message.created_at, message.result_summary, message.message_status]" class="message" :class="message.role">
               <strong>{{ message.role === 'user' ? '我' : 'AI 助手' }}</strong>
               <div class="message-content" v-html="html(message.content)"></div>
+              <div v-if="message.role === 'assistant' && message.result_summary" class="result-summary" role="status">
+                <strong>{{ runLabels[message.result_summary.status] || '状态未知' }}</strong>
+                <span v-if="message.result_summary.degraded"> · 已降级</span>
+                <div v-for="notice in message.result_summary.notices" :key="notice">{{ notice }}</div>
+              </div>
+              <div v-else-if="message.role === 'assistant' && message.message_status === 'partial'" class="result-summary">本条回复不完整</div>
               <div v-if="message.sources?.length" class="sources">
                 <el-button v-for="s in message.sources" :key="s.source_id" text type="primary" @click="source = s">
                   [{{ s.source_id }}] {{ s.title }} · V{{ s.version_number }} · {{ locator(s.source_locator) }}
@@ -658,6 +667,7 @@ onUnmounted(() => {
 }
 .message > strong { font-size: 12px; color: var(--primary); }
 .user > strong { color: var(--text-secondary); }
+.result-summary { margin-top: 8px; font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; color: var(--el-text-color-secondary); }
 .message-content { margin-top: 5px; line-height: 1.75; }
 .message-content :deep(:first-child) { margin-top: 0; }
 .message-content :deep(:last-child) { margin-bottom: 0; }

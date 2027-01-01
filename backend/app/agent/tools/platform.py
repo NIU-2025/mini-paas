@@ -5,7 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 from sqlalchemy import select, func
 from app.models import ContainerImage, Instance, User, UserResourceQuota
 from app.services import monitoring_service
-from app.services.monitoring.log_sanitizer import redact as _redact
+from app.services.monitoring.log_sanitizer import redact as _redact  # noqa: F401 - compatibility export
 from app.services.monitoring.promql_catalog import TimeRange
 from app.services.resource_quota_service import serialize_user_quota
 from app.agent.tools.registry import Tool, ToolRegistry
@@ -23,6 +23,11 @@ class Input(BaseModel):
 
 class EmptyInput(Input):
     pass
+
+
+class CatalogInput(Input):
+    page: int = Field(1, ge=1, le=10000)
+    limit: int = Field(100, ge=1, le=100)
 
 
 class InstanceInput(Input):
@@ -148,7 +153,23 @@ def _instance_summary(instance):
 
 
 def list_my_instances(db, user, args):
-    return [_instance_summary(item) for item in db.scalars(select(Instance).where(Instance.user_id == user.id).limit(100)).all()]
+    query = select(Instance).where(Instance.user_id == user.id).order_by(Instance.id)
+    return _catalog(db,query,args,_instance_summary)
+
+
+def _catalog(db,query,args,project):
+    page = getattr(args,"page",1)
+    limit = min(getattr(args,"limit",100),settings.agent_max_list_items)
+    offset = (page-1)*limit
+    rows = db.scalars(query.offset(offset).limit(limit+1)).all()
+    items = [project(row) for row in rows[:limit]]
+    if page == 1 and len(rows)<=limit:
+        return items
+    total = db.scalar(select(func.count()).select_from(query.order_by(None).subquery()))
+    more = len(rows)>limit
+    return dict(items=items,total=total,page=page,returned=len(items),has_more=more,
+                next_page=page+1 if more else None,source="MySQL",limit=limit,
+                snapshot="分页非原子快照，数据可能变化")
 
 
 def get_instance_detail(db, user, args):
@@ -169,6 +190,9 @@ def _snapshot(snapshot, kind, name):
               'cpu_usage_millicores', 'memory_usage_bytes', 'cpu_usage_percent', 'memory_usage_percent')
     for key in ('pods', 'nodes', 'abnormal_pods'):
         if key in data:
+            if len(data[key])>10:
+                data["truncated"] = True
+                data.setdefault("scope",{})[key] = dict(returned=10,omitted_from_batch=len(data[key])-10)
             data[key] = [{k: row[k] for k in fields if k in row} for row in data[key][:10]]
     return {**{key: snapshot.get(key) for key in ('status', 'source', 'sources', 'collected_at', 'warnings')},
             'resource': {'type': kind, 'name': name}, 'data': data}
@@ -213,6 +237,8 @@ def get_node_events(db, user, args):
 def get_kubernetes_components_health(db, user, args):
     report = monitoring_service.components_health()
     for row in report['data']:
+        if len(row['events'])>2 or len(row['pods'])>5:
+            report['truncated'] = True
         row['events'] = row['events'][:2]
         row['pods'] = [{**{k: v for k, v in p.items() if k != 'containers'},
                         'containers': [c['name'] for c in p['containers']]}
@@ -229,7 +255,8 @@ def get_kubernetes_component_logs(db, user, args):
 def get_prometheus_targets_health(db, user, args):
     report = monitoring_service.targets_health()
     if report['data']:
-        report['data']['items'] = [t for t in report['data']['items'] if t['health'] != 'up'][:12]
+        bad = [t for t in report['data']['items'] if t['health'] != 'up']
+        report['data'].update(items=bad[:12],unhealthy_count=len(bad),truncated=len(bad)>12)
     return report
 
 
@@ -246,10 +273,10 @@ def get_my_resource_quota(db, user, args):
 
 def list_available_images(db, user, args):
     prefix = settings.registry_image_prefix.rstrip('/') + '/' + settings.registry_repository_prefix.strip('/') + '/'
-    images = db.scalars(select(ContainerImage).where(ContainerImage.is_active.is_(True),
-        ContainerImage.image_ref.startswith(prefix, autoescape=True)).limit(100)).all()
-    return [{'id': image.id, 'display_name': image.display_name, 'description': image.description,
-             'image_ref': image.image_ref, 'ssh_supported': image.ssh_supported} for image in images]
+    query = select(ContainerImage).where(ContainerImage.is_active.is_(True),
+        ContainerImage.image_ref.startswith(prefix, autoescape=True)).order_by(ContainerImage.id)
+    return _catalog(db, query, args, lambda image: {'id': image.id, 'display_name': image.display_name, 'description': image.description,
+             'image_ref': image.image_ref, 'ssh_supported': image.ssh_supported})
 
 
 def get_instance_options(db, user, args):
@@ -311,12 +338,12 @@ def build_registry(*, enable_writes=False, catalog=False):
     registry = ToolRegistry()
     entries = [
         ('get_platform_user_count', '查询平台注册用户总数，包含全部用户状态', EmptyInput, get_platform_user_count, True),
-        ('list_my_instances', '查询我的实例', EmptyInput, list_my_instances, False),
+        ('list_my_instances', '查询我的实例', CatalogInput, list_my_instances, False),
         ('get_instance_detail', '查询实例详情', InstanceInput, get_instance_detail, False),
         ('get_instance_logs', '查询实例日志', LogInput, get_instance_logs, False),
         ('get_my_workspace', '查询我的工作空间', EmptyInput, get_my_workspace, False),
         ('get_my_resource_quota', '查询我的资源配额', EmptyInput, get_my_resource_quota, False),
-        ('list_available_images', '查询可用镜像', EmptyInput, list_available_images, False),
+        ('list_available_images', '查询可用镜像', CatalogInput, list_available_images, False),
         ('get_instance_options', '查询可用实例规格', EmptyInput, get_instance_options, False),
         ('get_cluster_overview', '查询集群概览', EmptyInput, get_cluster_overview, True),
         ('get_node_detail', '查询节点详情', NodeInput, get_node_detail, True),

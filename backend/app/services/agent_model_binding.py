@@ -33,13 +33,15 @@ def bind_run(db, user_id, run_id):
     return binding
 
 
-def resolve_run_model(db, user_id, run_id, kind):
+def resolve_run_model(db, user_id, run_id, kind, *, optional=False):
     if kind not in ('llm', 'reranker'):
         raise ModelConfigError('模型类型无效')
     binding = db.scalar(select(AgentModelBinding).join(AgentRun, AgentRun.id == AgentModelBinding.run_id).where(
         AgentModelBinding.run_id == run_id, AgentModelBinding.user_id == user_id, AgentRun.user_id == user_id)
         .execution_options(populate_existing=True))
     version_id = getattr(binding, f'{kind}_version_id', None)
+    if optional and kind == 'reranker' and binding is not None and version_id is None:
+        return None
     if not version_id:
         raise ModelConfigError('任务未绑定可用的个人模型配置')
     return resolve_version(db, user_id, kind, version_id)

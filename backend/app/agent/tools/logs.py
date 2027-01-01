@@ -67,6 +67,12 @@ def brief(rows):
     ]
 
 
+def _bounded_rows(rows, limit):
+    if len(rows)<=limit:
+        return rows
+    return dict(items=rows[:limit],total=None,truncated=True,returned=limit,has_more=True)
+
+
 def lookup(name, db, user, args):
     if user.status != 'active' or not any(r.role_code == 'admin' for r in user.roles):
         raise PermissionError
@@ -88,8 +94,8 @@ def lookup(name, db, user, args):
     )
     f = Filters(**params, actor_user_id=args.user_id)
     if name == 'search_system_logs' and args.alerts_only:
-        q = select(Alert).where(Alert.status == (args.status or 'firing')).order_by(Alert.created_at.desc())
-        return [decorate(dto(a)) for a in db.scalars(q.limit(args.limit))]
+        q = select(Alert).where(Alert.status == (args.status or 'firing')).order_by(Alert.created_at.desc(),Alert.id.desc())
+        return _bounded_rows([decorate(dto(a)) for a in db.scalars(q.limit(args.limit+1))],args.limit)
     if name == 'diagnose_agent_run':
         if args.run_id:
             run = db.get(AgentRun, args.run_id)
@@ -104,10 +110,10 @@ def lookup(name, db, user, args):
             q = q.where(AgentRun.status == args.status)
         if args.user_id:
             q = q.where(AgentRun.user_id == args.user_id)
-        return [
+        return _bounded_rows([
             {'run_id': r.id, 'user_id': r.user_id, 'status': r.status, 'health': r.health_status}
-            for r in db.scalars(q.order_by(AgentRun.created_at.desc()).limit(args.limit))
-        ]
+            for r in db.scalars(q.order_by(AgentRun.created_at.desc(),AgentRun.id.desc()).limit(args.limit+1))
+        ],args.limit)
     if name == 'get_log_event_detail':
         if sum(bool(x) for x in (args.event_id, args.incident_id, args.alert_id)) != 1:
             raise LookupError
@@ -218,7 +224,7 @@ def lookup(name, db, user, args):
         query = select(Incident).where(term)
         if not args.incident_id:
             query = query.where(Incident.last_at >= now() - timedelta(hours=args.hours))
-        groups = db.scalars(query.order_by(Incident.last_at.desc()).limit(args.limit)).all()
+        groups = db.scalars(query.order_by(Incident.last_at.desc(),Incident.id.desc()).limit(args.limit+1)).all()
         evidence = db.execute(
             select(Event.incident_id, Event.id)
             .where(Event.incident_id.in_([i.id for i in groups]))
@@ -229,7 +235,7 @@ def lookup(name, db, user, args):
             dict(**dto(i), event_ids=[eid for gid, eid in evidence if gid == i.id][:4]) for i in groups
         ]
         summarize(db, summaries)
-        return summaries
+        return _bounded_rows(summaries,args.limit)
     terms = conditions(f, name == 'get_correlated_events')
     terms += [Event.stage_code != 'log_query']
     if db.info.get('agent_run_id'):

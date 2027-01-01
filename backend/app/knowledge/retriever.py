@@ -4,7 +4,6 @@ from threading import BoundedSemaphore
 from time import monotonic
 
 from qdrant_client import models as m
-from sqlalchemy import select
 
 from app.core.config import settings as cfg
 from app.services.personal_model_config import ModelConfigError, resolve_version
@@ -151,7 +150,7 @@ class KnowledgeRetriever:
         finally:
             self.timings[stage] = round((monotonic()-start)*1000)
 
-    def search(self, args, mode='hybrid', *, evaluation=False):
+    def search(self, args, mode='hybrid', *, evaluation=False, platform=False):
         cfg = self.config
         self.evaluation = evaluation
         self.start = monotonic()
@@ -161,7 +160,7 @@ class KnowledgeRetriever:
             self.result['warnings'].append('检索功能未启用或服务繁忙')
             return self.result
         try:
-            if self.reranker_snapshot is not None:
+            if platform or self.reranker_snapshot is not None:
                 from .platform_index import read_generation
                 self.db.rollback()
                 with read_generation() as self.config:
@@ -260,8 +259,11 @@ class KnowledgeRetriever:
             rag.hits(step, hits)
         self.candidates = hits
         result['candidate_count'] = len(hits)
+        if mode == 'hybrid' and len(lanes) < 2:
+            result['partial'] = True
+        empty = 'unavailable' if result.get('partial') else 'no_match'
         if not hits:
-            result['status'] = 'no_match'
+            result['status'] = empty
             return
         db.rollback()
         if mode == 'hybrid':
@@ -291,4 +293,4 @@ class KnowledgeRetriever:
                 rag.hits(step, result['hits'], authorized_count=len(verified), top_k=cfg.knowledge_final_top_k)
         finally:
             self.timings['evidence_selection'] = round((monotonic()-start)*1000, 2)
-        result['status'] = ('degraded' if result['warnings'] else 'available') if result['hits'] else 'no_match'
+        result['status'] = ('degraded' if result['warnings'] else 'available') if result['hits'] else empty

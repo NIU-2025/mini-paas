@@ -111,8 +111,77 @@ def category_counts(messages, options):
     return result
 
 
+def _tool_view(messages):
+    return [message_dict(m) for m in messages if isinstance(m,(AIMessage,ToolMessage))
+            and not (isinstance(m,ToolMessage) and m.name in ("search_knowledge","get_report_metrics"))]
+
+
+def _compress_turn(selected, start, options, limit):
+    current = selected[start:]
+    cap = settings.internal_budget_tool_results_tokens
+    before = count_object(_tool_view(current))
+    total = count_object(request_payload(selected,options))
+    if not current or (before <= cap and total <= limit):
+        return
+    # Only complete, unambiguous read batches. Keep graph/checkpoint objects intact.
+    pending, seen, eligible = {}, set(), []
+    for index,m in enumerate(current,start):
+        if isinstance(m, AIMessage):
+            if pending:
+                return
+            for call in m.tool_calls:
+                ident, name = call.get("id"), call.get("name")
+                if not ident or ident in seen or not name or not name.startswith(("get_","list_","search_","diagnose_")):
+                    return
+                seen.add(ident)
+                pending[ident] = name
+        if not isinstance(m,ToolMessage):
+            continue
+        if not m.name or pending.pop(m.tool_call_id,None)!=m.name:
+            return
+        if m.name.startswith(("get_","list_")) and m.name!="get_report_metrics":
+            eligible.append((index,m))
+    if pending:
+        return
+    from app.services import system_logs
+    if system_logs.context.get().get("health",{}).get("protect_write"):
+        return
+    changed = 0
+    after, remaining = before,total
+    for index,m in eligible:
+        try:
+            obj = json.loads(m.content)
+        except (ValueError,TypeError,RecursionError):
+            continue
+        if not isinstance(obj,dict) or obj.get("ok") is not True or obj.get("tool_name")!=m.name or obj.get("error"):
+            continue
+        from app.agent.tool_results import compact_read
+        target = count_object(obj)-max(after-cap,remaining-limit,0)-12
+        try:
+            view,_ = compact_read(obj,max(64,target))
+        except BudgetError:
+            continue
+        if view is obj:
+            continue
+        replacement = m.model_copy(update={"content":canonical(view)})
+        if count_object(message_dict(replacement))>=count_object(message_dict(m)):
+            continue
+        selected[index] = replacement
+        changed += 1
+        after = count_object(_tool_view(selected[start:]))
+        remaining = count_object(request_payload(selected,options))
+        if after<=cap and remaining<=limit:
+            is_tool = before>cap
+            return dict(category="TOOL_BUDGET_EXCEEDED" if is_tool else "INPUT_BUDGET_EXCEEDED",
+                encoding=ENCODING,measurement_version=1,scope="turn_tools" if is_tool else "input",
+                trigger_location="prepare_messages",reason="compressed",compressed_count=changed,
+                actual_tokens=before if is_tool else total,limit_tokens=cap if is_tool else limit,
+                excess_tokens=before-cap if is_tool else total-limit,after_tokens=after if is_tool else remaining)
+
+
 def prepare_messages(messages, options=None, *, scene='agent', emit_stats=True):
     """Trim older complete user turns on the model view; never mutate graph state."""
+    compression = None
     selected = list(messages)
     options = options or {}
     categories_before = category_counts(selected, options)
@@ -201,8 +270,10 @@ def prepare_messages(messages, options=None, *, scene='agent', emit_stats=True):
             trimmed_summary = True
             break
         users = [i for i, m in enumerate(selected) if isinstance(m, HumanMessage) and not _is_memory(m)]
-        current = selected[users[-1] + 1:] if users else selected
-        tool_data = [message_dict(m) for m in current if isinstance(m, (AIMessage, ToolMessage)) and not (isinstance(m, ToolMessage) and m.name in ('search_knowledge', 'get_report_metrics'))]
+        start = users[-1]+1 if users else 0
+        compression = _compress_turn(selected,start,options,limit)
+        current = selected[start:]
+        tool_data = _tool_view(current)
         evidence = [message_dict(m) for m in current if isinstance(m, ToolMessage) and m.name in ('search_knowledge', 'get_report_metrics')]
         if tool_data and count_object(tool_data) > settings.internal_budget_tool_results_tokens:
             raise BudgetError('TOOL_BUDGET_EXCEEDED', '工具结果超过内部预算，无法安全保留必要信息，请缩小查询范围。',
@@ -217,6 +288,8 @@ def prepare_messages(messages, options=None, *, scene='agent', emit_stats=True):
              'safety_margin': settings.internal_budget_safety_tokens, 'before': before,
              'final': final, 'categories_before': categories_before, 'categories_after': category_counts(selected, options),
              'removed_history_turns': removed, 'removed_memory': removed_memory, 'trimmed_summary': trimmed_summary, 'over_limit': final > limit}
+    if compression:
+        stats['tool_compression'] = compression
     if emit_stats:
         log.info('internal_token_budget %s', canonical(stats))
     if final > limit:

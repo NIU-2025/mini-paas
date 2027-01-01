@@ -75,7 +75,10 @@ def finish_run(db, user_id, conversation_id, run_id, status, content=None, error
     from app.services import system_logs
     context = system_logs.context.get().get('health',{}).get('business_context')
     metadata = {'knowledge_sources':sources} if sources else {}
-    if status=='succeeded' and context:
+    summary = system_logs.context.get().get('health',{}).get('result_summary')
+    if summary:
+        metadata['result_summary'] = dict(summary,status=status)
+    if status in ('succeeded','partial') and context:
         metadata['business_context'] = dict(context,run_id=run_id)
     if status not in ('succeeded', 'partial', 'failed', 'cancelled', 'interrupted'):
         raise ValueError('invalid terminal status')
@@ -110,7 +113,7 @@ def finish_run(db, user_id, conversation_id, run_id, status, content=None, error
         db.add(AgentMessage(conversation_id=conversation_id, sequence_no=sequence, run_id=run_id,
                             role='assistant', message_type='text', content=content,
                             message_metadata=metadata or None,
-                            message_status='complete' if status == 'succeeded' or getattr(run, 'graph_version', None) == 'multi-op-v1' else 'partial'))
+                            message_status='complete' if status == 'succeeded' or (not summary and getattr(run, 'graph_version', None) == 'multi-op-v1') else 'partial'))
         conversation.last_message_at = now
     if status in ('cancelled','failed','interrupted'):
         db.execute(update(AgentToolExecution).where(AgentToolExecution.run_id==run_id,

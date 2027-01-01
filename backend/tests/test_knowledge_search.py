@@ -118,6 +118,8 @@ class SearchTests(unittest.TestCase):
         with patch.object(settings, 'embedding_revision', 'new'):
             self.assertEqual(search().json()['status'], 'unavailable')
         self.run_one()
+        self.assertEqual(search().json()['status'], 'unavailable')
+        embed.embed.side_effect = None
         self.assertEqual(search().json()['status'], 'no_match')
         store.candidates.side_effect = RuntimeError
         self.assertEqual(search().json()['status'], 'unavailable')
