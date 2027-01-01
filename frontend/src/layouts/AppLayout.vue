@@ -107,7 +107,7 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
           </el-dropdown>
         </div>
       </header>
-      <div class="content-scroll" :class="{ 'viewport-layout': route.meta.viewportLayout }">
+      <div class="content-scroll" :class="{ 'viewport-layout': route.meta.viewportLayout, 'full-bleed': route.meta.fullBleed }">
         <div class="content-inner">
           <slot />
         </div>
@@ -375,6 +375,12 @@ function logout() { drawer.value = false; user.logout(); router.push('/login') }
   height: 100%;
   min-height: 0;
   padding-block: clamp(12px, 2.5dvh, 24px);
+}
+.full-bleed .content-inner {
+  max-width: none;
+  height: 100%;
+  min-height: 0;
+  padding: 0;
 }
 .console-footer {
   max-width: 1640px;

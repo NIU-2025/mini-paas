@@ -192,6 +192,10 @@ class Step:
                     health['recovered'] = True
             detail = self.error_detail or {}
             origin = logs.origin(exc)
+            if origin and origin[0] and detail:
+                detail['cause_step_id'] = origin[0]
+            if isinstance(exc,BudgetError) and not (origin and origin[0]):
+                self.details = dict(self.details or {},budget=exc.measurement)
             event_id = logs.emit_event('agent',self.stage,self.status,run_id=run_id,actor_user_id=user_id,
                     step_id=self.id,tool_call_id=self.tool,observation_id=self.observation,
                     event_id=detail.get('event_id'),code=detail.get('diagnostic_code',self.code),
@@ -200,7 +204,8 @@ class Step:
             if detail:
                 health = logs.context.get().get('health')
                 if health is not None:
-                    health['degraded'] = True
+                    if self.status=='warning':
+                        health['degraded'] = True
                     if self.stage not in ('prompt_router','router_format_retry'):
                         health['unresolved'] = True
                 if exc and (not origin or not origin[0]):

@@ -25,7 +25,12 @@ def tool_result_view(result):
 
 def bounded_token_result(result, token_budget):
     """Trim list details only; retain all non-list fields and result status."""
-    if count_object(result) <= token_budget:
+    actual = count_object(result)
+    def rejected(reason, message, minimum=None):
+        return BudgetError('TOOL_BUDGET_EXCEEDED',message, trigger_location='bounded_token_result',
+            scope='single_tool', actual_tokens=actual, limit_tokens=token_budget, reason=reason, minimum_tokens=minimum)
+
+    if actual <= token_budget:
         return result
     data = result.get('data')
     if isinstance(data, list):
@@ -34,12 +39,12 @@ def bounded_token_result(result, token_budget):
     elif isinstance(data, dict):
         keys = [key for key, value in data.items() if isinstance(value, list)]
         if not keys:
-            raise BudgetError('TOOL_BUDGET_EXCEEDED', '工具结果过大且无法安全裁剪，请缩小查询范围。')
+            raise rejected('unsafe_trim','工具结果过大且无法安全裁剪，请缩小查询范围。')
         fixed = {**result, 'data': {**data, 'truncated': True}}
         for key in keys:
             fixed['data'][key] = []
         if count_object(fixed) > token_budget:
-            raise BudgetError('TOOL_BUDGET_EXCEEDED', '工具结果的关键字段超过预算，请缩小查询范围。')
+            raise rejected('required_fields','工具结果的关键字段超过预算，请缩小查询范围。',count_object(fixed))
         for key in keys:
             for item in data[key]:
                 fixed['data'][key].append(item)
@@ -48,9 +53,9 @@ def bounded_token_result(result, token_budget):
                     break
         return fixed
     else:
-        raise BudgetError('TOOL_BUDGET_EXCEEDED', '工具结果过大且无法安全裁剪，请缩小查询范围。')
+        raise rejected('unsafe_trim','工具结果过大且无法安全裁剪，请缩小查询范围。')
     if count_object(fixed) > token_budget:
-        raise BudgetError('TOOL_BUDGET_EXCEEDED', '工具结果的关键字段超过预算，请缩小查询范围。')
+        raise rejected('required_fields','工具结果的关键字段超过预算，请缩小查询范围。',count_object(fixed))
     for item in items:
         fixed['data'][key].append(item)
         if count_object(fixed) > token_budget:

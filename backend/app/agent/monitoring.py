@@ -112,6 +112,7 @@ def metrics(db, owner_id, days, scope, until):
     conditions, limits = window(owner_id, days, scope, until)
     duration = case((Run.duration_ms >= 0, Run.duration_ms))
     counts = dict(db.execute(select(func.count(Run.id).label('runs'),
+        _count(Run.health_status=='degraded').label('degraded'),
         _count(Run.accounting_incomplete.is_(True)).label('incomplete_runs'),
         *(_count(Run.status == status).label(status) for status in FINAL),
         func.avg(duration).label('average_duration_ms'), func.count(duration).label('duration_samples'))
@@ -140,8 +141,10 @@ def run_info(run, summary):
                 accounting_incomplete=run.accounting_incomplete, total_tokens=summary['llm']['total_tokens'], **summary)
 
 
-def run_page(db, page, page_size, *, owner_id, days, scope, until, admin=False, health=None):
+def run_page(db, page, page_size, *, owner_id, days, scope, until, admin=False, health=None, status=None):
     conditions, limits = window(owner_id, days, scope, until)
+    if status:
+        conditions = [*conditions, Run.status == status]
     if health:
         conditions = [*conditions, func.coalesce(Run.health_status, 'unknown') == health]
     total = db.scalar(select(func.count(Run.id)).where(*conditions))
@@ -157,7 +160,7 @@ def run_page(db, page, page_size, *, owner_id, days, scope, until, admin=False, 
 
 
 ROUTING_FIELDS = {
-    'route_decision': '分类路径 来源 降级原因 任务 领域 目标 字段 继承上下文 范围',
+    'route_decision': '原始分类 分类路径 来源 降级原因 任务 领域 目标 字段 继承上下文 范围',
     'tool_selection': '候选数 选中数 工具 预算占用 预算上限 未选中',
     'tool_supplement': '补选 已绑定 停止原因',
     'tool_dispatch': '工具 含义 结果 条数 目标 数据来源 类型 命名空间 页码 每页条数 样本覆盖 指标状态 采样起点 采样终点 采样窗口',
@@ -216,6 +219,8 @@ def tool_evidence(details,call,tool,data):
 
 def _row(obj, run):
     data = {col.name: getattr(obj, col.name) for col in obj.__table__.columns if col.name != 'error_detail'}
+    from .diagnostic_evidence import project
+    data.update(project(data.get('stage_code'),data.get('details')))
     routing = routing_details(data.get('stage_code'),data.get('details'))
     if routing and data['stage_code']=='route_decision':
         for key in ('来源','任务','领域','字段','范围'):

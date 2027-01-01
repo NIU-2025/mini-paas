@@ -264,8 +264,14 @@ def targets_health():
         data, partial, collected = prom.targets()
         return result('targets', 'prometheus', data, source='prometheus', collected=collected,
                       warnings=['采集目标数据不完整'] if partial else [])
-    except Exception:
-        return result('targets', 'prometheus', None, source='prometheus', warnings=['采集目标暂不可用'])
+    except Exception as exc:
+        import httpx
+        info=result('targets', 'prometheus', None, source='prometheus', warnings=['采集目标暂不可用'])
+        if isinstance(exc,(TimeoutError,httpx.TimeoutException)):
+            info['reason_code']='PROM_TIMEOUT'
+        elif isinstance(exc,httpx.NetworkError):
+            info['reason_code']='PROM_NETWORK'
+        return info
 
 
 def node_disks():

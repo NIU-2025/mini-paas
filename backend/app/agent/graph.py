@@ -142,7 +142,7 @@ def build_graph(model, dispatch_tool, *, max_iterations: int, max_tool_calls: in
         if coordinator:
             coordinator.consume(reads,results)
         if budget_results:
-            results = budget_results(results)
+            results = budget_results(results, reads)
         responses = iter(results)
         for call in calls:
             if call['name'] in write_tools:

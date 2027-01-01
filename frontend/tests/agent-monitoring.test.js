@@ -6,7 +6,7 @@ import { renderToString } from 'vue/server-renderer'
 import { parse } from 'vue/compiler-sfc'
 import api from '../src/api/client.js'
 import { monitoringApi } from '../src/api/agent.js'
-import { filterToolsByRisk, formatRunTime, formatSeconds, formatTokens, loadRunPage, coverage, rate, seconds, runPageSize, runSequence, runStatus, statusTone, traceName, traceType } from '../src/utils/agent-monitoring.js'
+import { filterToolsByRisk, formatRunTime, formatSeconds, formatTokens, loadRunPage, coverage, niceTimeAxis, rate, seconds, runPageSize, runSequence, runStatus, statusTone, timelineChart, traceName, traceType, wallAxis } from '../src/utils/agent-monitoring.js'
 
 test('trace names and types use Chinese fallbacks', () => {
   assert.deepEqual(['agent_run', 'load_context', 'model_call', 'tool_dispatch', 'other'].map(traceName),
@@ -92,6 +92,32 @@ test('trace coverage merges parallel work and excludes approval waits', async ()
   assert.equal(result.covered,9000)
   assert.equal(result.uncovered,1000)
   assert.equal(tokenCoverage({ completeness:'partial', complete_calls:2, calls:3 }), '部分统计（2/3 次完整）')
+})
+
+test('timeline axis uses round ticks and keeps short steps visible with numeric columns', () => {
+  const scale = niceTimeAxis(23000)
+  assert.equal(scale.width, 25000)
+  assert.deepEqual(scale.ticks.map(t => t.label), ['0 毫秒', '5 秒', '10 秒', '15 秒', '20 秒', '25 秒'])
+  const time = ms => new Date(ms).toISOString()
+  const run = { started_at: time(0), finished_at: time(23000) }
+  const steps = [
+    { id: 'fast', started_at: time(0), finished_at: time(3), status: 'succeeded', duration_ms: 3 },
+    { id: 'slow', started_at: time(1000), finished_at: time(12025), status: 'succeeded', duration_ms: 11025 },
+    { id: 'skip', started_at: time(12025), finished_at: time(12025), status: 'skipped', duration_ms: 0 },
+  ]
+  const chart = timelineChart(run, wallAxis(run, steps, 23000), 23000)
+  assert.equal(chart.total, 23000)
+  assert.equal(chart.rows.length, 3)
+  assert.equal(chart.rows[0].startOffset, 0)
+  assert.equal(chart.rows[0].elapsed, 3)
+  assert.equal(chart.rows[0].short, true)
+  assert.equal(chart.rows[0].tone, 'success')
+  assert.equal(chart.rows[1].startOffset, 1000)
+  assert.equal(chart.rows[1].elapsed, 11025)
+  assert.equal(chart.rows[1].short, false)
+  assert.equal(chart.rows[2].reason, '已跳过')
+  assert.equal(chart.rows[2].barStyle, null)
+  assert.match(chart.rows[1].startText, /^\d{4}-\d{2}-\d{2} /)
 })
 
 test('durations and UTC timestamps are formatted safely', () => {

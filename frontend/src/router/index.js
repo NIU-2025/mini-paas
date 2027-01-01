@@ -25,7 +25,7 @@ const router = createRouter({ history: createWebHistory(), routes: [
   { path: '/workspace/monitoring', component: WorkspaceMonitoringView, meta: { auth: true } },
   { path: '/instances', component: InstanceListView, meta: { auth: true } },
   { path: '/admin/images', component: ImageManagementView, meta: { auth: true, admin: true } },
-  { path: '/agent', component: AgentView, meta: { auth: true, viewportLayout: true } },
+  { path: '/agent', component: AgentView, meta: { auth: true, viewportLayout: true, fullBleed: true } },
   { path: '/agent/monitoring', component: AgentMonitoringView, meta: { auth: true } },
   { path: '/knowledge', component: () => import('../views/KnowledgeView.vue'), meta: { auth: true } },
   { path: '/model-services', component: () => import('../views/ModelServicesView.vue'), meta: { auth: true, viewportLayout: true } },

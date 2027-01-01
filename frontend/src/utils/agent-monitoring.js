@@ -19,7 +19,8 @@ const traceNames = {
   prompt_router: '意图识别 · 模型请求', router_validation: '意图识别 · 结果校验',
   router_format_retry: '结构化输出不兼容 · 普通模式重试',
   router_rules: '意图识别降级 · 本地规则匹配', router_all: '意图识别降级 · 使用全部可用分类',
-  tool_dispatch: '工具调用',
+  tool_result_budget:'单条工具结果裁剪', summary_fallback:'摘要降级', knowledge_planner_fallback:'检索规划降级',
+  evidence_fallback:'证据选择降级', tool_dispatch: '工具调用',
 }
 const traceTypes = { GENERATION: '模型调用', SPAN: '执行步骤' }
 const runStatuses = {
@@ -62,10 +63,11 @@ export function tokenCoverage(data) {
   return coverage(data) + '（' + data.complete_calls + '/' + data.calls + ' 次完整）'
 }
 
-function timestamp(value) {
+export function parseTimestamp(value) {
   if (!value) return NaN
   return Date.parse(/Z$|[+-]\d\d:\d\d$/.test(value) ? value : value + 'Z')
 }
+const timestamp = parseTimestamp
 
 // Measure the union of observed intervals. Graph and tool spans include their children.
 export function traceTiming(run, steps) {
@@ -140,4 +142,112 @@ export async function loadToolCatalog(fetchTools) {
   const data = await fetchTools()
   if (!Array.isArray(data)) throw new Error('Invalid tool response')
   return data
+}
+
+function meaningful(v) {
+  if (Array.isArray(v)) return v.some(meaningful)
+  if (v && typeof v === 'object') return Object.values(v).some(meaningful)
+  return typeof v === 'string' ? !!v.trim() : typeof v === 'boolean' || Number.isFinite(v)
+}
+
+export function hasMeaningfulDetails(s) {
+  const { schema_version, stage, search_id, ...retrieval } = s.details || {}
+  return [s.budget,s.quality,s.fallback_action,s.routing,s.attempts,s.tool_name,s.operation_id,
+    s.error_code,s.remote,retrieval,s.issue].some(meaningful)
+}
+
+export function matchingSteps(steps, filter) {
+  if (!filter) return steps
+  const map = new Map(steps.map(s => [s.id,s])), ids = new Set()
+  for (let s of steps) {
+    if (s.status !== filter) continue
+    while (s && !ids.has(s.id)) {
+      ids.add(s.id)
+      s = map.get(s.parent_step_id)
+    }
+  }
+  return steps.filter(s => ids.has(s.id))
+}
+
+export function wallAxis(run, steps, now) {
+  const start = timestamp(run?.started_at)
+  const end = run?.finished_at ? timestamp(run.finished_at) : now
+  const width = end - start
+  const parents = new Set(steps.map(s=>s.parent_step_id))
+  const rows = []
+  let slowest = null
+  for (const s of steps) {
+    const spans = [s,...(s.attempts || []).filter(a=>a.id!==s.id)]
+    for (const span of spans) {
+      const from = timestamp(span.started_at)
+      const active = !span.finished_at && span.status==='started' && !run?.finished_at
+      const to = active ? now : timestamp(span.finished_at)
+      const missing = ![start,end,from,to].every(Number.isFinite)
+      const valid = !missing && width>0 && from>=start && to>=from && to<=end && span.status!=='skipped'
+      const bar = valid ? { left:100*(from-start)/width+'%',width:100*(to-from)/width+'%' } : null
+      const row = { step:s,span,bar,active,elapsed:valid?to-from:null,
+        reason:missing || span.status==='skipped' ? '未采集' : '时间异常' }
+      rows.push(row)
+      if (valid && !active && s.step_kind!=='approval' && (span!==s || (!parents.has(s.id) && spans.length===1))
+        && (!slowest || row.elapsed>slowest.elapsed)) slowest=row
+    }
+  }
+  return {rows,slowest,width:Number.isFinite(width)&&width>0?width:null}
+}
+
+function formatAxisOffset(ms) {
+  if (ms < 1000) return `${Number(ms.toFixed(1))} 毫秒`
+  return `${Number((ms / 1000).toFixed(3))} 秒`
+}
+
+// Round the wall clock up to readable, evenly spaced ticks for the timeline table.
+export function niceTimeAxis(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return null
+  const magnitude = 10 ** Math.floor(Math.log10(ms / 4))
+  const step = [1, 2, 2.5, 5, 10].map(n => n * magnitude).find(s => ms / s <= 6) ?? 10 * magnitude
+  const width = Math.ceil(ms / step) * step
+  const ticks = []
+  for (let i = 0; i * step <= width + 1; i++) ticks.push({ offset: i * step, label: formatAxisOffset(i * step) })
+  return { width, step, ticks }
+}
+
+export function timelineChart(run, wall, observed) {
+  const scale = niceTimeAxis(wall?.width)
+  if (!scale || !wall?.rows?.length) return null
+  const start = parseTimestamp(run?.started_at)
+  const rows = wall.rows.map(r => {
+    const from = parseTimestamp(r.span.started_at)
+    const endValue = r.active ? new Date(observed).toISOString() : r.span.finished_at
+    const offset = Number.isFinite(from) && Number.isFinite(start) ? Math.max(0, from - start) : null
+    const elapsed = Number.isFinite(r.elapsed) ? r.elapsed : null
+    const visible = offset != null && elapsed != null && offset + elapsed <= scale.width + 1
+    const left = visible ? offset / scale.width * 100 : null
+    const width = visible ? Math.min(elapsed / scale.width * 100, Math.max(0, 100 - left)) : null
+    const skipped = r.span.status === 'skipped'
+    return {
+      ...r,
+      startOffset: visible ? offset : null,
+      elapsed,
+      left,
+      width,
+      barStyle: visible ? { left: left + '%', width: width + '%' } : null,
+      short: visible && width < 8,
+      reason: skipped ? '已跳过' : r.reason,
+      tone: r.span.status === 'started' ? 'primary' : statusTone(r.span.status),
+      startText: formatRunTime(r.span.started_at),
+      endText: formatRunTime(endValue),
+    }
+  })
+  return { ...scale, total: wall.width, rows }
+}
+
+export function budgetText(b) {
+  const scopes = { single_tool:'单条工具结果份额',turn_tools:'本轮 AI 消息与非知识工具结果累计',schema:'工具定义',input:'整体请求',
+    evidence:'知识证据',system:'系统提示',user:'用户输入' }
+  const reasons = {trimmed:'已安全裁剪列表',unsafe_trim:'没有可安全裁剪的列表',required_fields:'必要字段已超限'}
+  const numbers = [['actual_tokens','实际'],['limit_tokens','有效上限'],['excess_tokens','超出'],['batch_limit','整批上限'],
+    ['before_tokens','裁剪前'],['after_tokens','裁剪后'],['minimum_tokens','最小必要结果'],['input_limit','输入总上限'],['safety_margin','安全余量']]
+  return ['内部 Token 估算',b.encoding,scopes[b.scope] || b.category,b.trigger_location,b.tool,b.tool_call_id,
+    ...numbers.filter(([key],i)=>i<3 || b[key]!=null).map(([key,label])=>label+' '+(b[key]??'未采集')),
+    reasons[b.reason] || '请求未通过校验'].filter(Boolean).join(' · ')
 }

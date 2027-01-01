@@ -228,15 +228,19 @@ def _owned_run(db, user, run_id, lock=False):
 
 @router.get('/metrics')
 def personal_metrics(days: int = Query(7, ge=1, le=90), scope: Literal['period', 'all'] = 'period',
-                     until: datetime | None = None, user: User = Depends(authenticated_user), db: Session = Depends(get_db)):
+                     until: datetime | None = None, user: User = Depends(authenticated_user), db: Session = Depends(get_db), user_id: int | None = None):
+    if user_id is not None and user_id != user.id:
+        raise HTTPException(403, detail="无权访问")
     return monitoring.metrics(db, user.id, days, scope, until)
 
 
 @router.get('/runs')
 def personal_runs(page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=100),
                   days: int = Query(7, ge=1, le=90), scope: Literal['period', 'all'] = 'period',
-                  until: datetime | None = None, user: User = Depends(authenticated_user), db: Session = Depends(get_db), health: str | None = None):
-    return monitoring.run_page(db, page, page_size, owner_id=user.id, days=days, scope=scope, until=until, health=health)
+                  until: datetime | None = None, user: User = Depends(authenticated_user), db: Session = Depends(get_db), health: str | None = None, status: str | None = None, user_id: int | None = None):
+    if user_id is not None and user_id != user.id:
+        raise HTTPException(403, detail="无权访问")
+    return monitoring.run_page(db, page, page_size, owner_id=user.id, days=days, scope=scope, until=until, health=health, status=status)
 
 
 @router.get('/runs/{run_id}/diagnosis')

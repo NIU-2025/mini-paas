@@ -14,7 +14,10 @@ ENCODING = 'cl100k_base'
 
 
 class BudgetError(ValueError):
-    def __init__(self, code, message):
+    def __init__(self, code, message, **measurement):
+        self.measurement = dict(category=code, encoding=ENCODING, measurement_version=1, **measurement)
+        if 'actual_tokens' in measurement:
+            self.measurement['excess_tokens']=max(0,measurement['actual_tokens']-measurement['limit_tokens'])
         self.code, self.public_message = code, message
         super().__init__(message)
 
@@ -149,14 +152,17 @@ def prepare_messages(messages, options=None, *, scene='agent', emit_stats=True):
             trimmed_summary = True
         systems = [message_dict(m) for m in selected if isinstance(m, SystemMessage)]
         if count_object(systems) > settings.internal_budget_system_tokens:
-            raise BudgetError('SYSTEM_BUDGET_EXCEEDED', '系统提示词超过内部预算，请联系管理员调整配置。')
+            raise BudgetError('SYSTEM_BUDGET_EXCEEDED', '系统提示词超过内部预算，请联系管理员调整配置。',
+                trigger_location='prepare_messages', scope='system', actual_tokens=count_object(systems), limit_tokens=settings.internal_budget_system_tokens)
         if options.get('tools') and count_object(options['tools']) > settings.internal_budget_tools_tokens:
-            raise BudgetError('TOOL_SCHEMA_BUDGET_EXCEEDED', '必要工具定义超过内部预算，请联系管理员调整配置。')
+            raise BudgetError('TOOL_SCHEMA_BUDGET_EXCEEDED', '必要工具定义超过内部预算，请联系管理员调整配置。',
+                trigger_location='prepare_messages', scope='schema', actual_tokens=count_object(options['tools']), limit_tokens=settings.internal_budget_tools_tokens)
         users = [i for i, m in enumerate(selected) if isinstance(m, HumanMessage) and not _is_memory(m)]
         user_content = selected[users[-1]].content if users else ''
         user_tokens = count_text(user_content) if isinstance(user_content, str) else count_object(user_content)
         if users and user_tokens > settings.internal_budget_user_tokens:
-            raise BudgetError('USER_BUDGET_EXCEEDED', '问题超过内部输入预算，请缩短后重试。')
+            raise BudgetError('USER_BUDGET_EXCEEDED', '问题超过内部输入预算，请缩短后重试。',
+                trigger_location='prepare_messages', scope='user', actual_tokens=user_tokens, limit_tokens=settings.internal_budget_user_tokens)
         if count_object(request_payload(selected, options)) > limit:
             filtered = [m for m in selected if not (isinstance(m, HumanMessage) and m.name == 'internal_memory')]
             removed_memory = removed_memory or len(filtered) != len(selected)
@@ -199,9 +205,11 @@ def prepare_messages(messages, options=None, *, scene='agent', emit_stats=True):
         tool_data = [message_dict(m) for m in current if isinstance(m, (AIMessage, ToolMessage)) and not (isinstance(m, ToolMessage) and m.name in ('search_knowledge', 'get_report_metrics'))]
         evidence = [message_dict(m) for m in current if isinstance(m, ToolMessage) and m.name in ('search_knowledge', 'get_report_metrics')]
         if tool_data and count_object(tool_data) > settings.internal_budget_tool_results_tokens:
-            raise BudgetError('TOOL_BUDGET_EXCEEDED', '工具结果超过内部预算，无法安全保留必要信息，请缩小查询范围。')
+            raise BudgetError('TOOL_BUDGET_EXCEEDED', '工具结果超过内部预算，无法安全保留必要信息，请缩小查询范围。',
+                trigger_location='prepare_messages', scope='turn_tools', actual_tokens=count_object(tool_data), limit_tokens=settings.internal_budget_tool_results_tokens)
         if evidence and count_object(evidence) > settings.internal_budget_evidence_tokens:
-            raise BudgetError('EVIDENCE_BUDGET_EXCEEDED', '知识证据超过内部预算，请缩小查询范围或联系管理员。')
+            raise BudgetError('EVIDENCE_BUDGET_EXCEEDED', '知识证据超过内部预算，请缩小查询范围或联系管理员。',
+                trigger_location='prepare_messages', scope='evidence', actual_tokens=count_object(evidence), limit_tokens=settings.internal_budget_evidence_tokens)
     else:
         removed_memory = False
     final = count_object(request_payload(selected, options))
@@ -212,5 +220,6 @@ def prepare_messages(messages, options=None, *, scene='agent', emit_stats=True):
     if emit_stats:
         log.info('internal_token_budget %s', canonical(stats))
     if final > limit:
-        raise BudgetError('INPUT_BUDGET_EXCEEDED', '请求内容超过内部预算，无法安全裁剪，请缩小问题范围或联系管理员。')
+        raise BudgetError('INPUT_BUDGET_EXCEEDED', '请求内容超过内部预算，无法安全裁剪，请缩小问题范围或联系管理员。',
+                trigger_location='prepare_messages', scope='input', actual_tokens=final, limit_tokens=limit, before_tokens=before, input_limit=settings.internal_budget_input_tokens, safety_margin=settings.internal_budget_safety_tokens)
     return selected, stats

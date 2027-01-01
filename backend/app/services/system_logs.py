@@ -447,13 +447,14 @@ def failure(exc):
 def finish_health(run, status):
     health = context.get().get('health', {})
     run.health_status = (
-        ('degraded' if health.get('degraded') else 'normal')
+        ('degraded' if health.get('degraded') else health.get('data_quality','normal'))
         if status == 'succeeded'
         else ('partial' if status in ('partially_succeeded', 'partial', 'partial_success') else status)
     )
     if (
         status == 'succeeded'
         and health.get('recovered')
+        and not health.get('data_quality')
         and not health.get('fallback')
         and not health.get('unresolved')
     ):
@@ -508,7 +509,23 @@ def diagnosis(db, run):
         .where(Step.run_id == run.id, Step.user_id == run.user_id)
         .order_by(Step.started_at, Step.id)
     ).all()
-    failures, warnings, recovered = [], [], []
+    from app.agent.diagnostic_evidence import project
+    failures, warnings, recovered, unavailable = [], [], [], []
+    affected = {}
+    by_id = {s.id:s for s in steps}
+    for step in steps:
+        detail = getattr(step,'error_detail',None)
+        root = detail.get('cause_step_id') if isinstance(detail,dict) else None
+        child = by_id.get(root) if isinstance(root,str) else None
+        seen = set()
+        while child and child.id not in seen:
+            seen.add(child.id)
+            parent = getattr(child,'parent_step_id',None)
+            if parent==step.id and root!=step.id:
+                affected.setdefault(root,[]).append(step)
+                break
+            child=by_id.get(parent)
+    propagated = {p.id for parents in affected.values() for p in parents}
     primary = None
     for s in steps:
         if s.stage_code == 'router_format_retry' and s.status == 'succeeded':
@@ -526,7 +543,10 @@ def diagnosis(db, run):
                 )
             )
             continue
-        if s.status not in ('failed', 'warning', 'unknown', 'recovered') and not s.error_detail:
+        evidence = project(s.stage_code,getattr(s,'details',None))
+        if s.id in propagated:
+            continue
+        if s.status not in ('failed', 'warning', 'unknown', 'recovered') and not s.error_detail and not evidence.get('quality'):
             continue
         detail = s.error_detail if isinstance(s.error_detail, dict) else {}
         info = diagnostic_view(
@@ -537,7 +557,18 @@ def diagnosis(db, run):
             detail.get('exception_type'),
         )
         info.update(step_id=s.id, event_id=s.event_id, status=s.status, source='step')
-        if s.id == run.failure_step_id:
+        info.update(evidence,affected_steps=[dict(step_id=p.id,stage=p.stage_code) for p in affected.get(s.id,[])])
+        if 'budget' in evidence:
+            info.update(confirmed_facts=['内部输入预算校验未通过'],safe_summary='内部预算校验未通过',
+                        possible_causes=[],suggested_checks=['核对触发范围、实测值和该次运行的限额'])
+        if 'quality' in evidence:
+            q=evidence['quality']
+            info.update(confirmed_facts=[q['fact']],safe_summary=q['fact'],possible_causes=[],
+                        suggested_checks=[q['check']] if q['check'] else [],diagnostic_code=q['code'])
+            if not q['action']:
+                unavailable.append(info)
+                continue
+        if s.id == run.failure_step_id or any(p.id==run.failure_step_id for p in affected.get(s.id,[])):
             primary = info
         (warnings if s.status == 'warning' else recovered if s.status == 'recovered' else failures).append(
             info
@@ -569,6 +600,8 @@ def diagnosis(db, run):
         run_status=run.status,
         health_status=health,
         primary_failure=primary,
+        principal=primary or next(iter(warnings or failures or unavailable),None),
+        unavailable_steps=unavailable,
         failure_steps=failures,
         degraded_steps=warnings,
         recovered_steps=recovered,
@@ -582,6 +615,8 @@ def diagnosis(db, run):
         if health == 'partial'
         else '根因尚未确认'
         if failures or health in ('failed', 'interrupted')
+        else '部分数据不可用或不完整'
+        if unavailable and not warnings
         else '部分步骤发生降级'
         if warnings or health == 'degraded'
         else '重试成功，已恢复'

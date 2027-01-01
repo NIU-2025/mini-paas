@@ -286,6 +286,8 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
         cancelled = Event()
         try:
             async with accounting.Step('tool_dispatch', 'tool', tool=call['id'], observation=span) as step:
+                from app.agent.monitoring import tool_evidence
+                step.details = tool_evidence(dict(工具=[display_name]),call,registered,None)
                 result = await asyncio.wait_for(asyncio.to_thread(_dispatch, user_id, conversation_id, run_id, call, cancelled),
                                             timeout=settings.knowledge_search_timeout_seconds if display_name in TOOLS
                                             else settings.agent_platform_diagnosis_timeout_seconds if display_name=='diagnose_platform_workload'
@@ -295,13 +297,24 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                 step.details = dict(数据来源=source if source in ('mysql','kubernetes','kubernetes,metrics-server') else '业务工具',工具=[display_name],结果='成功' if result.get('ok') else '失败',
                     条数=len(data) if isinstance(data,list) else len(data.get('items') or []) if isinstance(data,dict) else 0,
                     目标=[data['name']] if isinstance(data,dict) and display_name=='get_platform_controller_detail' and data.get('name') else [])
-                from app.agent.monitoring import tool_evidence
                 step.details = tool_evidence(step.details,call,registered,data)
                 if not result.get('ok'):
                     step.status = 'failed'
                     step.code = (result.get('error') or {}).get('code', 'TOOL_ERROR')
-                elif isinstance(result.get('data'), dict) and result['data'].get('status') in ('degraded', 'unavailable'):
-                    step.status, step.code = 'warning', 'RETRIEVAL_DEGRADED'
+                else:
+                    from app.agent.diagnostic_evidence import quality, FALLBACK
+                    code = quality(display_name,data)
+                    if code:
+                        step.details['quality_code'] = code
+                        if code in FALLBACK:
+                            step.status, step.code = 'warning', code
+                        else:
+                            health = logs.context.get().get('health')
+                            if health is not None:
+                                if code.endswith('_PARTIAL'):
+                                    health.setdefault('data_quality','data_partial')
+                                else:
+                                    health['data_quality']='data_unavailable'
         except asyncio.TimeoutError:
             cancelled.set()
             await asyncio.to_thread(_mark_tool_timeout, run_id, call['id'])
@@ -336,7 +349,7 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
 
     observations = {'instances': {}, 'images': set()}
 
-    def budget_results(results):
+    def budget_results(results, reads):
         nonlocal knowledge_bytes, knowledge_tokens, search_status
         # Share the remaining context in call order, independently of completion order.
         # Match the graph's JSON model view (which serializes timestamps via str).
@@ -365,7 +378,21 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                 knowledge_tokens = max(0, knowledge_tokens - count_object(data))
                 continue
             share = remaining_tool_tokens // (len(results) - i)
-            limited[idx] = bounded_token_result(results[idx], share)
+            if sizes[idx] <= share:
+                limited[idx] = results[idx]
+            else:
+                with stages.measure('tool_result_budget') as step:
+                    meta = dict(tool=accounting.identifier(reads[idx]['name']), tool_call_id=accounting.identifier(reads[idx]['id']),
+                                batch_limit=settings.internal_budget_tool_results_tokens)
+                    try:
+                        limited[idx] = bounded_token_result(results[idx], share)
+                    except BudgetError as exc:
+                        exc.measurement.update(meta)
+                        raise
+                    step.details = dict(budget=dict(**meta,category='TOOL_BUDGET_EXCEEDED',measurement_version=1,
+                        encoding='cl100k_base', trigger_location='bounded_token_result',scope='single_tool',
+                        actual_tokens=sizes[idx], limit_tokens=share, excess_tokens=sizes[idx]-share,
+                        after_tokens=count_object(limited[idx]),reason='trimmed'))
             remaining_tool_tokens -= count_object(limited[idx])
         for result in limited:
             data, name = result.get('data'), result.get('tool_name')
@@ -453,7 +480,8 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                 kind = plan.kind
                 candidates = plan.candidates(visible_tools)
                 from app.agent.monitoring import routing_details
-                decision.details = routing_details('route_decision',dict(分类路径='明确只读快路径' if plan.precise else plan.source,来源=plan.source,降级原因=plan.reason or '无',任务=plan.intent,
+                predicted = prediction.get()[0]
+                decision.details = routing_details('route_decision',dict(原始分类=predicted.intent if predicted and plan.source=='LLM' else '未采集',分类路径='明确只读快路径' if plan.precise else plan.source,来源=plan.source,降级原因=plan.reason or '无',任务=plan.intent,
                     领域=list(domains),目标=plan.names,字段=plan.fields,继承上下文=plan.inherited,范围=plan.coverage))
             with stages.measure('prompt_load'):
                 prompt, prompt_version = load_prompt(domains)
@@ -502,7 +530,8 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                     except RunCancelled:
                         raise
                     except Exception as exc:
-                        logs.emit_event('agent','summary_fallback','degraded',error=exc)
+                        with stages.measure('summary_fallback') as fallback:
+                            fallback.status, fallback.code = 'warning', accounting.error_code(exc)
                         await emit('status', {'stage': 'summarizing', 'message': '摘要暂不可用，将保留未摘要的历史记录'})
                     history = [(item.role, item.content) for item in old[consumed:]] + history
             with stages.measure('prompt_build'):
@@ -603,7 +632,8 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                         return []
                     raise
                 except Exception as exc:
-                    logs.emit_event('agent','knowledge_planner_fallback','degraded',error=exc)
+                    with stages.measure('knowledge_planner_fallback') as fallback:
+                        fallback.status, fallback.code = 'warning', accounting.error_code(exc)
                     return []
                 await check_cancel()
                 calls = getattr(result, 'tool_calls', None) or []
@@ -669,7 +699,8 @@ async def _run(user_id, conversation_id, run_id, queue, checkpointer=None,diagno
                         audit.snapshot('selected_sources', [], 'budget_exhausted')
                         raise
                     except Exception as exc:
-                        logs.emit_event('agent','evidence_fallback','degraded',error=exc)
+                        with stages.measure('evidence_fallback') as fallback:
+                            fallback.status, fallback.code = 'warning', accounting.error_code(exc)
                         ids = []
                     await check_cancel()
                     evidence[:] = [hit for hit in evidence if hit['source_id'] in ids]

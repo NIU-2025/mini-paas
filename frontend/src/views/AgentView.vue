@@ -41,6 +41,13 @@ const historyOpen = ref(false)
 const creating = ref(false), loading = ref(false), loadingOlder = ref(false)
 const locked = computed(() => busy.value || creating.value || !!deciding.value)
 const models = ref(null)
+const modelNotice = computed(() => {
+  if (!models.value) return ''
+  if (!models.value.llm) return '配置读取失败，请刷新重试。'
+  if (!models.value.llm.configured) return '请在模型服务中配置并启用个人大语言模型。'
+  if (!models.value.reranker?.configured) return '知识库问答还需配置个人重排序模型，普通对话可用。'
+  return ''
+})
 const composerDisabled = computed(() => locked.value || loading.value || !!runId.value || !models.value?.llm?.configured)
 onMounted(async () => {
   try { models.value = (await api.get('/model-services/personal')).data }
@@ -419,33 +426,37 @@ onUnmounted(() => {
 </script>
 <template>
   <main class="agent-page">
-    <div class="page-heading">
-      <div>
-        <h1>AI 助手</h1>
-        <p v-if="models && !models.llm">配置读取失败，请刷新重试。</p>
-        <p v-else-if="models && !models.llm.configured">请在模型服务中配置并启用个人大语言模型。</p>
-        <p v-else-if="models && !models.reranker.configured">知识库问答还需配置个人重排序模型，普通对话可用。</p>
-        <p v-else>通过自然语言查询工作空间和平台状态。</p>
-      </div>
-      <div class="page-actions">
-        <el-button @click="$router.push('/model-services')">模型服务</el-button>
-        <el-button v-if="compact" plain type="primary" @click="historyOpen = true">会话列表</el-button>
-        <el-button @click="operationPage = 1; loadOperations()">操作记录</el-button>
-        <el-button @click="openMemories">管理记忆</el-button>
-      </div>
-    </div>
     <div class="agent-layout">
       <el-drawer v-if="compact" v-model="historyOpen" title="会话列表" direction="ltr" size="min(320px, 90vw)" append-to-body>
         <ConversationList :conversations="conversations" :selected-id="current?.id" :disabled="locked"
-                          @create="create" @select="select" @rename="rename" @remove="remove" />
+                          @create="create" @select="select" @rename="rename" @remove="remove">
+          <template #tools>
+            <el-button size="small" @click="$router.push('/model-services')">模型服务</el-button>
+            <el-button size="small" @click="historyOpen = false; operationPage = 1; loadOperations()">操作记录</el-button>
+            <el-button size="small" @click="historyOpen = false; openMemories()">管理记忆</el-button>
+          </template>
+        </ConversationList>
       </el-drawer>
       <aside v-else class="surface-panel history" aria-label="会话列表">
         <ConversationList :conversations="conversations" :selected-id="current?.id" :disabled="locked"
-                          @create="create" @select="select" @rename="rename" @remove="remove" />
+                          @create="create" @select="select" @rename="rename" @remove="remove">
+          <template #tools>
+            <el-button size="small" @click="$router.push('/model-services')">模型服务</el-button>
+            <el-button size="small" @click="operationPage = 1; loadOperations()">操作记录</el-button>
+            <el-button size="small" @click="openMemories">管理记忆</el-button>
+          </template>
+        </ConversationList>
       </aside>
 
       <section class="surface-panel chat" aria-label="助手对话">
-        <header class="chat-heading"><div><strong>{{ current?.title || '新对话' }}</strong><small>AI 助手 · 工作空间</small></div><span v-if="busy" role="status">{{ stage || '正在处理' }}</span></header>
+        <header class="chat-heading">
+          <div class="chat-title-row">
+            <el-button v-if="compact" size="small" class="history-toggle" @click="historyOpen = true">会话列表</el-button>
+            <strong>{{ current?.title || '新对话' }}</strong>
+          </div>
+          <span v-if="busy" role="status">{{ stage || '正在处理' }}</span>
+        </header>
+        <div v-if="modelNotice" class="model-notice" role="status">{{ modelNotice }}</div>
         <div ref="messageList" class="message-list" aria-live="polite" @scroll="trackScroll">
           <el-button v-if="hasOlder" class="load-older" text :loading="loadingOlder" @click="loadOlder">加载更早消息</el-button>
           <div v-if="!messages.length" class="empty">
@@ -569,21 +580,42 @@ onUnmounted(() => {
   overflow: hidden;
 }
 .agent-page { height: 100%; }
-.page-heading { flex: none; }
 .agent-layout {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: clamp(220px, 18vw, 280px) minmax(0, 1fr);
+  grid-template-columns: clamp(240px, 20vw, 296px) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
-  gap: var(--panel-gap);
+  gap: 0;
 }
-.history { padding: var(--panel-gap); min-height: 0; }
-.chat-heading { flex:none; display:flex; align-items:center; justify-content:space-between; gap:12px; min-width:0; padding:14px var(--panel-padding); border-bottom:1px solid var(--border); }
-.chat-heading div { min-width:0; }
-.chat-heading strong { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.chat-heading small { display:block; margin-top:4px; color:var(--text-secondary); font-size:12px; }
-.chat-heading span { color:var(--primary); font-size:12px; }
+.history {
+  padding: 14px;
+  min-height: 0;
+  border: 0;
+  border-right: 1px solid var(--border);
+  border-radius: 0;
+  box-shadow: none;
+}
+.chat { border: 0; border-radius: 0; box-shadow: none; }
+.chat-heading { flex:none; display:flex; align-items:center; justify-content:space-between; gap:12px; min-width:0; padding:13px var(--panel-padding); border-bottom:1px solid var(--border); }
+.chat-title-row { display:flex; align-items:center; gap:10px; min-width:0; }
+.chat-heading strong { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:15px; }
+.chat-heading span { color:var(--primary); font-size:12px; flex:none; }
+.history-toggle {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 9px;
+  font-size: 12px;
+  flex: none;
+}
+.model-notice {
+  flex: none;
+  padding: 8px var(--panel-padding);
+  background: var(--warning-soft);
+  color: #9a6112;
+  border-bottom: 1px solid #f7e2ba;
+  font-size: 12.5px;
+}
 .message-list {
   flex: 1;
   min-height: 0;
@@ -715,8 +747,6 @@ onUnmounted(() => {
   .agent-layout { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 767px), (max-height: 600px) {
-  .page-heading { gap: 10px; margin-bottom: 12px; }
-  .page-heading p { display: none; }
   .page-actions .el-button:not(.is-link,.is-text), .approval-actions .el-button {
     padding-inline: 10px;
     min-height: 32px;
@@ -725,10 +755,10 @@ onUnmounted(() => {
   .message { max-width: 100%; padding: 10px 12px; }
   .approval-card { margin: 0 8px 8px; padding: 8px; }
   .chat-input { padding: 10px; }
+  .chat-heading { padding: 10px 12px; }
+  .message-list { padding: 12px; }
 }
 @media (max-height: 540px) {
-  .page-heading { flex-direction: row; align-items: center; flex-wrap: wrap; }
-  .page-heading h1 { font-size: 18px; }
   .chat-input { padding-block: 5px; }
   .chat-input :deep(.el-textarea__inner) { height: 34px; padding-block: 5px; }
   .actions, .approval-actions { margin-top: 4px; }

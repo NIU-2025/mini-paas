@@ -9,6 +9,7 @@ defineEmits(['create', 'select', 'rename', 'remove'])
 
 <template>
   <div class="conversations">
+    <div v-if="$slots.tools" class="sidebar-tools"><slot name="tools" /></div>
     <div class="history-heading"><div><strong>会话</strong><small>选择或管理历史对话</small></div><span>{{ conversations.length }}</span></div>
     <el-button type="primary" :disabled="disabled" @click="$emit('create')">新建对话</el-button>
     <div class="conversation-list">
@@ -41,6 +42,34 @@ defineEmits(['create', 'select', 'rename', 'remove'])
   min-height: 0;
 }
 .conversations > .el-button { flex: none; height: 36px; }
+.sidebar-tools {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.sidebar-tools :deep(.el-button) {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border-color: var(--border);
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  box-shadow: none;
+  font-size: 12px;
+  font-weight: 600;
+  transition: background-color .16s ease, color .16s ease, border-color .16s ease;
+}
+.sidebar-tools :deep(.el-button):hover {
+  transform: none;
+  border-color: var(--el-color-primary-light-7);
+  background: var(--primary-soft);
+  color: var(--primary);
+  box-shadow: none;
+}
 .history-heading { display: flex; align-items: center; justify-content: space-between; padding: 3px 2px; }
 .history-heading strong, .history-heading small { display: block; }
 .history-heading strong { font-size: 15px; color: var(--text-primary); }
