@@ -5,7 +5,7 @@ from sqlalchemy import URL
 
 
 class Settings(BaseSettings):
-    eval_concurrency: int = Field(1, ge=1, le=3)
+    eval_concurrency: int = Field(3, ge=1, le=3)
     eval_daily_tokens: int = Field(2000000, ge=1000, le=100000000)
     eval_daily_calls: int = Field(1000, ge=1, le=10000)
     eval_namespace_uid: str = ""

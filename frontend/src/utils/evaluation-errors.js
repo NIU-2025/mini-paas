@@ -18,7 +18,7 @@ function describe(issue, field) {
   if (type === 'too_long') return label + '数量过多'
   if (type === 'value_error') {
     const msg = String(issue.msg).replace(/^Value error, /, '')
-    if (/^[\u4e00-\u9fff，、。]{2,64}$/.test(msg)) return msg
+    if (/[一-龥]/.test(msg)) return msg.slice(0,240)
     return '请检查工具参数、依赖关系和评分断言'
   }
   return label + '格式或取值不正确'
@@ -27,7 +27,7 @@ function describe(issue, field) {
 export function evaluationError(error) {
   const detail = error.response?.data?.detail
   if (!Array.isArray(detail) || !detail.length) {
-    if (typeof detail === 'string' && /^[\u4e00-\u9fff，、。]{2,80}$/.test(detail)) return {text:detail}
+    if (typeof detail === 'string' && /[一-龥]/.test(detail) && detail.length<=240) return {text:detail}
     return {text:error.response ? '请求失败，请稍后重试' : '无法连接服务，请检查网络后重试'}
   }
   const groups = new Map()
@@ -39,8 +39,9 @@ export function evaluationError(error) {
     if (!groups.has(index)) groups.set(index, new Set())
     groups.get(index).add(describe(issue || {}, field))
   }
+  const issues = [...groups].map(([i,m])=>({index:i,text:(i===null?'':'第 '+(i+1)+' 条样本：')+[...m].join('，')}))
   const [index, messages] = groups.entries().next().value
   const prefix = index === null ? '' : '第 ' + (index+1) + ' 条样本：'
   const more = groups.size > 1 || messages.size > 3 ? '。另有其他错误，请修正后重试' : ''
-  return {index, text:prefix + [...messages].slice(0,3).join('，') + more}
+  return {index, issues, text:prefix + [...messages].slice(0,3).join('，') + more}
 }

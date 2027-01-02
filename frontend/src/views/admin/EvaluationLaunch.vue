@@ -2,6 +2,7 @@
 import {computed,onMounted,ref} from 'vue'
 import {ElMessage,ElMessageBox} from 'element-plus'
 import api from '../../api/client.js'
+import {time} from './evaluationDisplay.js'
 import {evaluationError} from '../../utils/evaluation-errors.js'
 
 const props=defineProps({initialId:String,options:Object})
@@ -10,9 +11,9 @@ const root='/admin/evaluation/'
 const dataset=ref(props.initialId||''),version=ref(''),versions=ref([]),snapshot=ref(null)
 const datasets=ref([]),page=ref(1),total=ref(0),search=ref(''),title=ref('')
 const busy=ref(false),sending=ref(false),error=ref('')
-const form=ref({mode:'mock',runs:1,model:props.options.models[0]?.id||'',judge:'',calls:6,tokens:500000,timeout:90,concurrency:1,case_id:''})
+const form=ref({mode:'mock',runs:1,model:props.options.models[0]?.id||'',judge:'',calls:6,tokens:500000,timeout:90,concurrency:1,case_ids:[]})
 const limits={calls:[1,10],tokens:[1000,2000000],timeout:[10,180],concurrency:[1,props.options.concurrency||1]}
-const attempts=computed(()=>(form.value.case_id?1:snapshot.value?.cases.length||0)*form.value.runs)
+const attempts=computed(()=>(form.value.case_ids.length||snapshot.value?.cases.length||0)*form.value.runs)
 const valid=computed(()=>Object.entries(limits).every(([k,[min,max]])=>Number.isInteger(form.value[k])&&form.value[k]>=min&&form.value[k]<=max))
 let lastPayload='',requestKey=''
 async function load(fn){
@@ -29,7 +30,7 @@ async function list(){
 }
 async function readVersion(){
  snapshot.value=null
- form.value.case_id=''
+ form.value.case_ids=[]
  form.value.mode='mock'
  if(version.value)snapshot.value=(await api.get(root+'versions/'+version.value)).data
 }
@@ -50,7 +51,7 @@ async function launch(){
  if(sending.value||busy.value||!snapshot.value||!valid.value)return
  sending.value=true
  try{
-  const payload={...form.value,case_id:form.value.case_id||null,judge:form.value.judge||null,version:version.value}
+  const payload={...form.value,judge:form.value.judge||null,version:version.value}
   await ElMessageBox.confirm('将使用个人模型执行 '+attempts.value+' 个试次，最多调用 '+attempts.value*payload.calls+' 次。模拟环境也会消耗模型额度。','确认启动评测',{confirmButtonText:'启动评测',cancelButtonText:'取消'})
   const signature=JSON.stringify(payload)
   if(signature!==lastPayload){
@@ -84,7 +85,7 @@ async function launch(){
 <p v-if="busy">正在加载…</p>
 <template v-if="versions.length">
 <el-form-item label="已发布版本（不包含未发布的草稿改动）">
-<el-select v-model="version" @change="load(readVersion)"><el-option v-for="v in versions" :key="v.id" :value="v.id" :label="'第 '+v.revision+' 版 · '+v.created"/></el-select>
+<el-select v-model="version" @change="load(readVersion)"><el-option v-for="v in versions" :key="v.id" :value="v.id" :label="'第 '+v.revision+' 版 · '+time(v.created)"/></el-select>
 </el-form-item>
 </template>
 <template v-else-if="dataset&&!busy&&!error">
@@ -94,14 +95,17 @@ async function launch(){
 <template v-if="snapshot">
 <el-alert v-if="!options.models.length" title="请先在模型服务中配置并启用个人大语言模型" type="warning" :closable="false"/>
 <div class="grid">
-<label>试跑范围<el-select v-model="form.case_id" filterable><el-option value="" :label="'全部样本（'+snapshot.cases.length+' 条）'"/><el-option v-for="c in snapshot.cases" :key="c.id" :label="c.title" :value="c.id"/></el-select></label>
+<label style="grid-column:1/-1">试跑范围 · 已选 {{form.case_ids.length || snapshot.cases.length}} 条
+<el-select multiple clearable filterable collapse-tags collapse-tags-tooltip v-model="form.case_ids" placeholder="全部样本（清空选择即全部）">
+<el-option v-for="(c,i) in snapshot.cases" :key="c.id" :label="(i+1)+' · '+c.title" :value="c.id"/>
+</el-select></label>
 <label>被测模型<el-select v-model="form.model" placeholder="请先配置个人模型"><el-option v-for="m in options.models" :key="m.id" :label="m.name+' v'+m.version" :value="m.id"/></el-select></label>
 <label>模型评审（同模型可能有偏差）<el-select v-model="form.judge"><el-option value="" label="仅确定性评分"/><el-option v-for="m in options.models" :key="m.id" :label="m.name" :value="m.id"/></el-select></label>
 <label>环境<el-select v-model="form.mode"><el-option value="mock" label="模拟"/><el-option value="isolated" :disabled="!options.isolated" :label="options.isolated?'隔离 Pod 查询，执行前复验':'隔离身份或网络未验证'"/></el-select></label>
 <label>重复次数 <el-radio-group v-model="form.runs"><el-radio v-for="n in [1,3,5]" :key="n" :value="n">{{n}}</el-radio></el-radio-group></label>
 <label v-for="(v,k) in {calls:'每次调用上限',tokens:'实验内部 Token 上限',timeout:'试次秒数',concurrency:'并发'}" :key="k">{{v}} <el-input-number v-model="form[k]" :min="limits[k][0]" :max="limits[k][1]" :precision="0"/></label>
 </div>
-<p>预计 {{attempts}} 个独立试次，最多 {{attempts*form.calls}} 次模型请求。仅使用本人模型，模拟审批不触发正式操作。每日上限 {{options.daily}} Token。</p>
+<p>默认串行，最多并发 {{options.concurrency}} 个试次。预计 {{attempts}} 个独立试次，最多 {{attempts*form.calls}} 次模型请求。仅使用本人模型，模拟审批不触发正式操作。每日上限 {{options.daily}} Token。</p>
 </template>
 </el-form>
 <template #footer>

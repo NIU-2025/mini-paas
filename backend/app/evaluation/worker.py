@@ -40,13 +40,14 @@ def fingerprint():
             for k, v in vars(settings).items()
             if k.startswith("internal_budget_") and type(v) == int
         },
-        grader=1,
+        grader=2,
     )
 
 
 def reconcile(db, e):
     states = set(db.scalars(select(Trial.status).where(Trial.experiment == e.id)))
     if e.status != "cancelled" and not states.intersection({"queued", "running"}):
+        e.data = dict(e.data, finished=now().isoformat())
         e.status = (
             "completed"
             if states <= {"passed", "failed", "timeout"}
@@ -74,7 +75,7 @@ def claim():
             for t in trials:
                 if t.status == "running" and t.lease < now():
                     t.status = "error"
-                    t.data = dict(reason="执行租约失效，禁止自动重放")
+                    t.data = dict(t.data, reason="执行租约失效，禁止自动重放")
                 if t.status == "queued" and e.created < now() - timedelta(hours=24):
                     t.status = "blocked"
                     t.data = dict(reason="实验已过期")
@@ -85,6 +86,8 @@ def claim():
                 db.flush()
                 reconcile(db, e)
                 continue
+            if "started" not in e.data:
+                e.data = dict(e.data, started=now().isoformat())
             t.status = e.status = "running"
             t.token = uid()
             t.lease = now() + timedelta(seconds=e.data["timeout"] + 60)
@@ -110,7 +113,7 @@ def check(db, t, e, token):
 
 async def run(key, token):
     start = time.monotonic()
-    usage = []
+    usage, events = [], []
     status = "error"
     result = {"reason": "评测执行异常"}
     resource = None
@@ -119,7 +122,7 @@ async def run(key, token):
             t = db.get(Trial, key)
             e = db.get(Experiment, t.experiment)
             check(db, t, e, token)
-            config = e.data
+            config = dict(e.data, _events=events)
             ctx = Context(t.owner, e.id, key, t.case_id, config["mode"])
             c = Case.model_validate(
                 next(
@@ -197,7 +200,9 @@ async def run(key, token):
                         await asyncio.sleep(0.5)
                         return await invoke(messages, schemas, phase)
                     raise
-                u["tokens"] = (response.usage_metadata or {}).get("total_tokens")
+                meta = response.usage_metadata or {}
+                u.update(tokens=meta.get("total_tokens"), input=meta.get("input_tokens"),
+                         output=meta.get("output_tokens"))
                 return response
             finally:
                 await client.aclose()
@@ -217,7 +222,9 @@ async def run(key, token):
             result = await execute(ctx, c, config, invoke, resource)
             if resource:
                 result["environment"] = resource.proof
-                if not resource.proof or resource.name not in result["answer"]:
+                verified = bool(resource.proof and resource.name in result["answer"])
+                result["checks"]["隔离 Pod 核验"] = verified
+                if not verified:
                     result["passed"] = False
                     result["errors"].append("未报告实际隔离 Pod")
             status = "passed" if result["passed"] else "failed"
@@ -246,6 +253,7 @@ async def run(key, token):
             status = "blocked"
             result = dict(reason="提交前权限、租约或任务状态发生变化")
         t.status = "cancelled" if e.status == "cancelled" else status
+        result.setdefault("events", events)
         t.data = dict(
             **result, usage=usage, ms=round((time.monotonic() - start) * 1000)
         )

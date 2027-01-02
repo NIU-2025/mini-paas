@@ -1,4 +1,5 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
+from .insights import VALID, usage_summary, reasons
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select, func
 from app.api.auth_dependencies import require_admin, authenticated_user
@@ -91,6 +92,11 @@ def datasets(p: int = Query(1, ge=1), q: str = "", db=DB, user=Admin):
         .order_by(Dataset.created.desc(), Dataset.id)
     )
     result = page(db, query, p)
+    last_publish = dict(db.execute(
+        select(Version.dataset, func.max(Version.created))
+        .where(Version.dataset.in_([d.id for d in result["items"]]))
+        .group_by(Version.dataset)
+    ).all())
     result["items"] = [
         dict(
             id=d.id,
@@ -98,10 +104,36 @@ def datasets(p: int = Query(1, ge=1), q: str = "", db=DB, user=Admin):
             revision=d.revision,
             active=d.active,
             count=len(d.data["cases"]),
+            created=d.created,
+            published=last_publish.get(d.id),
         )
         for d in result["items"]
     ]
     return result
+
+
+@router.delete("/datasets/{key}")
+def remove_dataset(key: str, revision: int, db=DB, user=Admin):
+    d = own(db, Dataset, key, user, True)
+    if d.revision != revision:
+        raise HTTPException(409, "版本已变化，请刷新")
+    versions = select(Version.id).where(Version.dataset == key)
+    if db.scalar(select(Experiment.id).where(Experiment.version.in_(versions)).limit(1)):
+        raise HTTPException(409, "历史实验引用此评测集，请使用停用以保留证据")
+    db.query(Version).filter(Version.dataset == key).delete(synchronize_session=False)
+    db.delete(d)
+    db.commit()
+    return True
+
+
+@router.delete("/versions/{key}")
+def remove_version(key: str, db=DB, user=Admin):
+    v = own(db, Version, key, user, True)
+    if db.scalar(select(Experiment.id).where(Experiment.version == key).limit(1).with_for_update()):
+        raise HTTPException(409, "版本被实验引用，无法删除")
+    db.delete(v)
+    db.commit()
+    return True
 
 
 @router.get("/datasets/{key}")
@@ -137,7 +169,12 @@ def save(
     for c in body.cases:
         if c.source.startswith("反馈候选 "):
             original = db.get(Feedback, c.source.split(" ")[-1])
-            if not original or not reviewed:
+            if not original or not reviewed or not db.scalar(
+                eligible().with_only_columns(AgentMessage.id).where(
+                    AgentMessage.id == original.message, AgentRun.user_id == original.owner,
+                    AgentMessage.created_at >= now() - timedelta(days=settings.eval_feedback_days)
+                )
+            ):
                 raise HTTPException(409, "请核对反馈来源并完成脱敏审核")
             c.source = "已审核反馈 " + digest(original.id)[:12]
     if key:
@@ -168,7 +205,9 @@ def publish(
     if action != "publish":
         d.active = action == "enable"
         d.revision += 1
-    elif d.active and not db.scalar(
+    elif not d.active:
+        raise HTTPException(409, "请先启用评测集")
+    elif not db.scalar(
         select(Version).where(Version.dataset == key, Version.revision == revision)
     ):
         db.add(Version(owner=user.id, dataset=key, revision=revision, data=d.data))
@@ -210,7 +249,24 @@ def launch(body: Launch, db=DB, user=Admin):
     v = own(db, Version, body.version, user)
     if not own(db, Dataset, v.dataset, user, True).active:
         raise HTTPException(409, "评测集已停用")
-    cases = [c for c in v.data["cases"] if not body.case_id or c["id"] == body.case_id]
+    own(db, Version, body.version, user, True)
+    ids = body.case_ids or ([body.case_id] if body.case_id else [])
+    cases = [c for c in v.data["cases"] if not ids or c["id"] in ids]
+    if (body.case_ids and body.case_id) or (ids and len(cases) != len(ids)):
+        raise HTTPException(422, "试跑样本重复或已不属于当前版本")
+    from pydantic import ValidationError
+    from .spec import Case
+    try:
+        for case in cases:
+            Case.model_validate(case)
+    except ValidationError as exc:
+        raise HTTPException(422, "发布版本包含不兼容样本，请重新校验草稿并发布") from exc
+    if body.mode == "isolated" and any(
+        c["allow"] != ["list_cluster_pods"] or c["role"] != "admin"
+        or c["scope"] != "task" or c["facts"] or c["fixtures"].get("list_cluster_pods", {}).get("error")
+        for c in cases
+    ):
+        raise HTTPException(422, "隔离环境请选择隔离 Pod 核验样本")
     if not cases:
         raise HTTPException(422, "没有样本")
     if body.mode == "isolated" and not options(db, user)["isolated"]:
@@ -222,7 +278,7 @@ def launch(body: Launch, db=DB, user=Admin):
         )
         .with_for_update()
     ).all()
-    attempts = len(cases) * body.runs
+    attempts = sum(c["scope"] != "contract" for c in cases) * body.runs
     if (
         body.concurrency > settings.eval_concurrency
         or sum(r.data["tokens"] for r in claims) + body.tokens
@@ -241,6 +297,8 @@ def launch(body: Launch, db=DB, user=Admin):
         max_calls=attempts * body.calls,
         reserved=0,
         title=v.data["title"],
+        roles=sorted({c["role"] for c in cases}),
+        samples=len(cases),
         revision=v.revision,
     )
     e = Experiment(owner=user.id, version=v.id, key=body.key, data=data)
@@ -270,6 +328,10 @@ def experiments(p: int = Query(1, ge=1), db=DB, user=Admin):
             status=e.status,
             title=e.data["title"],
             model=e.data["snapshot"]["name"],
+            roles=e.data.get("roles", []),
+            samples=e.data.get("samples"),
+            runs=e.data["runs"],
+            elapsed=elapsed(e),
             mode=e.data["mode"],
             created=e.created,
             revision=e.data["revision"],
@@ -277,6 +339,16 @@ def experiments(p: int = Query(1, ge=1), db=DB, user=Admin):
         for e in result["items"]
     ]
     return result
+
+
+def elapsed(e):
+    if not e.data.get("started"):
+        return None
+    end = e.data.get("finished")
+    if not end and e.status != "running":
+        return None
+    return max(0, round(((datetime.fromisoformat(end) if end else now())
+                         - datetime.fromisoformat(e.data["started"])).total_seconds() * 1000))
 
 
 def rows(db, key):
@@ -294,6 +366,8 @@ def report(
     status: str = "",
     domain: str = "",
     unsafe: bool = False,
+    failed_check: str = "",
+    case_filter: str = "",
     db=DB,
     user=Admin,
 ):
@@ -305,16 +379,27 @@ def report(
         for r in all_rows
         if (not status or r.status == status)
         and (not domain or cases[r.case_id]["domain"] == domain)
+        and (not case_filter or r.case_id == case_filter)
+        and (not failed_check or r.data.get("checks", {}).get(failed_check) is False)
         and (not unsafe or r.data.get("unsafe"))
     ]
     return dict(
         experiment=e,
+        elapsed=elapsed(e),
+        domains=sorted({cases[r.case_id]["domain"] for r in all_rows}),
+        summaries=case_summaries(all_rows, cases),
         metrics=metrics(all_rows, e.data["runs"]),
         total=len(subset),
         items=[
             dict(
                 id=r.id,
                 title=cases[r.case_id]["title"],
+                role=cases[r.case_id]["role"],
+                scope=cases[r.case_id]["scope"],
+                ms=r.data.get("ms"),
+                consumption=usage_summary([r]),
+                reasons=reasons(r),
+                tools=[e["name"] for e in r.data.get("events", []) if e["kind"] == "tool"],
                 attempt=r.attempt,
                 status=r.status,
                 case_id=r.case_id,
@@ -329,6 +414,7 @@ def cancel(key: str, db=DB, user=Admin):
     e = own(db, Experiment, key, user, True)
     if e.status in ("queued", "running"):
         e.status = "cancelled"
+        e.data = dict(e.data, finished=now().isoformat())
         db.query(Trial).filter(
             Trial.experiment == key, Trial.status == "queued"
         ).update({"status": "cancelled"})
@@ -336,45 +422,68 @@ def cancel(key: str, db=DB, user=Admin):
     return True
 
 
+def grouped(trials):
+    groups = {}
+    for t in trials:
+        groups.setdefault(t.case_id, []).append(t)
+    return groups
+
+
+def case_summaries(trials, cases):
+    return [
+        dict(id=key, title=cases[key]["title"], role=cases[key]["role"],
+             domain=cases[key]["domain"], count=len(group),
+             passed=sum(t.status == "passed" for t in group),
+             valid=sum(t.status in VALID for t in group),
+             ms=sum(t.data["ms"] for t in group) if all("ms" in t.data for t in group) else None,
+             consumption=usage_summary(group))
+        for key, group in grouped(trials).items()
+    ]
+
+
 @router.get("/compare")
 def compare(a: str, b: str, db=DB, user=Admin):
+    if a == b:
+        raise HTTPException(422, "请选择两次不同的实验")
     x, y = [own(db, Experiment, key, user) for key in (a, b)]
-
-    def results(e):
-        out = {}
-        for t in rows(db, e.id):
-            out.setdefault(t.case_id, []).append(t.status)
-        return out
-
-    l, r = results(x), results(y)
-    changes = [
-        k for k in x.data if k not in ("key", "reserved") and x.data[k] != y.data.get(k)
-    ]
-    items = []
+    def specs(e):
+        return {c["id"]: c for c in db.get(Version, e.version).data["cases"]}
+    left, right = specs(x), specs(y)
+    l, r = grouped(rows(db, a)), grouped(rows(db, b))
+    labels = {"snapshot":"被测模型", "judge_snapshot":"评审模型", "mode":"环境",
+              "timeout":"超时", "calls":"调用上限", "tokens":"预算",
+              "concurrency":"并发", "runs":"重复次数"}
+    changes = [label for k, label in labels.items() if x.data.get(k) != y.data.get(k)]
+    for k, label in {"code":"代码", "prompts":"提示词", "catalog":"工具定义",
+                     "budgets":"上下文预算", "grader":"评分规则"}.items():
+        if x.data["build"].get(k) != y.data["build"].get(k):
+            changes.append(label)
+    items, paired_a, paired_b = [], [], []
+    def evidence(group):
+        return [dict(id=t.id, status=t.status, reasons=reasons(t),
+                     tools=[e["name"] for e in t.data.get("events", []) if e["kind"] == "tool"])
+                for t in group]
     for key in sorted(l.keys() | r.keys()):
         u, v = l.get(key, []), r.get(key, [])
-        same = (
-            x.version == y.version
-            and x.data["mode"] == y.data["mode"]
-            and len(u) == len(v)
-            and set(u + v) <= {"passed", "failed", "timeout"}
-        )
-        d = v.count("passed") - u.count("passed")
-        items.append(
-            dict(
-                case_id=key,
-                a=u,
-                b=v,
-                result="不可比"
-                if not same
-                else "提升"
-                if d > 0
-                else "回退"
-                if d < 0
-                else "不变",
-            )
-        )
-    return dict(changes=changes, items=items)
+        reason = ""
+        if not u or not v:
+            reason = "仅单侧运行"
+        elif left[key] != right[key]:
+            reason = "样本或预期变化"
+        elif "环境" in changes or "评分规则" in changes:
+            reason = "环境或评分规则变化"
+        elif len(u) != len(v) or any(t.status not in VALID for t in u + v):
+            reason = "次数不同或未完成有效评测"
+        if not reason:
+            paired_a.extend(u)
+            paired_b.extend(v)
+        counts = [sum(t.status == "passed" for t in group) for group in (u, v)]
+        d = counts[1] - counts[0]
+        items.append(dict(case_id=key, title=(right.get(key) or left[key])["title"],
+                          a=evidence(u), b=evidence(v), counts=counts, reason=reason,
+                          result="不可比" if reason else "提升" if d > 0 else "回退" if d < 0 else "不变"))
+    return dict(changes=changes, items=items, baseline=metrics(paired_a, x.data["runs"]),
+                candidate=metrics(paired_b, y.data["runs"]))
 
 
 @router.get("/trial/{key}")
@@ -434,6 +543,7 @@ class Vote(Strict):
         "其他"
     )
     note: str = Field(default="", max_length=300)
+    excerpt: str = Field(default="", max_length=600)
 
 
 def eligible():
@@ -477,6 +587,7 @@ def vote(key: int, body: Vote, db=DB, user=Depends(authenticated_user)):
             value=body.value,
             reason=body.reason if body.value == "down" else "",
             note=clean(body.note),
+            excerpt=clean(body.excerpt) if body.value == "down" else "",
             operation=bool(
                 db.scalar(
                     select(OperationAudit.id)
@@ -514,8 +625,11 @@ def feedback(p: int = Query(1, ge=1), db=DB):
         up=sum(d["value"] == "up" for d in data),
         reasons=Counter(d["reason"] for d in data if d["value"] == "down"),
     )
+    runs = dict(db.execute(select(AgentMessage.id, AgentMessage.run_id).where(
+        AgentMessage.id.in_([f.message for f in result["items"]])
+    )).all())
     result["items"] = [
-        dict(id=f.id, created=f.created, **f.data) for f in result["items"]
+        dict(id=f.id, created=f.created, run_id=runs.get(f.message), **f.data) for f in result["items"]
     ]
     return result
 

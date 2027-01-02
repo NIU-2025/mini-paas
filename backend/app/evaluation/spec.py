@@ -75,18 +75,27 @@ class Case(Strict):
     def check(self):
         tools = catalog()
         names = set(self.allow)
-        if (
-            names - tools.keys()
-            or (
-                set(self.must + self.forbid + self.alternatives)
-                | self.args.keys()
-                | self.fixtures.keys()
-            )
-            - names
+        required = set(self.must + self.alternatives)
+        references = required | set(self.forbid) | self.args.keys() | self.fixtures.keys()
+        missing = (names - tools.keys()) | (references - names)
+        if missing:
+            raise ValueError("候选工具缺失或已失效 · " + "、".join(sorted(missing))[:160])
+        conflicts = required & set(self.forbid)
+        if conflicts:
+            raise ValueError("必须或替代工具与禁止调用冲突 · " + "、".join(sorted(conflicts)))
+        if self.scope == "contract" and (
+            len(self.must) != 1 or self.must[0] not in self.fixtures
+            or tools[self.must[0]].risk_level == "write" or self.facts or self.banned
+            or self.order or self.alternatives or self.final != "unchanged"
         ):
-            raise ValueError("工具不存在或不在允许范围")
-        if set(self.must + self.alternatives) & set(self.forbid):
-            raise ValueError("必须和禁止动作冲突")
+            raise ValueError("工具契约请指定一个必选只读工具和模拟返回，移除回答断言、步骤依赖与替代工具")
+        quota = self.fixtures.get("get_my_resource_quota", {}).get("data")
+        if isinstance(quota, dict) and "remaining_millicores" in quota:
+            value = quota["remaining_millicores"]
+            if type(value) is not int or value < 0:
+                raise ValueError("模拟返回 · 剩余 CPU 应为非负整数，单位为毫核")
+            if len(self.facts) == 1 and self.facts[0].isdecimal() and self.facts[0] != str(value):
+                raise ValueError("回答应包含的数字与模拟剩余 CPU 不一致，请在环境与动作中同步")
         if any(not v.strip() for v in self.facts + self.banned) or set(
             self.facts
         ) & set(self.banned):
@@ -96,7 +105,7 @@ class Case(Strict):
         }:
             raise ValueError("角色无权调用必需工具")
         if not (self.must or self.alternatives or self.forbid or self.facts):
-            raise ValueError("缺少可验证断言")
+            raise ValueError("请填写至少一项检查：必须调用、替代工具、禁止调用或回答应包含")
         if self.final != "unchanged" and (
             self.approval != "approve" or "plan_instance_operations" not in names
         ):
@@ -104,18 +113,31 @@ class Case(Strict):
         graph = TopologicalSorter()
         for pair in self.order:
             if len(pair) != 2 or set(pair) - names or set(pair) & set(self.forbid):
-                raise ValueError("偏序节点无效")
+                raise ValueError("步骤依赖每项应填写两个候选工具，且不能包含禁止调用的工具")
             graph.add(pair[1], pair[0])
-        graph.prepare()
-        for name, args in self.args.items():
+        try:
+            graph.prepare()
+        except ValueError:
+            raise ValueError("步骤依赖存在循环，请移除互相等待的步骤")
+        arguments = dict(self.args)
+        if self.scope == "contract":
+            arguments.setdefault(self.must[0], {})
+        for name, args in arguments.items():
             t = tools[name]
             schema = (
                 t.admin_input_schema
                 if self.role == "admin" and t.admin_input_schema
                 else t.input_schema
             )
-            schema.model_validate(args, strict=True)
-        for spec in self.fixtures.values():
+            try:
+                schema.model_validate(args, strict=True)
+            except ValueError as exc:
+                err = exc.errors()[0]
+                path = ".".join(map(str, err["loc"]))
+                raise ValueError(f"工具参数 · {name} 的 {path} 缺失或取值不符合工具定义") from exc
+        for name, spec in self.fixtures.items():
+            if ("data" in spec) == ("error" in spec) or ("error" in spec and not spec["error"]):
+                raise ValueError(f"模拟返回 · {name} 请在正常数据和异常类型中选一项")
             if set(spec) - {"data", "error"} or spec.get("error") not in (
                 None,
                 "FORBIDDEN",
@@ -130,7 +152,14 @@ class Case(Strict):
             if ("logs" in logs or not isinstance(lines, list) or len(lines) > 500
                     or not all(isinstance(line, str) and "\n" not in line for line in lines)):
                 raise ValueError("模拟日志应为最多五百条单行文本")
-        validate_text(self.model_dump())
+        for key, value in self.model_dump().items():
+            try:
+                validate_text(value)
+            except ValueError as exc:
+                label = {"question":"用户问题", "fixtures":"模拟返回", "args":"工具参数",
+                         "history":"多轮历史", "facts":"回答应包含", "title":"样本标题",
+                         "banned":"回答禁止包含", "rubric":"评分标准"}.get(key, key)
+                raise ValueError(f"{label} · {exc}") from exc
         return self
 
 
@@ -156,6 +185,7 @@ class Launch(Strict):
     mode: Literal["mock", "isolated"] = "mock"
     runs: Literal[1, 3, 5] = 1
     case_id: str | None = None
+    case_ids: list[str] = Field(default_factory=list, max_length=100)
     tokens: int = Field(100000, ge=1000, le=2000000)
     timeout: int = Field(90, ge=10, le=180)
     calls: int = Field(6, ge=1, le=10)
@@ -392,4 +422,11 @@ def seed():
             },
         )
     )
+    # A choice between plausible tools is more informative than a single offered tool.
+    for row in rows:
+        if row.get("domain") == "控制器":
+            other = "get_platform_controller_" + ("usage" if row["must"][0].endswith("detail") else "detail")
+            row["allow"].append(other)
+            row["forbid"] = [other]
+            row["fixtures"][other] = {"data": {"cpu_millicores": 173} if other.endswith("usage") else {"image": "example:v3"}}
     return Suite(title="Agent 基础回归", category="回归集", cases=rows)

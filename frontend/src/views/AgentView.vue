@@ -486,7 +486,7 @@ onUnmounted(() => {
                 <div v-for="notice in message.result_summary.notices" :key="notice">{{ notice }}</div>
               </div>
               <div v-else-if="message.role === 'assistant' && message.message_status === 'partial'" class="result-summary">本条回复不完整</div>
-              <AnswerFeedback v-if="message.can_feedback" :key="message.id" :message="message" />
+              <AnswerFeedback v-if="message.can_feedback" :key="message.id" :message="message" :question="messages[index-1]?.role==='user'?messages[index-1].content:''" />
               <div v-if="message.sources?.length" class="sources">
                 <el-button v-for="s in message.sources" :key="s.source_id" text type="primary" @click="source = s">
                   [{{ s.source_id }}] {{ s.title }} · V{{ s.version_number }} · {{ locator(s.source_locator) }}
