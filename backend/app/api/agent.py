@@ -126,11 +126,16 @@ def list_messages(conversation_id: str, before_sequence: int | None = Query(None
     allowed = set(db.execute(visible(user).join(KnowledgeVersion,
         KnowledgeVersion.document_id == KnowledgeDocument.id).where(KnowledgeVersion.id.in_(ids))
         .with_only_columns(KnowledgeDocument.id, KnowledgeVersion.id)).all()) if ids else set()
+    from app.evaluation.tables import Feedback
+    from app.evaluation.api import eligible
+    qualified = set(db.scalars(eligible().with_only_columns(AgentMessage.id).where(AgentMessage.id.in_(refs.keys()))))
+    feedback = {r.message:r.data for r in db.scalars(select(Feedback).where(Feedback.message.in_(qualified), Feedback.owner==user.id))}
     def authorized(item):
         return all((s['doc_id'], s['version_id']) in allowed for s in refs[item.id])
     return [{'id': item.id, 'sequence_no': item.sequence_no, 'role': item.role, 'message_type': item.message_type,
              'content': item.content if authorized(item) else '关联知识已删除或访问权限发生变化。',
              'sources': refs[item.id] if authorized(item) else [],
+             'can_feedback':item.id in qualified and authorized(item), 'feedback':feedback.get(item.id),
              'result_summary': (item.message_metadata or {}).get('result_summary') if authorized(item) else None,
              'message_status': item.message_status, 'created_at': _utc_time(item.created_at)}
             for item in reversed(messages)]

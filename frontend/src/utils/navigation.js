@@ -16,6 +16,7 @@ const administration = { title: '平台管理', items: [
   { to: '/admin/images', label: '镜像管理', icon: 'images' },
   { to: '/admin/agent', label: '助手监控', icon: 'agent' },
   { to: '/admin/logs', label: '日志中心', icon: 'agent' },
+  { to: '/admin/evaluation', label: 'Agent 评测', icon: 'agent' },
   { to: '/admin/tools', label: '工具管理', icon: 'agent' },
 ] }
 const personalMonitoring = { to: '/agent/monitoring', label: '助手监控', icon: 'agent' }

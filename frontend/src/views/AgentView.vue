@@ -1,4 +1,5 @@
 <script setup>
+import AnswerFeedback from '../components/AnswerFeedback.vue'
 import { useRoute as useDiagnosisRoute } from 'vue-router'
 const diagnosisTarget=useDiagnosisRoute().query.diagnose
 function takeTarget(){
@@ -275,6 +276,11 @@ async function send(retry = false, target = null) {
       if (event === 'existing_run') { existingRun = true; runId.value = data.run_id; stage.value = `任务状态：${data.status}` }
     }, lifetime.signal)
     if (lifetime.signal.aborted) return
+    if (answer.result_summary?.status==='succeeded' && current.value?.id===id) {
+      const list=await agent.listMessages(id).catch(()=>[])
+      const last=list.at(-1)
+      if(last?.can_feedback && last.content===answer.content && last.created_at===answer.created_at) Object.assign(answer,last)
+    }
     if (existingRun) await checkRun()
     else if (!terminalEvent) stage.value = '连接中断，结果待核验，请查询任务状态。'
     await refresh()
@@ -471,7 +477,7 @@ onUnmounted(() => {
           </div>
           <div ref="messageStack" class="message-stack">
             <article v-for="(message, index) in messages" :key="messageKey(message, index)"
-                     v-memo="[message.role, message.content, message.sources, message.created_at, message.result_summary, message.message_status]" class="message" :class="message.role">
+                     v-memo="[message.role, message.content, message.sources, message.created_at, message.result_summary, message.message_status, message.can_feedback]" class="message" :class="message.role">
               <strong>{{ message.role === 'user' ? '我' : 'AI 助手' }}</strong>
               <div class="message-content" v-html="html(message.content)"></div>
               <div v-if="message.role === 'assistant' && message.result_summary" class="result-summary" role="status">
@@ -480,6 +486,7 @@ onUnmounted(() => {
                 <div v-for="notice in message.result_summary.notices" :key="notice">{{ notice }}</div>
               </div>
               <div v-else-if="message.role === 'assistant' && message.message_status === 'partial'" class="result-summary">本条回复不完整</div>
+              <AnswerFeedback v-if="message.can_feedback" :key="message.id" :message="message" />
               <div v-if="message.sources?.length" class="sources">
                 <el-button v-for="s in message.sources" :key="s.source_id" text type="primary" @click="source = s">
                   [{{ s.source_id }}] {{ s.title }} · V{{ s.version_number }} · {{ locator(s.source_locator) }}

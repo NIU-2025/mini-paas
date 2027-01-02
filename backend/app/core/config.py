@@ -5,6 +5,16 @@ from sqlalchemy import URL
 
 
 class Settings(BaseSettings):
+    eval_concurrency: int = Field(1, ge=1, le=3)
+    eval_daily_tokens: int = Field(2000000, ge=1000, le=100000000)
+    eval_daily_calls: int = Field(1000, ge=1, le=10000)
+    eval_namespace_uid: str = ""
+    eval_cluster_ca_sha256: str = ""
+    eval_cni_verified: bool = False
+    eval_build_sha: str = "unknown"
+    eval_build_dirty: bool | None = None
+    eval_feedback_days: int = Field(90, ge=1, le=365)
+
     system_logs_enabled: bool = True
     system_log_min_level: Literal['DEBUG','INFO','WARNING','ERROR','CRITICAL'] = 'INFO'
     system_log_batch_size: int = Field(50, ge=1, le=500)
