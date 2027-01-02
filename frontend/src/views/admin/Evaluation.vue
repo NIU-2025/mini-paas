@@ -1,6 +1,7 @@
 <script setup>
 import {ref,computed,onMounted,onUnmounted} from 'vue'
-import {ElMessage,ElMessageBox} from 'element-plus'
+import {ElMessage} from 'element-plus'
+import EvaluationLaunch from './EvaluationLaunch.vue'
 import api from '../../api/client.js'
 import {evaluationError} from '../../utils/evaluation-errors.js'
 const newId=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('')
@@ -8,7 +9,19 @@ const root='/admin/evaluation/',tab=ref('实验总览'),options=ref({models:[],t
 const suite=ref(),selected=ref(0),revision=ref(),versions=ref([]),key=ref(''),version=ref(''),candidate=ref(null)
 const current=computed(()=>suite.value?.cases[selected.value])
 const report=ref(),step=ref(),stepId=ref(),filter=ref(''),safety=ref(false),feed=ref(),pair=ref([]),comparison=ref(),history=ref()
-const form=ref({mode:'mock',runs:1,model:'',judge:null,calls:6,tokens:500000,timeout:90,concurrency:1,case_id:null})
+const launcher=ref(null)
+async function created(id){
+ launcher.value=null
+ suite.value=null
+ tab.value='实验总览'
+ page.value=1
+ ElMessage.success('评测已提交，可在实验总览查看进度')
+ await inspect(id)
+}
+async function fromSeed(){
+ launcher.value=null
+ newSuite(await request('seed'))
+}
 const status={passed:'通过',failed:'未通过',queued:'排队中',running:'执行中',cancelled:'已取消',blocked:'阻断',partial:'部分完成',completed:'已完成',error:'执行异常',timeout:'超时',active:'使用中',clean:'已清理',creating:'创建中',deleting:'删除中',retry:'待重试'}
 const tabs=['实验总览','评测集','实验比较','用户反馈']
 const model=computed(()=>report.value?.metrics)
@@ -21,6 +34,10 @@ async function request(url,data,operation=''){
  try{return (await (data===undefined?api.get(root+url):api.post(root+url,data))).data}
  catch(e){
    const {index,text}=evaluationError(e)
+   if(operation==='导出当前样本' && index===0){
+    if(![401,403].includes(e.response?.status))ElMessage.error('导出失败，'+text.replace('第 1 条样本','第 '+(selected.value+1)+' 条样本'))
+    return null
+   }
    if(operation && operation!=='导入' && suite.value?.cases[index]) pick(index)
    if(![401,403].includes(e.response?.status)) ElMessage.error(operation ? operation+'失败，'+text : text)
    if(operation)return null
@@ -49,15 +66,16 @@ async function save(copy=false){
  if(!r)return
  await edit(r.id);ElMessage.success('草稿已保存')
 }
-async function action(a){await request('datasets/'+key.value+'/'+a+'?revision='+revision.value,{});await edit(key.value)}
-async function exportData(){
+async function action(a){await request('datasets/'+key.value+'/'+a+'?revision='+revision.value,{});await edit(key.value);if(a==='publish')ElMessage.success('版本已发布，可点击启动评测')}
+async function exportData(single){
  try{sync()}catch{return ElMessage.error('请检查高级参数格式')}
- const data=await request('validate',suite.value,'导出')
+ const payload=single?{...suite.value,cases:[current.value]}:suite.value
+ const data=await request('validate',payload,single?'导出当前样本':'导出')
  if(!data)return
  const blob=new Blob([JSON.stringify(data)],{type:'application/json'})
  if(blob.size>700000)return ElMessage.error('文件超过 700 KB，请拆分评测集后导出')
  const a=document.createElement('a')
- a.href=URL.createObjectURL(blob);a.download='cases.json';a.click();URL.revokeObjectURL(a.href)
+ a.href=URL.createObjectURL(blob);a.download=single?'sample-'+current.value.id+'.json':'cases.json';a.click();URL.revokeObjectURL(a.href)
 }
 async function importData(e){
  const file=e.target.files[0]
@@ -71,13 +89,7 @@ async function importData(e){
  const r=await request('validate',data,'导入')
  if(r)newSuite(r)
 }
-async function loadVersion(){history.value=await request('versions/'+version.value);form.value.case_id=null}
-async function launch(){
- await ElMessageBox.confirm('模拟也会实际调用个人模型，最多 '+attempts.value*form.value.calls+' 次。确认发起？','确认实验')
- const id=await request('experiments',{...form.value,version:version.value,key:newId()})
- suite.value=null;tab.value='实验总览';await inspect(id)
-}
-const attempts=computed(()=>(form.value.case_id?1:history.value?.cases.length||0)*form.value.runs)
+async function loadVersion(){history.value=await request('versions/'+version.value)}
 const rp=ref(1)
 async function inspect(id){rp.value=1;filter.value='';safety.value=false;await loadReport(id)}
 async function loadReport(id=report.value.experiment.id){
@@ -98,14 +110,18 @@ onUnmounted(()=>clearInterval(timer))
 </script>
 <template>
 <section class="evaluation">
-<h1>Agent 评测</h1>
+<header><h1>Agent 评测</h1>
+<el-button v-if="!suite" type="primary" :disabled="!!loading" @click="launcher=''">新建评测</el-button>
+<el-button v-else @click="go('评测集')">返回评测集</el-button></header>
+<EvaluationLaunch v-if="launcher!==null" :initial-id="launcher" :options="options" @close="launcher=null" @created="created" @edit="id=>{launcher=null;edit(id)}" @create="fromSeed"/>
 <nav><el-button v-for="t in tabs" :key="t" :type="tab===t?'primary':'default'" @click="go(t)">{{t}}</el-button><span v-if="loading">加载中…</span></nav>
 <el-card v-if="suite">
 <div class="row"><el-input v-model="suite.title" placeholder="评测集名称"/><el-select v-model="suite.category"><el-option v-for="v in ['工作集','回归集','隐藏保留集']" :key="v" :value="v"/></el-select>
-<el-button @click="save()">保存草稿</el-button><el-button @click="save(true)">另存副本</el-button><el-button @click="exportData">导出</el-button>
-<el-button v-if="key" type="primary" @click="action('publish')">发布已保存的第 {{revision}} 版</el-button></div>
+<el-button @click="save()">保存草稿</el-button><el-button @click="save(true)">另存副本</el-button><el-button :disabled="!!loading" @click="exportData(false)">导出整个评测集（{{suite.cases.length}} 条）</el-button>
+<el-button v-if="key" type="primary" @click="action('publish')">发布已保存的第 {{revision}} 版</el-button><el-button v-if="versions.length" type="primary" plain @click="launcher=key">启动评测</el-button></div>
 <el-checkbox v-if="candidate" v-model="reviewed">已审核来源授权、脱敏、输入和断言，未复制原始日志</el-checkbox>
 <div class="row"><el-select filterable :model-value="selected" @change="i=>{sync();pick(i)}"><el-option v-for="(c,i) in suite.cases" :key="c.id" :value="i" :label="(i+1)+' · '+c.title"/></el-select>
+<el-button :disabled="!!loading" @click="exportData(true)">导出当前样本</el-button>
 <el-button @click="sync();suite.cases.push(blank());pick(suite.cases.length-1)">新增样本</el-button>
 <el-button :disabled="suite.cases.length===1" @click="suite.cases.splice(selected,1);pick(0)">移除样本</el-button></div>
 <el-form v-if="current" label-position="top" class="grid">
@@ -129,20 +145,10 @@ onUnmounted(()=>clearInterval(timer))
 <div class="row">
 <el-button v-if="current.must.length>1" @click="sync();current.order=current.must.slice(1).map((n,i)=>[current.must[i],n]);pick(selected)">按必须调用的选择顺序设置依赖</el-button></div>
 <el-collapse><el-collapse-item title="高级参数、模拟返回和步骤依赖"><el-input type="textarea" :rows="10" v-model="advanced"/></el-collapse-item></el-collapse>
-<h3>发布历史与实验</h3>
+<h3>发布历史</h3>
 <el-select v-model="version" placeholder="选择已发布的版本" @change="loadVersion"><el-option v-for="v in versions" :key="v.id" :label="'第 '+v.revision+' 版 · '+v.created" :value="v.id"/></el-select>
 <template v-if="history">
 <p>与当前草稿不同的已发布样本 {{history.cases.filter(c=>!suite.cases.some(d=>JSON.stringify(c)===JSON.stringify(d))).map(c=>c.title).join('、')||'无'}}</p>
-<div class="grid">
-<label>试跑范围<el-select v-model="form.case_id" clearable :value-on-clear="null" placeholder="全部样本"><el-option v-for="c in history.cases" :key="c.id" :label="c.title" :value="c.id"/></el-select></label>
-<label>被测模型<el-select v-model="form.model" placeholder="请先配置个人模型"><el-option v-for="m in options.models" :key="m.id" :label="m.name+' v'+m.version" :value="m.id"/></el-select></label>
-<label>模型评审（同模型可能有偏差）<el-select v-model="form.judge" clearable :value-on-clear="null" placeholder="仅确定性评分"><el-option v-for="m in options.models" :key="m.id" :label="m.name" :value="m.id"/></el-select></label>
-<label>环境<el-select v-model="form.mode"><el-option value="mock" label="模拟"/><el-option value="isolated" :disabled="!options.isolated" :label="options.isolated?'隔离 Pod 查询，执行前复验':'隔离身份或网络未验证'"/></el-select></label>
-<label>重复次数 <el-radio-group v-model="form.runs"><el-radio v-for="n in [1,3,5]" :key="n" :value="n">{{n}}</el-radio></el-radio-group></label>
-<label v-for="(v,k) in {calls:'每次调用上限',tokens:'实验内部 Token 上限',timeout:'试次秒数',concurrency:'并发'}" :key="k">{{v}} <el-input-number v-model="form[k]" :min="1" :max="k==='concurrency'?options.concurrency:undefined"/></label>
-</div>
-<p>预计 {{attempts}} 个独立试次，最多 {{attempts*form.calls}} 次模型请求。仅使用本人模型，模拟审批不触发正式操作。每日上限 {{options.daily}} Token。</p>
-<el-button type="primary" :disabled="!form.model||!!loading" @click="launch">发起实验</el-button>
 </template></el-card>
 <el-card v-else-if="report">
 <h2>{{report.experiment.data.title}} · {{status[report.experiment.status]}}</h2>
@@ -161,7 +167,7 @@ onUnmounted(()=>clearInterval(timer))
 <template v-if="tab==='用户反馈'&&feed"><p>反馈覆盖 {{feed.total}} / {{feed.eligible}} · 有帮助 {{feed.up}} / {{feed.total}} · 主动反馈不代表整体满意率</p><span v-for="(v,k) in feed.reasons" :key="k">{{k}} {{v}}　</span></template>
 <div class="row" v-for="r in items" :key="r.id">
 <template v-if="tab==='用户反馈'">{{r.operation?'操作':'查询'}} · {{r.value==='up'?'有帮助':r.reason}} · {{r.note}}<el-button @click="propose(r)">审核为候选</el-button></template>
-<template v-else-if="tab==='评测集'"><el-button link type="primary" @click="edit(r.id)">{{r.title}}</el-button>{{r.count}} 个样本 · 第 {{r.revision}} 版<el-button @click="key=r.id;revision=r.revision;action(r.active?'disable':'enable')">{{r.active?'停用':'启用'}}</el-button></template>
+<template v-else-if="tab==='评测集'"><el-button link type="primary" @click="edit(r.id)">{{r.title}}</el-button>{{r.count}} 个样本 · 第 {{r.revision}} 版<el-button type="primary" plain :disabled="!r.active" @click="launcher=r.id">启动评测</el-button><el-button @click="key=r.id;revision=r.revision;action(r.active?'disable':'enable')">{{r.active?'停用':'启用'}}</el-button></template>
 <template v-else><el-checkbox v-if="tab==='实验比较'" :model-value="pair.includes(r.id)" @change="v=>pair=v?[...pair,r.id].slice(-2):pair.filter(x=>x!==r.id)"/><el-button link type="primary" @click="inspect(r.id)">{{r.title}} · 第 {{r.revision}} 版</el-button>{{r.model}} · {{r.mode==='mock'?'模拟':'隔离'}} · {{status[r.status]}} · {{r.created}}</template>
 </div>
 <el-empty v-if="!total&&!loading" description="暂无记录"/>
@@ -184,5 +190,6 @@ onUnmounted(()=>clearInterval(timer))
 </section>
 </template>
 <style scoped>
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .evaluation{max-width:1150px;margin:auto;overflow-wrap:anywhere}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:14px;margin:18px 0}.row,nav{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 0}.row{border-bottom:1px solid var(--el-border-color-lighter)}.row .el-select,.row .el-input{max-width:300px}.row :deep(.el-button){height:auto;white-space:normal;text-align:left;margin:0}.el-card{border-radius:16px}label{line-height:2}h1{font-size:28px}
 </style>
