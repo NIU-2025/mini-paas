@@ -286,6 +286,10 @@ def node_disks():
 def cluster_pods(limit):
     core, _ = clients()
     pods, truncated = kube.list_pods(core, limit)
+    return pod_report(pods,truncated)
+
+
+def pod_report(pods,truncated):
     rows = [{'name': p.metadata.name, 'namespace': p.metadata.namespace, 'phase': p.status.phase,
              'node_name': p.spec.node_name} for p in pods]
     return result('cluster', 'pods', {'items': rows, 'truncated': truncated})

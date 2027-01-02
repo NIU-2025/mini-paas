@@ -1,0 +1,137 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mini-paas-eval
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: agent-eval-worker, namespace: niu-service}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: trial-pods, namespace: mini-paas-eval}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["resourcequotas", "limitranges"]
+    verbs: ["get"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: trial-pods, namespace: mini-paas-eval}
+subjects:
+  - {kind: ServiceAccount, name: agent-eval-worker, namespace: niu-service}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: trial-pods}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: mini-paas-eval-identity}
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: ["mini-paas-eval"]
+    verbs: ["get"]
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["selfsubjectreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: mini-paas-eval-identity}
+subjects:
+  - {kind: ServiceAccount, name: agent-eval-worker, namespace: niu-service}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: mini-paas-eval-identity}
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata: {name: eval-cap, namespace: mini-paas-eval}
+spec:
+  hard: {pods: "3", requests.cpu: 300m, requests.memory: 384Mi, limits.cpu: 600m, limits.memory: 768Mi, persistentvolumeclaims: "0", count/jobs.batch: "0"}
+---
+apiVersion: v1
+kind: LimitRange
+metadata: {name: eval-limit, namespace: mini-paas-eval}
+spec:
+  limits:
+    - type: Container
+      max: {cpu: 200m, memory: 256Mi}
+      default: {cpu: 50m, memory: 32Mi}
+      defaultRequest: {cpu: 10m, memory: 8Mi}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: deny-all, namespace: mini-paas-eval}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: agent-eval-worker, namespace: niu-service}
+spec:
+  schedule: "* * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 60
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 420
+      template:
+        spec:
+          serviceAccountName: agent-eval-worker
+          restartPolicy: Never
+          imagePullSecrets: [{name: registry-credentials}]
+          containers:
+            - name: worker
+              image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.3.9
+              command: ["python","-m","app.evaluation.worker","worker"]
+              envFrom:
+                - configMapRef: {name: backend-config}
+                - secretRef: {name: backend-db-secret}
+                - secretRef: {name: model-service-master-key}
+              env:
+                - name: MODEL_SERVICE_PROXY_URL
+                  valueFrom:
+                    secretKeyRef: {name: knowledge-secret, key: MODEL_SERVICE_PROXY_URL, optional: true}
+              resources:
+                requests: {cpu: 100m, memory: 256Mi}
+                limits: {cpu: "1", memory: 1Gi}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: agent-eval-cleanup, namespace: niu-service}
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 60
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 420
+      template:
+        spec:
+          serviceAccountName: agent-eval-worker
+          restartPolicy: Never
+          imagePullSecrets: [{name: registry-credentials}]
+          containers:
+            - name: cleanup
+              image: DESKTOP-12UBIUV:5000/mini-paas/mini-paas-backend:v0.3.9
+              command: ["python","-m","app.evaluation.worker","cleanup"]
+              envFrom:
+                - configMapRef: {name: backend-config}
+                - secretRef: {name: backend-db-secret}
+              resources:
+                requests: {cpu: 100m, memory: 256Mi}
+                limits: {cpu: "1", memory: 1Gi}
+
