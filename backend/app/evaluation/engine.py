@@ -191,6 +191,11 @@ async def execute(ctx, c, config, invoke, isolated=None):
                 elif spec:
                     error = spec.get("error")
                     data = spec.get("data") if not error else None
+                    if n == "get_instance_logs" and isinstance(data, dict) and "log_lines" in data:
+                        data = data.copy()
+                        lines = data.pop("log_lines")
+                        data["logs"] = "\n".join(lines[-obj.tail_lines:])
+                        data["truncated"] = bool(data.get("truncated") or len(lines) > obj.tail_lines)
                 elif n == "list_my_instances":
                     data = [dict(id=1, name="alpha")]
                 elif n == "get_instance_detail":

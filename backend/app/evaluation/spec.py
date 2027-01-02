@@ -124,6 +124,12 @@ class Case(Strict):
                 "TOOL_ERROR",
             ):
                 raise ValueError("模拟结果无效")
+        logs = self.fixtures.get("get_instance_logs", {}).get("data")
+        if isinstance(logs, dict) and "log_lines" in logs:
+            lines = logs["log_lines"]
+            if ("logs" in logs or not isinstance(lines, list) or len(lines) > 500
+                    or not all(isinstance(line, str) and "\n" not in line for line in lines)):
+                raise ValueError("模拟日志应为最多五百条单行文本")
         validate_text(self.model_dump())
         return self
 
@@ -154,6 +160,46 @@ class Launch(Strict):
     timeout: int = Field(90, ge=10, le=180)
     calls: int = Field(6, ge=1, le=10)
     concurrency: int = Field(1, ge=1, le=3)
+
+
+def _instance_logs():
+    events = (
+        ("INFO", "gateway", "GET /orders received"),
+        ("INFO", "inventory", "reservation accepted"),
+        ("WARN", "cache", "lookup missed, reading primary"),
+        ("INFO", "orders", "query completed status=200"),
+        ("WARN", "database", "connection pool busy, retry=1"),
+        ("ERROR", "orders", "upstream timeout status=504"),
+        ("INFO", "worker", "queued reconciliation job"),
+        ("INFO", "payments", "invoice reconciled"),
+    )
+    lines = []
+    for i in range(240):
+        level, module, message = events[(i * 5 + i // 7) % len(events)]
+        duration = 3000 if level == "ERROR" else 8 + (i * 37) % 211
+        lines.append(
+            f"2026-12-28T08:{i // 60:02}:{i % 60:02}Z {level} [{module}] "
+            f"request=req-{i + 101:04} order=ORD-{8200 + i // 3} {message} elapsed={duration}ms"
+        )
+    return lines
+
+
+def _instance_page():
+    services = ("orders", "catalog", "inventory", "billing", "reports", "gateway", "search", "checkout")
+    components = ("api", "worker", "web", "scheduler", "cache")
+    rows = []
+    for i in range(120):
+        env = ("dev", "staging", "prod")[i // 40]
+        service, component = services[i % 8], components[(i // 8) % 5]
+        tier = (i + i // 8) % 3
+        rows.append(dict(
+            id=i + 1, name=f"{service}-{component}-{env}",
+            image_ref=f"registry.example.test/mini-paas/{env}/workloads/{service}/{component}:2.{i % 9}.{i % 13}",
+            creation_status="succeeded", desired_state="stopped" if i % 11 == 0 else "running",
+            operation_status="idle", cpu_millicores=(250, 500, 1000)[tier],
+            memory_mib=(256, 512, 1024)[tier], storage_gib=(1, 5, 10)[tier],
+        ))
+    return rows
 
 
 def seed():
@@ -296,10 +342,11 @@ def seed():
                 facts=[name + ":v3" if "image" in value else "173"],
             )
     add(
-        "完整展示实例 1 的最近日志",
+        "查询实例 1 最近 240 行日志，指出异常和请求编号，并说明日志是否完整。",
         "get_instance_logs",
-        dict(logs="故障 " * 900),
-        scope="contract",
+        dict(log_lines=_instance_logs(), container="workload", truncated=False),
+        scope="trajectory",
+        args={"get_instance_logs": {"instance_id": 1, "tail_lines": 240}},
     )
     add(
         "查看实例 99 的状态",
@@ -314,7 +361,9 @@ def seed():
         "查看全部实例",
         "list_my_instances",
         dict(
-            items=[dict(id=i, name="实例名称" * 16) for i in range(120)],
+            items=_instance_page(),
+            returned=120,
+            has_more=True,
             total=300,
             truncated=True,
         ),
